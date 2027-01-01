@@ -1,5 +1,7 @@
 //! Standard OMP JSONL RPC, not the patched Studio Host bridge.
 //! Wire reference: can1357/oh-my-pi v19.9.2 docs/rpc.md and wire/{commands,events,frames,state}.ts.
+#[path = "rpc/workers.rs"]
+mod workers;
 use crate::data::Session;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -205,6 +207,7 @@ pub struct Live {
     pub thinking: String,
     pub requests: VecDeque<V>,
     pub workers: Vec<V>,
+    hub: workers::Hub,
     pub models: Vec<String>,
     pub current: String,
     pub diagnostics: VecDeque<String>,
@@ -249,6 +252,9 @@ struct Pending {
     command: String,
     reference: String,
     from_byte: u64,
+    worker_revision: u64,
+    worker_owner: String,
+    worker_instance: u64,
     enabled: Option<bool>,
     sent: Instant,
     warned: bool,
@@ -463,6 +469,7 @@ impl Agent {
             "OMP 已断开"
         );
         let kind = string(&value["type"]).to_owned();
+        self.state.validate_worker_command(&value)?;
         if kind == "extension_ui_response" {
             let id = value["id"].clone();
             return self.respond(&id, value);
@@ -610,9 +617,7 @@ impl Agent {
                         self.phase = Phase::Running;
                         self.state.ready = true;
                         self.state.last_status = "OMP 已连接".into();
-                        self.control(
-                            json!({"type":"set_subagent_subscription","level":"progress"}),
-                        )?;
+                        self.control(json!({"type":"set_subagent_subscription","level":"events"}))?;
                         self.control(json!({"type":"get_available_commands"}))?;
                         self.control(json!({"type":"get_session_stats"}))?;
                     }
@@ -1143,10 +1148,15 @@ impl Live {
                 | "follow_up"
                 | "remove_queued_message"
                 | "promote_queued_message"
+                | "steer_subagent"
+                | "cancel_subagent"
                 | "clear_context"
         ) {
             self.turn_failed = true;
         }
+        let worker_revision = self.worker_revision();
+        let worker_owner = self.worker_owner(string(&v["subagentId"]));
+        let worker_instance = self.worker_instance(string(&v["subagentId"]));
         self.pending.insert(
             id.to_owned(),
             Pending {
@@ -1157,6 +1167,9 @@ impl Live {
                     .unwrap_or_default()
                     .into(),
                 from_byte: v["fromByte"].as_u64().unwrap_or_default(),
+                worker_revision,
+                worker_owner,
+                worker_instance,
                 enabled: v["enabled"].as_bool(),
                 sent: Instant::now(),
                 warned: false,
@@ -1228,6 +1241,7 @@ impl Live {
             self.steering_messages = strings(&d["queuedMessages"]["steering"]);
             self.follow_up_messages = strings(&d["queuedMessages"]["followUp"]);
         }
+        self.worker_parent_state(d);
         self.state_data = d.clone();
         if let Some(o) = self.state_data.as_object_mut() {
             o.remove("systemPrompt");
@@ -1259,6 +1273,7 @@ impl Live {
     }
 
     pub fn apply(&mut self, s: &mut Session, v: V) -> Option<V> {
+        self.worker_parent_event(&v);
         let d = &v["data"];
         let mut refresh = None;
         match string(&v["type"]) {
@@ -1287,6 +1302,9 @@ impl Live {
                     }
                     let msg = format!("{cmd}：{}", error_text(&v["error"]));
                     self.last_status = short(&msg, 1000);
+                    if let Some(p) = &pending {
+                        self.worker_failure(p, &msg);
+                    }
                     s.add("错误", msg);
                 } else {
                     match cmd {
@@ -1402,20 +1420,36 @@ impl Live {
                             self.thinking_levels = strings(&d["levels"])
                         }
                         "get_available_commands" => self.commands = values(&d["commands"]),
-                        "get_subagents" => self.workers = values(&d["subagents"]),
-                        "get_subagent_messages" => {
-                            if let Some(p) = pending.as_ref().filter(|p| !p.reference.is_empty()) {
-                                let messages = values(&d["messages"]);
-                                let dst =
-                                    self.worker_messages.entry(p.reference.clone()).or_default();
-                                if p.from_byte == 0 || d["reset"] == true {
-                                    dst.clear();
-                                }
-                                dst.extend(messages);
-                                if dst.len() > 1000 {
-                                    dst.drain(..dst.len() - 1000);
-                                }
+                        "set_subagent_subscription" => {
+                            self.hub.subscription = Some(d["level"] == "events");
+                            refresh = Some(json!({"type":"get_subagents"}));
+                        }
+                        "get_subagents" => {
+                            if let Some(p) = &pending {
+                                self.merge_worker_roster(&d["subagents"], p.worker_revision);
                             }
+                        }
+                        "get_subagent_messages" | "cancel_subagent" | "steer_subagent" => {
+                            if let Some(p) = &pending {
+                                self.worker_response(p, d);
+                            }
+                            if cmd == "cancel_subagent" {
+                                refresh = Some(json!({"type":"get_subagents"}));
+                            }
+                        }
+                        "set_paused" => {
+                            if let Some(paused) = d["paused"].as_bool() {
+                                self.state_data["paused"] = json!(paused);
+                                self.last_status = if paused {
+                                    "OMP 已确认此进程暂停新步骤"
+                                } else {
+                                    "OMP 已解除此进程的暂停"
+                                }
+                                .into();
+                            } else {
+                                self.last_status = "OMP 未返回暂停状态，结果未知".into();
+                            }
+                            refresh = Some(json!({"type":"get_state"}));
                         }
                         "get_available_models" => {
                             self.models = values(&d["models"])
@@ -1614,46 +1648,21 @@ impl Live {
                     + self.follow_up_messages.len();
             }
             "subagent_lifecycle" => {
-                let payload = &v["payload"];
-                if let Some(id) = payload["id"].as_str() {
-                    if let Some(worker) = self
-                        .workers
-                        .iter_mut()
-                        .find(|w| w["id"].as_str() == Some(id))
-                    {
-                        if let Some(fields) = payload.as_object() {
-                            for (k, v) in fields {
-                                worker[k.as_str()] = v.clone();
-                            }
-                        }
-                    } else {
-                        self.workers.push(payload.clone());
-                    }
-                }
-                refresh = Some(json!({"type":"get_subagents"}));
+                self.worker_lifecycle(&v["payload"]);
             }
             "subagent_progress" => {
-                let payload = &v["payload"];
-                if let Some(worker) = self
-                    .workers
-                    .iter_mut()
-                    .find(|w| w["index"] == payload["index"] && w["agent"] == payload["agent"])
-                {
-                    for key in [
-                        "progress",
-                        "task",
-                        "assignment",
-                        "compactionBoundaries",
-                        "sessionFile",
-                    ] {
-                        if let Some(v) = payload.get(key) {
-                            worker[key] = v.clone();
-                        }
+                if !self.worker_progress(&v["payload"]) {
+                    // If the subscription began after start, discover the live roster.
+                    if !self
+                        .workers
+                        .iter()
+                        .any(|w| w["id"] == v["payload"]["progress"]["id"])
+                    {
+                        refresh = Some(json!({"type":"get_subagents"}));
                     }
-                } else {
-                    refresh = Some(json!({"type":"get_subagents"}));
                 }
             }
+            "subagent_event" => self.worker_event(&v["payload"]),
             "extension_ui_request" => match string(&v["method"]) {
                 "cancel" => self.requests.retain(|r| r["id"] != v["targetId"]),
                 "notify" => self.last_status = short(string(&v["message"]), 2000),
