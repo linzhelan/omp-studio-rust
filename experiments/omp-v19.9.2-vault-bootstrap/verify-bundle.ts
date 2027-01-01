@@ -22,7 +22,7 @@ const frame = Buffer.from(await Bun.zstdCompress(native, { level: 19 }));
 const position = exe.indexOf(frame, raw);
 if (position < raw || position + frame.length > raw + rawSize) throw new Error("exact compressed native bytes not embedded");
 for (const marker of [
-  "Strict local single API-key import from stdin",
+  "Strict local API-key import from stdin or fresh database bootstrap",
   "Existing OS-vault master key unavailable or changed",
   "Encrypted API key imported; no credential migration was performed",
   "Fresh empty encrypted-ready credential database initialized",
