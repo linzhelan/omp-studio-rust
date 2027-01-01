@@ -172,6 +172,8 @@ pub struct Message {
     pub original_prompt: Option<String>,
     pub role: String,
     pub text: String,
+    pub images: Vec<crate::media::InlineImage>,
+    pub images_omitted: usize,
     pub time: String,
     pub tokens: u64,
     // Only native assistant message_end can populate these fields. Older history
@@ -361,6 +363,8 @@ impl Session {
             original_prompt: None,
             role: role.into(),
             text,
+            images: Vec::new(),
+            images_omitted: 0,
             time: self.updated.clone(),
             tokens: 0,
             usage_provider: None,
@@ -381,7 +385,10 @@ impl Session {
     pub fn export(&self) -> String {
         self.messages
             .iter()
-            .map(|m| format!("### {} · {}\n\n{}\n\n", m.role, m.time, m.text))
+            .map(|m| {
+                let media=if m.images.is_empty() && m.images_omitted==0 { String::new() } else {format!("\n[{} 张本地图片，{} 张未显示；导出文本不包含图片数据]",m.images.len(),m.images_omitted)};
+                format!("### {} · {}\n\n{}{}\n\n", m.role, m.time, m.text,media)
+            })
             .collect()
     }
 }
@@ -424,11 +431,24 @@ impl Store {
             return Ok(Self::default());
         }
         let mut store: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let mut image_budget = crate::media::Budget::default();
+        for session in &mut store.sessions {
+            for message in &mut session.messages {
+                message.images_omitted = message.images_omitted.saturating_add(crate::media::restore(&mut message.images, &mut image_budget));
+            }
+        }
         store.layout.normalize();
         if store.usage_days != 30 {
             store.usage_days = 7;
         }
         Ok(store)
+    }
+    pub fn image_budget(&self) -> crate::media::Budget {
+        let mut budget = crate::media::Budget::default();
+        for image in self.sessions.iter().flat_map(|s| &s.messages).flat_map(|m| &m.images) {
+            budget.account(image);
+        }
+        budget
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;

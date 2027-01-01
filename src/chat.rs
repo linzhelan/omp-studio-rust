@@ -400,6 +400,9 @@ impl Studio {
         let steering = running && self.chat_mode.get(&i).copied().unwrap_or(false);
         let v = payload_mode(&text, &paths, if steering { "steer" } else { "followUp" })?;
         references::validate_prompt_mentions(&project, string(&v["message"]))?;
+        // Copy only the exact in-band image blocks that will go in this RPC prompt.
+        // Persist them only after the corresponding dispatch succeeds.
+        let image_blocks = v["images"].clone();
         if self.store.checkpoints && !running {
             let ticket = self.begin_project_io(&project, "任务前快照")?;
             let session_id = self.store.sessions[i].id.clone();
@@ -481,6 +484,7 @@ impl Studio {
                             let msg = &mut session.messages[message_idx];
                             msg.role = "你".into();
                             msg.snapshot = Some(snapshot);
+                            s.record_user_images(i,message_idx,&image_blocks);
                             if s.session == Some(i) {
                                 s.scroll.scroll_to_bottom();
                             }
@@ -524,6 +528,8 @@ impl Studio {
         let m = s.messages.last_mut().unwrap();
         m.snapshot = snapshot;
         m.original_prompt = Some(original);
+        let message_idx=s.messages.len()-1;
+        self.record_user_images(i,message_idx,&image_blocks);
         self.dirty = true;
         self.scroll.scroll_to_bottom();
         Ok(())
@@ -1787,6 +1793,9 @@ impl Studio {
                     msg = msg.child(text(&m.text).line_height(px(23.)));
                 }
             }
+            if !m.images.is_empty() || m.images_omitted>0 {
+                msg=msg.child(media::strip(&format!("message-{i}-{j}"),&m.images,m.images_omitted));
+            }
             messages = messages.child(msg);
         }
         if let Some(l) = live {
@@ -1848,6 +1857,9 @@ impl Studio {
                             cx,
                         )),
                 );
+            }
+            if !l.partial_images.is_empty() {
+                messages=messages.child(col().gap_1().child(hint("OMP · 流式图片")).child(media::strip(&format!("live-image-{i}"),l.partial_images.iter().map(|(_,img)|img),0)));
             }
             if let Some(q) = l.requests.front() {
                 messages = messages
@@ -2291,7 +2303,7 @@ impl Studio {
 /// TextView retains its parsed state by identity as the stream grows; code can
 /// be copied explicitly, never run as a command.
 pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> TextView {
-    TextView::markdown(SharedString::from(id), content, w, cx)
+    TextView::markdown(SharedString::from(id), media::safe_markdown(&content), w, cx)
         .selectable(true)
         .code_block_actions(|block, _, _| {
             let code = block.code().to_string();

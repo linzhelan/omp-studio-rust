@@ -239,7 +239,7 @@ impl Render for Popout {
         let i = self.session;
         // Clone the displayed transcript before constructing Markdown views, whose
         // keyed state is updated through the mutable app context.
-        let (session, partial, busy, request, steering) = {
+        let (session, partial, partial_images, busy, request, steering) = {
             let studio = self.studio.read(cx);
             let Some(s) = studio
                 .store
@@ -253,6 +253,7 @@ impl Render for Popout {
             (
                 s.clone(),
                 live.map(|l| l.partial.clone()).unwrap_or_default(),
+                live.map(|l| l.partial_images.clone()).unwrap_or_default(),
                 live.is_some_and(|l| l.busy),
                 live.and_then(|l| l.requests.front().cloned()),
                 studio.chat_mode.get(&i).copied().unwrap_or(false),
@@ -285,7 +286,8 @@ impl Render for Popout {
                                 },
                             )),
                     )
-                    .child(content),
+                    .child(content)
+                    .when(!m.images.is_empty() || m.images_omitted>0,|d|d.child(media::strip(&format!("pop-message-{i}-{j}"),&m.images,m.images_omitted))),
             );
         }
         if busy {
@@ -298,6 +300,9 @@ impl Render for Popout {
                 w,
                 cx,
             )));
+        }
+        if !partial_images.is_empty() {
+            msgs=msgs.child(col().gap_1().child(hint("OMP · 流式图片")).child(media::strip(&format!("pop-live-image-{i}"),partial_images.iter().map(|(_,img)|img),0)));
         }
         if let Some(q) = &request {
             msgs = msgs.child(self.question(q, cx));

@@ -3972,6 +3972,7 @@ dependencies = [
  "html5ever",
  "ignore",
  "image",
+ "markdown",
  "markup5ever_rcdom",
  "portable-pty",
  "regex",
