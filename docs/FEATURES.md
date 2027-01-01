@@ -185,3 +185,15 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 ### 0.1.2 第四版实际交付
 
 [第四版 Windows 下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-b5d3f0dc) 对应 `b5d3f0dc8c6de0a37928f4d440a08ce80585116e`。实际 [Windows CI 53211477236](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477236) 和 [Linux CI 53211477262](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477262) 均完成全部五项门禁；Windows 116 passed / 5 ignored，Linux 123 passed / 5 ignored，0 failed。Windows 实际 MSI per-user 安装/版本/快捷方式、可见原生窗口启动/正常关闭、实际卸载与便携 ZIP payload 比对均成功。已核实实际发布 MSI 204656640 字节、ZIP 208302334 字节，下载的 SHA256SUMS 本身及其中两项摘要和官方 GitHub API 一致。旧 MSI 升级路径和物理设备 DPI/IME 仍待真实测试。
+
+
+## 第五轮 0.1.3 集成验收（候选）
+
+| 能力 | 实际验证与限制 |
+|---|---|
+| 原生节点分支 | 官方 OMP 19.9.2 / localhost 真实跨页选择 earlier assistant，子会话上下文包含早期而不包含后续消息、源日志未改变，用量独立；完整 fork 回归亦通过。 |
+| MCP | 真实 native RPC get_state / get_available_commands、官方 MCP fixture；配置 list/reload/reconnect 不代表逐服务连接；当前会话显式刷新、原生 EOF 退出和同 UUID 重开 Rust adapter 已通过。实际 GPUI 点击确认后旧 PID 退出、新 PID 保持 native UUID，真实工具/prompt 显示，草稿保持，无模型或工具调用，未声称共享服务物理重启。 |
+| Skills | 实际 GPUI 本地全局／项目安装、编辑、启停，实际官方 OMP 读取技能正文并通过 localhost 模型回复；修复跨范围预览、未保存草稿、高风险陈旧回调与无效元数据，真实本地 Git commit ancestry、stage/backup/恢复测试。远端非用户指定仓库安装/更新没有发起。 |
+| 更新检测 | 默认关闭、明确 opt-in，启动持久化上次尝试、24h 节流、可手动取消、异渠道和未知 ancestry 不误报；GUI 隔离测试发现环境无法连接 GitHub，因此显示真实失败而非假成功。第四版真实官方资产手动下载验证保持有效。 |
+| Windows | 加入旧 0.1.2 官方 MSI SHA256/大小校验及真实升级/卸载/合成数据保护验证；Hosted 窗口 resize 只在已观察真实原生窗口后读取实际 DPI 和尺寸，不能等价于实机多 DPI。CI 结果待发布后记录。 |
+| 安全密钥 | [独立实验分支](https://github.com/linzhelan/omp-studio-rust/tree/phase5-vault-safety) 基于固定上游 v19.9.2，独立严格导入命令 27 项 Bun 测试、两包类型检查真实通过，Windows PE 交叉构建成功，尚未实际 Windows 系统凭据库验收，也未随 Studio 发行；GUI 不采集 API Key。 |

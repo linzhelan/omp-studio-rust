@@ -50,3 +50,17 @@ MCP 页面将“当前会话能力”“原生配置”和“独立连接测试�
 - 原生配置和 RPC 解析独立 Rust 测试通过；Windows 的真实服务进程退出、远程 OAuth 及 GPUI 整体交互需要集成验证。取消可停止诊断进程，但不能保证外部服务撤销已收到的请求，或独立脱离的子进程停止。
 
 官方依据：[MCP 配置文档](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/mcp-config.md)、[MCP builtin 实现](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/packages/coding-agent/src/slash-commands/helpers/mcp.ts)、[RPC 协议](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/rpc.md)。
+
+## 第五轮真实桌面验收（Linux）
+
+使用独立 Xvfb 桌面、空白 Studio 数据目录、只含假 stdio MCP 服务的 OMP profile 和一个闭环本地模型地址。OMP v19.9.2 二进制校验 SHA-256 为 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f`，所有 HTTP 代理指向关闭的本地端口，不使用真实用户凭据或模型请求。以下为实际 GPUI 画面，不是设计稿。
+
+1. 从会话菜单主动点击「连接 OMP（准备分支）」建立运行时连接，不发送模型提示。进入设置中的 MCP 页面。初始顶层工具为 0，显式点击「刷新会话能力（只读）」后真实显示 `mcp__fixture_echo` 和 `/fixture:hello`。刷新没有增加 MCP 服务启动次数。
+2. 点击「应用配置：重开整会话 Runtime」，阅读明确提示并点击确认。旧 OMP PID 88 已退出且不再存在，随后新 PID 227 以同一 UUID `36b7631c-ebe3-40db-96d4-982d608fcd54` 启动。界面显示原进程已正常退出，并再次取得工具与 prompt 元数据。
+3. 持久化 Studio 会话保留相同 UUID、草稿 `Draft stays intact` 与 0 Token 使用；本地 fixture 的意外方法/工具调用标记未出现。MCP 服务启动计数仍为 3，因此这里只验证 **整个 OMP 会话重开**，不声称底层单服务物理重启或共享 daemon 状态。实际 pinned OMP idle `get_state` 验证 `isSettled=true`、`hasPendingAsyncWork=false`、`isStreaming=false`、`isCompacting=false`；更新后的 Rust Agent 重开测试也通过。这份 GUI 验收对应严格空闲 guard 的综合 debug 构建，后续异步保存等待 guard 与 Windows 实机仍需要另行复测。
+
+![真实 MCP 能力刷新](screenshots/phase5-mcp-inventory.png)
+
+![整会话重开确认](screenshots/phase5-mcp-confirm.png)
+
+![同一会话重开后的真实能力](screenshots/phase5-mcp-reopened.png)
