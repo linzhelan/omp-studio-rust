@@ -15,6 +15,15 @@ pub struct EntryChoice {
     pub preview: String,
     entry_digest: [u8; 32],
     message_digest: [u8; 32],
+    edit_text_digest: Option<[u8; 32]>,
+    parent_id: Option<String>,
+}
+impl EntryChoice {
+    /// Only complete plain-text user requests are eligible for native rewind.
+    /// Image/other blocks stay available in the ordinary inclusive fork.
+    pub fn can_edit_text(&self) -> bool {
+        self.edit_text_digest.is_some()
+    }
 }
 #[derive(Clone, Debug)]
 pub struct EntrySelection {
@@ -160,6 +169,37 @@ fn safe_preview(message: &V) -> String {
         text
     }
 }
+// Match OMP v19.9.2 transcript-entry.ts textContent's concatenation for
+// ordinary plain text; never guess at images, rich attachments or custom blocks.
+fn editable_text(message: &V) -> Option<String> {
+    if message["role"] != "user" {
+        return None;
+    }
+    let text = match &message["content"] {
+        V::String(value) => value.clone(),
+        V::Array(blocks) if !blocks.is_empty() => {
+            let mut result = String::new();
+            for block in blocks {
+                if block["type"] != "text" {
+                    return None;
+                }
+                result.push_str(block["text"].as_str()?);
+                if result.len() > 65_536 {
+                    return None;
+                }
+            }
+            result
+        }
+        _ => return None,
+    };
+    (!text.trim().is_empty()
+        && text.len() <= 65_536
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    .then_some(text)
+}
+
 fn choice(entry: &V) -> Result<Option<EntryChoice>> {
     if entry["type"] != "message" {
         return Ok(None);
@@ -186,6 +226,12 @@ fn choice(entry: &V) -> Result<Option<EntryChoice>> {
         preview: safe_preview(message),
         entry_digest: digest(entry)?,
         message_digest: digest(message)?,
+        edit_text_digest: editable_text(message).map(|text| Sha256::digest(text.as_bytes()).into()),
+        parent_id: if entry["parentId"].is_null() {
+            None
+        } else {
+            Some(entry_id(&entry["parentId"])?.to_owned())
+        },
     }))
 }
 pub(super) fn picker_page(raw: RawPage, before: Option<&str>) -> Result<EntryPage> {
@@ -230,6 +276,42 @@ pub(super) fn verify_selection(raw: &RawPage, selected: &EntrySelection) -> Resu
         "所选原生内容已变化，请重新确认"
     );
     Ok(())
+}
+
+/// The child was already validated as an inclusive native fork. OMP
+/// navigate_tree (summarize=false) must return *exactly* the native draft and
+/// land on this user's immediate parent. More complicated companion/prelude
+/// rewinds are intentionally not guessed at. On failure the child is not
+/// registered and the original session is never navigated.
+pub(super) fn verify_edit_rewind(
+    selected: &EntrySelection,
+    navigation: &V,
+    page: &V,
+) -> Result<String> {
+    let expected = selected
+        .choice
+        .edit_text_digest
+        .context("只支持完整纯文本用户消息的分支修改")?;
+    ensure!(
+        navigation["cancelled"] == false && navigation["aborted"] != true,
+        "OMP 已取消或中止回到问题之前"
+    );
+    let draft = navigation["editorText"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.len() <= 65_536)
+        .context("OMP 未提供完整原生问题文字")?;
+    let actual: [u8; 32] = Sha256::digest(draft.as_bytes()).into();
+    ensure!(actual == expected, "OMP 返回的问题文字与已核验消息不一致");
+    let landing = page.get("leafId").context("OMP 未提供活动叶节点")?;
+    match selected.choice.parent_id.as_deref() {
+        Some(parent) => ensure!(
+            landing.as_str() == Some(parent),
+            "OMP 未回到选定问题的确切上文"
+        ),
+        None => ensure!(landing.is_null(), "OMP 未回到原生会话起点"),
+    }
+    ensure!(page["entries"].is_array(), "原生历史响应格式无效");
+    Ok(draft.to_owned())
 }
 
 /// Scan the child's ACTIVE ancestry backward, rather than assuming its last
@@ -323,6 +405,56 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn native_edit_requires_plain_text_exact_draft_and_parent_leaf() {
+        let event = json!({"id":"user1","parentId":"previous","type":"message",
+            "timestamp":"2026-01-01T00:00:00Z","message":{"role":"user",
+            "content":[{"type":"text","text":"First "},{"type":"text","text":"question"}]}});
+        let page = picker_page(raw(vec![event.clone()], "user1", false, None), None).unwrap();
+        let selected = page.selection("user1").unwrap();
+        assert!(selected.choice.can_edit_text());
+        let nav = json!({"cancelled":false,"editorText":"First question"});
+        let landed = json!({"leafId":"previous","entries":[]});
+        assert_eq!(
+            verify_edit_rewind(&selected, &nav, &landed).unwrap(),
+            "First question"
+        );
+        assert!(
+            verify_edit_rewind(
+                &selected,
+                &json!({"cancelled":false,"editorText":"Wrong"}),
+                &landed
+            )
+            .is_err()
+        );
+        assert!(
+            verify_edit_rewind(&selected, &nav, &json!({"leafId":"user1","entries":[]})).is_err()
+        );
+        assert!(
+            verify_edit_rewind(
+                &selected,
+                &json!({"cancelled":true,"editorText":"First question"}),
+                &landed
+            )
+            .is_err()
+        );
+        let mut image = event;
+        image["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image","data":"not copied"}));
+        assert!(!choice(&image).unwrap().unwrap().can_edit_text());
+        let mut first = image;
+        first["parentId"] = V::Null;
+        first["message"]["content"] = json!("First question");
+        let selected = picker_page(raw(vec![first], "user1", false, None), None)
+            .unwrap()
+            .selection("user1")
+            .unwrap();
+        assert!(verify_edit_rewind(&selected, &nav, &json!({"leafId":null,"entries":[]})).is_ok());
+        assert!(verify_edit_rewind(&selected, &nav, &json!({"entries":[]})).is_err());
+    }
+
     #[test]
     fn entry_page_only_displays_messages_and_pages_with_raw_cursor() {
         let a = message("a", Some("meta"), "user", "before");

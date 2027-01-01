@@ -29,6 +29,7 @@ serde_yaml = "0.9"
 update_http = { package = "zed-reqwest", version = "=0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 sha2 = "0.10"
 semver = "1"
+similar = { version = "=2.7.0", default-features = false, features = ["text"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

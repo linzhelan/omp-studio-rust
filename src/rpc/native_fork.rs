@@ -196,6 +196,72 @@ impl Agent {
         result
     }
 
+    /// Create a verified isolated child through the idle-only fork RPC. Only
+    /// after the child UUID, journal and selected user message are verified
+    /// may we use native navigate_tree on that *child*, never the source.
+    /// With summarize=false there is no model generation. The UI receives a
+    /// draft, never an automatically dispatched prompt.
+    pub fn fork_native_edit(
+        mut self,
+        parent: &str,
+        project: &Path,
+        selected: &native_entries::EntrySelection,
+    ) -> Result<(VerifiedFork, String)> {
+        ensure!(
+            selected.choice.can_edit_text(),
+            "只支持完整纯文本用户消息，请重新选择"
+        );
+        let result = (|| -> Result<(VerifiedFork, String)> {
+            let fork = self.fork_native_inner(parent, project, Some(selected))?;
+            let started = Instant::now();
+            // Recheck the live identity immediately before navigating. The
+            // old Agent still has a local source identity, so do not use its
+            // normal send/poll methods while this exclusive transition runs.
+            let state = self.fork_request("get_state", started)?;
+            idle_state(&state)?;
+            ensure!(
+                state["sessionId"] == fork.id,
+                "新原生会话身份已改变，未回到问题之前"
+            );
+            let file = state["sessionFile"]
+                .as_str()
+                .context("新原生会话路径缺失")?;
+            let (path, _) = journal_header(Path::new(file), &fork.id, project)?;
+            ensure!(path == fork.native_file, "新原生会话文件已改变");
+            let navigation = self.fork_frame(
+                json!({
+                    "type":"navigate_tree", "entryId":selected.choice.id, "summarize":false
+                }),
+                started,
+            )?;
+            let page = self.fork_frame(json!({"type":"get_entries","limit":1}), started)?;
+            let draft = native_entries::verify_edit_rewind(selected, &navigation, &page)?;
+            let state = self.fork_request("get_state", started)?;
+            idle_state(&state)?;
+            ensure!(state["sessionId"] == fork.id, "OMP 回退后的会话身份不匹配");
+            let file = state["sessionFile"]
+                .as_str()
+                .context("新原生会话路径缺失")?;
+            let (path, header) = journal_header(Path::new(file), &fork.id, project)?;
+            ensure!(path == fork.native_file, "OMP 回退后的原生文件不匹配");
+            let reference = verify_entry_parent(&header, &fork.source_file)?;
+            ensure!(
+                fork.parent_reference.as_deref() == Some(reference.as_str()),
+                "OMP 回退后的原生来源不匹配"
+            );
+            journal_header(&fork.source_file, parent, project)?;
+            let stats = self.fork_request("get_session_stats", started)?;
+            let (tokens, cost) = usage(&stats, &fork.id, &fork.native_file)?;
+            ensure!(
+                tokens == fork.inherited_tokens && (cost - fork.inherited_cost).abs() <= 1e-8,
+                "回到问题前的原生继承用量不一致"
+            );
+            Ok((fork, draft))
+        })();
+        drop(self);
+        result.context("原生问题分支未能完整确认。原会话没有执行回退；OMP 可能已创建未注册的独立文件，请核对原生历史，不会自动重试或发送消息")
+    }
+
     fn fork_preflight(
         &mut self,
         parent: &str,
@@ -656,5 +722,72 @@ mod tests {
         );
         assert!(branch.tokens > 0);
         assert_eq!(fs::read(&path).unwrap(), reopened);
+    }
+    #[test]
+    #[ignore = "requires verified official OMP and isolated loopback profile"]
+    fn official_omp_edit_branch_loopback() {
+        let runtime = std::env::var("OMP_STUDIO_LOCAL_TEST_RUNTIME").unwrap();
+        assert!(std::env::var_os("PI_CODING_AGENT_DIR").is_some());
+        let root = tempfile::tempdir().unwrap();
+        let mut old = Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: root.path().canonicalize().unwrap(),
+            model: "studio/test".into(),
+            thinking: "off".into(),
+            readonly: true,
+            draft: "keep source draft".into(),
+            ..Default::default()
+        };
+        let mut agent = Agent::start(&runtime, &old).unwrap();
+        wait_idle(&mut agent, &mut old);
+        for prompt in ["PHASE6_PREFIX", "PHASE6_EDIT_TARGET", "PHASE6_LATER"] {
+            agent
+                .send(json!({"type":"prompt","message":prompt}))
+                .unwrap();
+            wait_idle(&mut agent, &mut old);
+        }
+        let source = PathBuf::from(&agent.state.session_file);
+        let original = fs::read(&source).unwrap();
+        let source_tokens = old.tokens;
+        let page = agent
+            .native_entry_page(&old.id, &old.project, None, None)
+            .unwrap();
+        let target = page
+            .rows
+            .iter()
+            .find(|row| row.role == "user" && row.preview == "PHASE6_EDIT_TARGET")
+            .unwrap();
+        assert!(target.can_edit_text());
+        let selection = page.selection(&target.id).unwrap();
+        let (fork, draft) = agent
+            .fork_native_edit(&old.id, &old.project, &selection)
+            .unwrap();
+        assert_eq!(draft, "PHASE6_EDIT_TARGET");
+        assert!(fork.inherited_tokens > 0 && fork.inherited_tokens < source_tokens);
+        assert_ne!(fork.id, old.id);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let mut branch = crate::native_fork::branch_session(&old, fork);
+        branch.draft = draft;
+        assert_eq!(old.draft, "keep source draft");
+        assert_eq!(old.tokens, source_tokens);
+        assert_eq!(branch.tokens, 0);
+        let mut next = Agent::start(&runtime, &branch).unwrap();
+        wait_idle(&mut next, &mut branch);
+        assert_eq!(branch.tokens, 0);
+        assert_eq!(next.state.session_id, branch.id);
+        // This explicit test send uses only the local deterministic server.
+        // The fixture verifies the selected and later request are not in
+        // provider context and the prefix and replacement appear exactly once.
+        next.send(json!({"type":"prompt","message":"PHASE6_EDITED_REQUEST"}))
+            .unwrap();
+        wait_idle(&mut next, &mut branch);
+        assert!(
+            branch
+                .messages
+                .iter()
+                .any(|m| m.role == "OMP" && m.text.contains("Edit prefix verified."))
+        );
+        assert!(branch.tokens > 0);
+        assert_eq!(fs::read(&source).unwrap(), original);
     }
 }

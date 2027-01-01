@@ -81,7 +81,14 @@ class Handler(BaseHTTPRequestHandler):
             if last.get("role") == "tool":
                 reply_text = "tool said: " + current[:2000]
             elif last.get("role") == "user":
-                if "PHASE5_CHECK_PREFIX" in current:
+                if "PHASE6_EDITED_REQUEST" in current:
+                    user_history = [text(item.get("content")) for item in body["messages"]
+                                    if item.get("role") == "user"]
+                    assert any("PHASE6_PREFIX" in item for item in user_history), "edit branch lost earlier context"
+                    assert not any("PHASE6_EDIT_TARGET" in item or "PHASE6_LATER" in item for item in user_history), "edit branch retained old/later request"
+                    assert sum("PHASE6_EDITED_REQUEST" in item for item in user_history) == 1, "edited request duplicated"
+                    reply_text = "Edit prefix verified."
+                elif "PHASE5_CHECK_PREFIX" in current:
                     history = json.dumps(body["messages"], ensure_ascii=False)
                     assert "PHASE5_EARLY_CONTEXT" in history, "fork lost selected prefix"
                     assert "PHASE5_LATER_CONTEXT" not in history, "fork retained newer messages"

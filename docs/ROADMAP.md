@@ -92,3 +92,6 @@ cargo build --release --locked
 第五轮全部 Linux 本地构建门禁和六项隔离 native OMP adapter 烟测已通过；实际原生节点 fork、Skills、MCP、更新检测和 Linux 原生窗口关闭记录见功能表。开始 Windows release CI（含真实旧 MSI 升级验收）。第六轮独立开发正在推进严格凭据库、按原生节点重发/编辑分支、大图有界压缩与实际 Windows ConPTY。
 
 第五版 0.1.3 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-6291bbc1)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53215026915)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53215026986)。旧版 0.1.2 MSI 实际升级保留配置、卸载及原生窗口成功，hosted 单一 96 DPI 窄屏实测成功，其余尺寸及用户真实 DPI/IME 未验。第六轮独立开发继续。
+
+- [x] 第六轮：纯文本问题的原生独立分支修改 / 重答（fork 后仅在已验证子会话回到问题之前，预填独立草稿，不自动发送），普通重发明确区分追加；官方 OMP + localhost fixture 和节点验证单测通过。
+- [ ] 第六轮：完整 GPUI 点击回归、Windows 实机；图片/复杂 prelude 的安全原生草稿恢复以及无须手动编辑的新分支重答快捷流程。

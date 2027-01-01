@@ -1,5 +1,7 @@
-//! Conservative ordinary-folder snapshots. Git must positively report that
-//! discovery found no repository; this is not a fallback for arbitrary Git errors.
+//! Conservative ordinary-folder snapshots. If Git is available it must
+//! positively report that discovery found no repository. A genuinely absent
+//! executable permits only the same strict filesystem proof; other Git
+//! failures never fall back to a plain-folder scan.
 use super::*;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
@@ -57,13 +59,27 @@ fn capture_pipe(mut pipe: impl Read + Send + 'static) -> Receiver<std::io::Resul
 }
 pub(super) fn kind(root: &Path) -> Result<Kind> {
     same_root(root)?;
-    let mut child = git_command(root)
+    let mut child = match git_command(root)
         .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("无法运行 Git 确认项目类型；没有 Git 时不能安全创建任务快照")?;
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A system without Git can still safely use ordinary-folder
+            // snapshots. Prove filesystem ancestry and root identity; never
+            // classify an existing/corrupt/bare worktree as plain.
+            check_ancestors(root)?;
+            ensure!(
+                root.parent().is_some(),
+                "不能把文件系统根目录作为普通项目快照"
+            );
+            return Ok(Kind::Plain);
+        }
+        Err(error) => return Err(error).context("无法运行 Git 确认项目类型；未创建快照"),
+    };
     let out = capture_pipe(child.stdout.take().context("Git stdout 不可用")?);
     let err = capture_pipe(child.stderr.take().context("Git stderr 不可用")?);
     let deadline = Instant::now() + PROBE_TIME;
@@ -128,6 +144,16 @@ fn no_git_at(dir: &Path) -> Result<()> {
         "发现 Git 元数据，未按普通目录读取：{}",
         dir.display()
     );
+    // Also reject plausible damaged bare repositories with no HEAD: Git
+    // cannot perform discovery when its executable is absent, and objects
+    // plus refs/packed-refs/config are an ambiguous metadata signature.
+    if exists_lstat(&dir.join("objects"))?
+        && (exists_lstat(&dir.join("refs"))?
+            || exists_lstat(&dir.join("packed-refs"))?
+            || exists_lstat(&dir.join("config"))?)
+    {
+        bail!("发现可能的裸 Git 仓库，未按普通目录读取：{}", dir.display());
+    }
     if exists_lstat(&dir.join("HEAD"))? {
         for name in ["objects", "refs", "packed-refs", "config"] {
             ensure!(

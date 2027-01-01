@@ -705,7 +705,7 @@ impl Studio {
                                 s.store.sessions[i].messages[message_idx].role = "发送失败".into();
                                 s.store.sessions[i].messages[message_idx]
                                     .text
-                                    .push_str(&format!("\n快照失败：{error:#}。任务未发送。请检查 Git 程序、项目路径与权限，或在设置中明确关闭任务前快照后重试。"));
+                                    .push_str(&format!("\n快照失败：{error:#}。任务未发送。请检查项目路径与权限（Git 仓库还需 Git 程序），或在设置中明确关闭任务前快照后重试。"));
                                 s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error.context("任务未发送：代码快照需要可用的 Git 确认目录类型并比较文本；请检查 Git 与路径权限，或明确关闭任务前快照")));
@@ -2146,13 +2146,23 @@ impl Studio {
                                         s.set("prompt", value, w, cx);
                                         s.keep_draft(cx);
                                         s.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
-                                        s.info("已将原始文字放回编辑框；附件需重新选择");
+                                        s.info("已将文字放回当前会话输入框。再次发送会追加消息，不会修改原历史；附件需重新选择。");
                                         Ok(())
                                     })
-                                    .child(hint("编辑重发")),
+                                    .child(hint("复制重发（追加）")),
                                 )
                             },
                         )
+                        .when(m.role == "你", |d| {
+                            d.child(
+                                click(cx, format!("edit-branch-{i}-{j}"), move |s, w, cx| {
+                                    s.open_entry_fork(i, w, cx)?;
+                                    s.info("请选择对应的原生用户消息，再确认新分支修改 / 重答。Studio 显示序号与原生节点不是同一身份。");
+                                    Ok(())
+                                })
+                                .child(hint("分支修改 / 重答")),
+                            )
+                        })
                         .child(
                             click(cx, format!("copy{j}"), move |s, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(

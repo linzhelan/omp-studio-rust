@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{Mutex, MutexGuard},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -839,85 +839,71 @@ impl Change {
     }
 }
 
-fn run_diff(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
-    let output = plain::git_command(root)
-        .args([
-            "--no-pager",
-            "-c",
-            "color.ui=false",
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.safecrlf=false",
-            "diff",
-            "--no-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--text",
-        ])
-        .args(arguments)
-        .output()
-        .context("Git 差异工具不可用，无法生成文本差异")?;
+// Only immutable snapshot text participates in diffs. Native line comparison
+// avoids requiring Git (or writing another plaintext copy to a temporary
+// directory). LF token boundaries match the review viewer; CRLF is preserved.
+const DIFF_LINE_LIMIT: usize = 150_000;
+const DIFF_FILE_TIME: Duration = Duration::from_millis(750);
+const DIFF_REVIEW_TIME: Duration = Duration::from_secs(8);
+
+fn native_diff(
+    before: &str,
+    after: &str,
+    deadline: Instant,
+    include_patch: bool,
+) -> Result<((usize, usize), Option<String>)> {
+    use similar::{Algorithm, ChangeTag, TextDiff};
+    let old: Vec<_> = before
+        .split_inclusive('\n')
+        .take(DIFF_LINE_LIMIT + 1)
+        .collect();
+    let new: Vec<_> = after
+        .split_inclusive('\n')
+        .take(DIFF_LINE_LIMIT + 1)
+        .collect();
     ensure!(
-        matches!(output.status.code(), Some(0 | 1)),
-        "Git 生成快照差异失败"
+        old.len().saturating_add(new.len()) <= DIFF_LINE_LIMIT,
+        "单文件差异行数超限，请分段审查；恢复仍使用完整快照"
     );
-    Ok(output.stdout)
-}
-fn write_diff_file(dir: &Path, name: &str, state: &State) -> Result<()> {
-    if let Some(text) = state.text() {
-        fs::write(dir.join(name), text)?;
+    ensure!(Instant::now() < deadline, "已达到差异计算时限");
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .deadline(deadline)
+        .newline_terminated(true)
+        .diff_slices(&old, &new);
+    // similar can return an approximate edit script after its deadline.
+    // Reject that result rather than advertise approximate counts as accurate.
+    ensure!(Instant::now() < deadline, "差异计算超时，未显示不完整统计");
+    let mut counts = (0usize, 0usize);
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => counts.0 += 1,
+            ChangeTag::Delete => counts.1 += 1,
+            ChangeTag::Equal => {}
+        }
     }
-    Ok(())
+    let patch = include_patch.then(|| diff.unified_diff().context_radius(3).to_string());
+    ensure!(Instant::now() < deadline, "差异生成超时，未显示不完整统计");
+    Ok((counts, patch))
 }
-// A single Git invocation computes accurate line counts for all materialized
-// changes. Numbered filenames avoid quoting/platform/path ambiguity.
+
 fn count_changes(changes: &mut [Change]) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let before = dir.path().join("before");
-    let after = dir.path().join("after");
-    fs::create_dir(&before)?;
-    fs::create_dir(&after)?;
-    for (index, change) in changes.iter_mut().enumerate() {
+    let deadline = Instant::now() + DIFF_REVIEW_TIME;
+    for change in changes.iter_mut() {
         if !change.before.restorable() || !change.after.restorable() {
             continue;
         }
-        change.counts = Some((0, 0));
         if change.before.text() == change.after.text() {
+            change.counts = Some((0, 0));
             continue;
         }
-        write_diff_file(&before, &index.to_string(), &change.before)?;
-        write_diff_file(&after, &index.to_string(), &change.after)?;
-    }
-    let raw = run_diff(dir.path(), &["--numstat", "-z", "--", "before", "after"])?;
-    let mut parts = std::str::from_utf8(&raw)?.split_terminator('\0');
-    while let Some(row) = parts.next() {
-        let mut fields = row.splitn(3, '\t');
-        let add = fields
-            .next()
-            .context("差异统计缺少新增行数")?
-            .parse::<usize>()?;
-        let del = fields
-            .next()
-            .context("差异统计缺少删除行数")?
-            .parse::<usize>()?;
-        let p = fields.next().context("差异统计缺少路径")?;
-        let p = if p.is_empty() {
-            let old = parts.next().context("差异统计缺少旧路径")?;
-            let new = parts.next().context("差异统计缺少新路径")?;
-            if new == "/dev/null" { old } else { new }
-        } else {
-            p
-        };
-        let index = Path::new(p)
-            .file_name()
-            .and_then(|p| p.to_str())
-            .context("差异统计路径错误")?
-            .parse::<usize>()?;
-        changes.get_mut(index).context("差异统计索引错误")?.counts = Some((add, del));
+        let (counts, _) = native_diff(
+            change.before.text().unwrap_or_default(),
+            change.after.text().unwrap_or_default(),
+            deadline.min(Instant::now() + DIFF_FILE_TIME),
+            false,
+        )?;
+        change.counts = Some(counts);
     }
     Ok(())
 }
@@ -929,17 +915,15 @@ pub fn patch(change: &Change) -> Result<String> {
             change.after.unknown_reason().unwrap_or("已记录")
         ));
     }
-    let dir = tempfile::tempdir()?;
-    let before = dir.path().join("before");
-    let after = dir.path().join("after");
-    fs::create_dir(&before)?;
-    fs::create_dir(&after)?;
-    write_diff_file(&before, "file", &change.before)?;
-    write_diff_file(&after, "file", &change.after)?;
-    let raw = run_diff(dir.path(), &["--unified=3", "--", "before", "after"])?;
-    let raw = String::from_utf8(raw)?;
-    // Display paths cannot inject hunk markers, even if a Unix filename contains
-    // tabs or newlines. Git compared synthetic safe filenames above.
+    let (_, raw) = native_diff(
+        change.before.text().unwrap_or_default(),
+        change.after.text().unwrap_or_default(),
+        Instant::now() + DIFF_FILE_TIME,
+        true,
+    )?;
+    let raw = raw.context("缺少差异显示")?;
+    // Display paths cannot inject hunk markers, even if a Unix filename
+    // contains tabs or newlines. Native comparison uses only text contents.
     let path: String = change
         .path
         .to_string_lossy()
@@ -1357,6 +1341,116 @@ mod tests {
         }
         panic!("无法创建真实非 Git 测试目录: {diagnostics:?}");
     }
+    #[test]
+    fn native_line_diff_counts_and_patch_are_bounded() {
+        let (counts, patch) = native_diff(
+            "same\r\nold\r\nlast",
+            "same\r\nnew\r\nmore\r\nlast\n",
+            Instant::now() + Duration::from_secs(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(counts, (3, 2));
+        let patch = patch.unwrap();
+        assert!(patch.contains("-old\r\n") && patch.contains("+new\r\n"));
+        assert!(patch.contains("\\ No newline at end of file"));
+        assert!(native_diff("a", "b", Instant::now(), true).is_err());
+        let too_many = "x\n".repeat(DIFF_LINE_LIMIT + 1);
+        assert!(
+            native_diff(
+                &too_many,
+                "",
+                Instant::now() + Duration::from_secs(2),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    // Test the actual production path in a separate fresh process whose PATH
+    // has no Git. Never mutate process-global PATH in the concurrent suite.
+    #[test]
+    fn ordinary_snapshot_without_git_process() {
+        let empty_path = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "timeline::snapshot::tests::ordinary_snapshot_no_git_child",
+                "--nocapture",
+            ])
+            .env("PATH", empty_path.path())
+            .env("OMP_STUDIO_TEST_NO_GIT_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("NO_GIT_SNAPSHOT_PASS"),
+            "isolated child was not actually executed"
+        );
+    }
+
+    #[test]
+    fn ordinary_snapshot_no_git_child() {
+        if std::env::var_os("OMP_STUDIO_TEST_NO_GIT_CHILD").is_none() {
+            return;
+        }
+        let (temp, root, store) = ordinary();
+        let error = plain::git_command(&root)
+            .arg("--version")
+            .output()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        fs::write(root.join("code.txt"), "one\nold\n").unwrap();
+        fs::write(root.join("gone.txt"), "gone\n").unwrap();
+        fs::write(root.join(".env"), "do not snapshot").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        fs::write(root.join("code.txt"), "one\nnew\n").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        fs::write(root.join("added.txt"), "added\n").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(review.completed);
+        assert_eq!(review.counts(), (3, 2, 2));
+        let changed = review
+            .changes
+            .iter()
+            .find(|v| v.path == Path::new("code.txt"))
+            .unwrap();
+        let text = patch(changed).unwrap();
+        assert!(text.contains("-old") && text.contains("+new"));
+        let paths: Vec<_> = review.changes.iter().map(|v| v.path.clone()).collect();
+        assert!(!paths.contains(&PathBuf::from(".env")));
+        let backup = recover(&review, &paths, &temp.path().join("backup")).unwrap();
+        assert!(backup.is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("code.txt")).unwrap(),
+            "one\nold\n"
+        );
+        assert_eq!(fs::read_to_string(root.join("gone.txt")).unwrap(), "gone\n");
+        assert!(!root.join("added.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "do not snapshot"
+        );
+        fs::write(root.join(".git"), "broken git reference").unwrap();
+        assert!(plain::kind(&root).is_err());
+        fs::remove_file(root.join(".git")).unwrap();
+        fs::create_dir(root.join("objects")).unwrap();
+        fs::create_dir(root.join("refs")).unwrap();
+        assert!(plain::kind(&root).is_err());
+        fs::remove_dir_all(root.join("objects")).unwrap();
+        fs::remove_dir_all(root.join("refs")).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/.git"), "nested invalid metadata").unwrap();
+        assert!(Snapshot::capture(&root, &store).is_err());
+        println!("NO_GIT_SNAPSHOT_PASS");
+    }
+
     #[test]
     fn ordinary_folder_real_capture_diff_conflict_and_recovery() {
         let (temp, root, store) = ordinary();

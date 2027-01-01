@@ -31,7 +31,7 @@ public static class StudioWindowSmoke {
     $work = [Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     $layoutResults = @()
-    foreach ($size in @(@{name='compact';width=920;height=685}, @{name='standard';width=1180;height=770}, @{name='wide';width=1440;height=880})) {
+    foreach ($size in @(@{name='compact';width=920;height=685}, @{name='compact-wide';width=980;height=700}, @{name='standard';width=1180;height=770}, @{name='wide';width=1440;height=880})) {
         $width = [int][Math]::Ceiling($size.width * $dpi / 96.0)
         $height = [int][Math]::Ceiling($size.height * $dpi / 96.0)
         if ($width -gt $work.Width -or $height -gt $work.Height) {

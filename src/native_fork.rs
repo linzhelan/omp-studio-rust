@@ -2,6 +2,14 @@
 use super::*;
 
 pub(crate) fn branch_session(source: &data::Session, fork: rpc::VerifiedFork) -> data::Session {
+    branch_session_with_draft(source, fork, None)
+}
+
+fn branch_session_with_draft(
+    source: &data::Session,
+    fork: rpc::VerifiedFork,
+    edit_draft: Option<String>,
+) -> data::Session {
     let parent = source.id.clone();
     let title: String = source.title.chars().take(100).collect();
     let entry_id = fork.entry_id.clone();
@@ -10,7 +18,9 @@ pub(crate) fn branch_session(source: &data::Session, fork: rpc::VerifiedFork) ->
         project: source.project.clone(),
         title: format!(
             "{title} · {}",
-            if entry_id.is_some() {
+            if edit_draft.is_some() {
+                "修改问题 / 重答"
+            } else if entry_id.is_some() {
                 "节点分支"
             } else {
                 "分支"
@@ -35,7 +45,10 @@ pub(crate) fn branch_session(source: &data::Session, fork: rpc::VerifiedFork) ->
         }),
         ..Default::default()
     };
-    if let Some(id) = entry_id {
+    if let Some(draft) = edit_draft {
+        branch.draft = draft;
+        branch.add("通知", format!("已从 {title} 的原生用户消息创建独立修改分支。OMP 已核验回到该问题之前；原问题的纯文本已放入本分支草稿。你可以编辑或原样再次发送以获得新回答。尚未发送模型请求，不会自动执行任何工具；原会话历史、草稿、快照与费用保持独立。原附件不会自动重发，请在发送前检查文本引用与重新添加所需附件。项目工作目录没有随分支恢复。"));
+    } else if let Some(id) = entry_id {
         branch.add("通知",format!("已从 {title} 的原生消息节点 {id} 创建 OMP 分支。OMP 保留该节点及其原生祖先，不重放后续消息；必要工具结果可随同保留。Studio 从分支点记录新消息和费用；原会话历史、草稿、快照保持独立。"));
     } else {
         branch.add("通知",format!("已创建原生 OMP 分支，来源：{title}。OMP 已保留原会话上下文；Studio 从这个分支点记录新消息，旧消息、快照、草稿和费用仍在原会话中。可通过会话菜单查看来源。"));
@@ -51,6 +64,27 @@ impl Studio {
         &mut self,
         i: usize,
         selection: Option<rpc::EntrySelection>,
+    ) -> Result<()> {
+        self.start_native_transition(i, selection, false)
+    }
+
+    pub(crate) fn start_native_edit_at(
+        &mut self,
+        i: usize,
+        selected: rpc::EntrySelection,
+    ) -> Result<()> {
+        ensure!(
+            selected.choice.can_edit_text(),
+            "请选择完整纯文本原生用户消息"
+        );
+        self.start_native_transition(i, Some(selected), true)
+    }
+
+    fn start_native_transition(
+        &mut self,
+        i: usize,
+        selection: Option<rpc::EntrySelection>,
+        editing: bool,
     ) -> Result<()> {
         ensure!(self.save_enabled, "历史记录只读，不能创建分支");
         self.ensure_idle_session(i)?;
@@ -101,7 +135,12 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    agent.fork_native_at(&id, &project, selection.as_ref())
+                    if editing {
+                        agent.fork_native_edit(&id, &project, selection.as_ref().context("缺少已确认的原生用户消息")?)
+                            .map(|(fork, draft)| (fork, Some(draft)))
+                    } else {
+                        agent.fork_native_at(&id, &project, selection.as_ref()).map(|fork| (fork, None))
+                    }
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("原生分支结果未知，未创建本地分支")));
                 Ok((i, id, project, ticket, result))
@@ -122,21 +161,20 @@ impl Studio {
                     return;
                 };
                 match result {
-                    Ok(fork) => {
+                    Ok((fork, draft)) => {
                         if s.store.sessions.iter().any(|item| item.id == fork.id) {
                             s.report(Err(anyhow::anyhow!("新原生 ID 与本地历史冲突，未注册分支")));
                             return;
                         }
                         let source_file = fork.source_file.clone();
-                        let branch = branch_session(source, fork);
+                        let editing = draft.is_some();
+                        let branch = if editing { branch_session_with_draft(source, fork, draft) } else { branch_session(source, fork) };
                         s.store.sessions[i].native_session_file = Some(source_file);
                         let title = branch.title.clone();
                         s.store.sessions.push(branch);
                         s.dirty = true;
                         s.usage_stale = true;
-                        s.info(format!(
-                            "原生分支已确认：{title}。请在会话列表打开；原会话可重新连接。"
-                        ));
+                        s.info(if editing {format!("原生修改分支已确认：{title}。在会话列表打开以编辑或重新发送草稿；原会话保留，尚未发送模型请求。") } else {format!("原生分支已确认：{title}。请在会话列表打开；原会话可重新连接。")});
                         s.save();
                     }
                     Err(error) => s.report(Err(error)),
@@ -152,6 +190,46 @@ mod tests {
     use super::branch_session;
     use crate::{data, rpc};
     use std::path::PathBuf;
+    #[test]
+    fn edit_branch_prefills_only_new_session_and_preserves_source() {
+        let mut original = data::Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "source".into(),
+            draft: "source unsent draft".into(),
+            popout_draft: "source popout draft".into(),
+            tokens: 500,
+            cost: 0.3,
+            ..Default::default()
+        };
+        original.add("你", "original question");
+        let id = uuid::Uuid::new_v4().to_string();
+        let branch = super::branch_session_with_draft(
+            &original,
+            rpc::VerifiedFork {
+                id: id.clone(),
+                native_file: PathBuf::from("child.jsonl"),
+                source_file: PathBuf::from("parent.jsonl"),
+                inherited_tokens: 100,
+                inherited_cost: 0.1,
+                model: "studio/test".into(),
+                thinking: "off".into(),
+                entry_id: Some("native-user".into()),
+                parent_reference: Some("/parent.jsonl".into()),
+            },
+            Some("original question".into()),
+        );
+        assert_eq!(branch.id, id);
+        assert_eq!(branch.draft, "original question");
+        assert!(branch.popout_draft.is_empty());
+        assert_eq!(branch.tokens, 0);
+        assert_eq!(branch.cost, 0.);
+        assert_eq!(branch.messages.len(), 1);
+        assert_eq!(original.draft, "source unsent draft");
+        assert_eq!(original.popout_draft, "source popout draft");
+        assert_eq!(original.tokens, 500);
+        assert_eq!(original.messages.len(), 1);
+    }
+
     #[test]
     fn new_branch_keeps_source_and_starts_new_drafts_and_usage() {
         let mut original = data::Session {
