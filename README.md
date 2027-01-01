@@ -6,7 +6,7 @@
 
 ## Windows 快速开始
 
-1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
+1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。首个经 Windows 完整门禁构建的预览版 [直接下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d5c23e10)（包含 ZIP、MSI 与 SHA256SUMS）。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 登录账号」。在终端右上角点击向上箭头查看服务商列表，输入对应序号，按回车并按提示授权。之后回到工作台新建对话。

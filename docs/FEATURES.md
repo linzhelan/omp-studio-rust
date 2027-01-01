@@ -112,3 +112,9 @@ Windows 首版所有五项门禁及 ZIP 打包已成功；MSI 在 WiX ICE64 目�
 第二轮真实 UI 验证：58 条默认测试及两个单独外部测试（官方 Runtime 19.9.2、本地测试模型，以及官方公共发布元数据）均成功；Linux 调试构建通过。原生程序实际打开多文件标签并保留两份独立未保存草稿，外部改动检测提示及时且禁止覆盖，显式放弃一个标签仍保留另一份草稿，另一个保存成功。真实 OMP 新增文件、逐次权限确认、并排差异、打开关联文件、返回审查和原生上下文分类读取均成功。实际截图：[工作台](workbench.png)、[多标签](editor-tabs.png)、[外部冲突保护](editor-conflict.png)、[左右 Diff](review.png)、[上下文分类](context.png)。第二轮 Windows 仍待验收。
 
 附件增强：59 条常规测试全部通过（另两个外部烟测已单独通过），Linux debug 构建成功。真实 X11 剪贴板 PNG 粘贴，图像尺寸/缩略图/字节数可见，未自动发送；移除附件后普通文本粘贴保持正常。真实项目路径搜索面板能选中文件并插入原生 OMP @ 路径；无自动发送。见 [附件](attachment.png) 与 [路径引用](reference.png)。系统文件拖放及 Windows 剪贴板需对应桌面回归。
+
+### 首个 Windows 预览已发布
+
+[windows-preview-d5c23e10](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d5c23e10)：[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53197786901) 全五项门禁均通过，ZIP、MSI、SHA256SUMS 资产发布成功；实际下载了清单，其 SHA256 及两项资产摘要与 GitHub 发布 API 一致。未在 Windows 桌面实测安装与 DPI/IME。该发布是第一轮稳定预览，第二轮改进在后续版本。
+
+第二轮 Agent Hub 增强（真实原生层级、终止历史、显式进程暂停/恢复及实际子任务控制）、MCP 真实单服务连接/工具列表与禁用导入、编辑器 Unicode 查找替换/选区引用已实现并等待最终集成测试。官方 OMP 不支持子 Agent 复活/重试和单个暂停操作，不伪造。MCP 隔离真实 runtime 测试明确选中的模拟服务连接成功，未启动其余服务或调用工具。详见 [MCP.md](MCP.md)。

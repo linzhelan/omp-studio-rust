@@ -142,8 +142,9 @@ fn progress(p: &V) -> Div {
     }
     for t in p["recentTools"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
         .rev()
         .take(3)
         .rev()
@@ -161,8 +162,9 @@ fn progress(p: &V) -> Div {
     }
     for l in p["recentOutput"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
         .rev()
         .take(3)
         .rev()

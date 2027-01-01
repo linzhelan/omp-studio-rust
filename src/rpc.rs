@@ -1337,7 +1337,6 @@ impl Live {
                         | "cycle_thinking_level"
                         | "set_fast_mode"
                         | "set_slow_mode"
-                        | "set_paused"
                         | "resume"
                         | "abort"
                         | "abort_and_restore_queue"

@@ -13,6 +13,6 @@ if (-not $wix) { throw 'WiX Toolset v3 is required for the Windows installer' }
 New-Item -ItemType Directory -Force release,target/wix | Out-Null
 & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dProductVersion=$version" "-dSourceDir=$(Join-Path $root 'dist')" -out target/wix/studio.wixobj scripts/installer.wxs
 if ($LASTEXITCODE -ne 0) { throw 'WiX compilation failed' }
-& (Join-Path $wix 'light.exe') -nologo -out release/OMP-Studio-Windows-x64.msi target/wix/studio.wixobj
+& (Join-Path $wix 'light.exe') -nologo -pdbout target/wix/studio.wixpdb -out release/OMP-Studio-Windows-x64.msi target/wix/studio.wixobj
 if ($LASTEXITCODE -ne 0) { throw 'WiX linking failed' }
 Write-Host 'Installer: release/OMP-Studio-Windows-x64.msi'
