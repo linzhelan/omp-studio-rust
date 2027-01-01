@@ -1,16 +1,20 @@
 //! Local-only images carried by OMP's authenticated RPC transport.
-//! No URI resolution, local path lookup, HTTP, or external image loader is used.
+//! Only a bounded background worker decodes untrusted bytes. No URI or path resolution.
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::{prelude::*, *};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
     io::Cursor,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{SyncSender, sync_channel},
     },
+    time::Duration,
 };
 
 const IMAGE_BYTES: usize = 1_024_000;
@@ -22,52 +26,45 @@ const THUMB_HEIGHT: u32 = 160;
 pub const MAX_MESSAGE_IMAGES: usize = 8;
 const HISTORY_IMAGES: usize = 96;
 const HISTORY_BYTES: usize = 16_000_000;
+// Reserve the worst-case encoded + decoded thumbnail, including PNG overhead.
+const THUMB_RESERVE: usize = THUMB_WIDTH as usize * THUMB_HEIGHT as usize * 8 + 8192;
+const WORK_QUEUE: usize = HISTORY_IMAGES + 2;
+static REVISION: AtomicU64 = AtomicU64::new(0);
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct InlineImage {
+#[serde(transparent)]
+pub struct InlineImage(Arc<ImagePayload>);
+#[derive(Serialize, Deserialize)]
+struct ImagePayload {
     mime_type: String,
     data: Arc<str>,
     #[serde(skip)]
-    preview: Option<Arc<Image>>,
-    #[serde(skip)]
-    dimensions: (u32, u32),
+    status: Mutex<DecodeState>,
 }
-
-/// Counts compressed originals, encoded previews and their decoded pixel memory.
-/// The same budget covers persisted and temporary streaming images across sessions.
-#[derive(Clone, Debug)]
-pub struct Budget {
-    bytes: usize,
-    count: usize,
+#[derive(Clone, Default)]
+enum DecodeState {
+    #[default]
+    Unscheduled,
+    Loading,
+    Ready {
+        preview: Arc<Image>,
+        dimensions: (u32, u32),
+    },
+    Failed,
 }
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            bytes: HISTORY_BYTES,
-            count: HISTORY_IMAGES,
-        }
+impl ImagePayload {
+    fn status(&self) -> DecodeState {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
-}
-impl Budget {
-    pub fn account(&mut self, image: &InlineImage) -> bool {
-        let cost = image.memory();
-        if self.count == 0 || self.bytes < cost {
-            return false;
-        }
-        self.bytes -= cost;
-        self.count -= 1;
-        true
+    fn set_status(&self, state: DecodeState) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = state;
     }
-    pub fn refund(&mut self, image: &InlineImage) {
-        self.bytes = self.bytes.saturating_add(image.memory()).min(HISTORY_BYTES);
-        self.count = self.count.saturating_add(1).min(HISTORY_IMAGES);
-    }
-    fn can_decode(&self, encoded: usize) -> bool {
-        self.count > 0 && encoded <= ENCODED_BYTES && encoded <= self.bytes
-    }
-}
-
-impl InlineImage {
     fn format(&self) -> Result<image::ImageFormat> {
         match self.mime_type.as_str() {
             "image/png" => Ok(image::ImageFormat::Png),
@@ -82,7 +79,9 @@ impl InlineImage {
             "图片编码过大"
         );
         let format = self.format()?;
-        let bytes = STANDARD.decode(self.data.as_bytes()).context("无效图片编码")?;
+        let bytes = STANDARD
+            .decode(self.data.as_bytes())
+            .context("无效图片编码")?;
         ensure!(
             !bytes.is_empty() && bytes.len() <= IMAGE_BYTES,
             "图片体积超过限制"
@@ -111,29 +110,130 @@ impl InlineImage {
         );
         reader().decode().context("图片无法解码")
     }
-    fn preview_png(decoded: &image::DynamicImage, w: u32, h: u32) -> Result<Arc<Image>> {
-        let mut out = Cursor::new(Vec::new());
-        decoded
-            .thumbnail(w, h)
-            .write_to(&mut out, image::ImageFormat::Png)?;
-        Ok(Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            out.into_inner(),
-        )))
+}
+fn preview_png(decoded: &image::DynamicImage, w: u32, h: u32) -> Result<Arc<Image>> {
+    let mut out = Cursor::new(Vec::new());
+    decoded
+        .thumbnail(w, h)
+        .write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        out.into_inner(),
+    )))
+}
+type ViewerState = Mutex<DecodeState>;
+enum Job {
+    Thumb(Weak<ImagePayload>),
+    Viewer(Weak<ImagePayload>, Weak<ViewerState>),
+}
+/// A single worker bounds full decode concurrency (including the enlarged view).
+/// Queue entries are Weak references: cancel deleted/replaced previews without
+/// retaining their raw bytes. No work waits on the UI thread.
+fn enqueue(job: Job) -> Result<()> {
+    static WORKER: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = sync_channel(WORK_QUEUE);
+        let thread = std::thread::Builder::new()
+            .name("studio-media".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        Job::Thumb(payload) => {
+                            if let Some(payload) = payload.upgrade() {
+                                let state = decode_preview(&payload, THUMB_WIDTH, THUMB_HEIGHT);
+                                payload.set_status(state);
+                                REVISION.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                        Job::Viewer(payload, target) => {
+                            if let (Some(payload), Some(target)) =
+                                (payload.upgrade(), target.upgrade())
+                            {
+                                let result = decode_preview(&payload, 1400, 1000);
+                                *target.lock().unwrap_or_else(|e| e.into_inner()) = result;
+                            }
+                        }
+                    }
+                }
+            });
+        thread.ok().map(|_| tx)
+    });
+    worker
+        .as_ref()
+        .context("图片后台线程不可用")?
+        .try_send(job)
+        .map_err(|_| anyhow::anyhow!("图片后台队列繁忙，请稍后重试"))
+}
+fn decode_preview(payload: &ImagePayload, w: u32, h: u32) -> DecodeState {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let decoded = payload.decode()?;
+        let dimensions = (decoded.width(), decoded.height());
+        let preview = preview_png(&decoded, w, h)?;
+        Ok::<_, anyhow::Error>(DecodeState::Ready {
+            preview,
+            dimensions,
+        })
+    }));
+    match result {
+        Ok(Ok(state)) => state,
+        _ => DecodeState::Failed,
     }
-    fn validate(&mut self, budget: &mut Budget) -> Result<()> {
-        ensure!(budget.can_decode(self.data.len()), "本地图片预算不足");
-        let decoded = self.decode()?;
-        self.dimensions = (decoded.width(), decoded.height());
-        self.preview = Some(Self::preview_png(&decoded, THUMB_WIDTH, THUMB_HEIGHT)?);
-        ensure!(budget.account(self), "本地图片预算不足");
-        Ok(())
+}
+
+/// Reserve proactively before scheduling decoded pixels. The same budget covers
+/// persisted and temporary streaming images across sessions.
+#[derive(Clone, Debug)]
+pub struct Budget {
+    bytes: usize,
+    count: usize,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: HISTORY_BYTES,
+            count: HISTORY_IMAGES,
+        }
     }
+}
+impl Budget {
+    pub fn account(&mut self, image: &InlineImage) -> bool {
+        let cost = image.memory();
+        if self.count == 0 || self.bytes < cost {
+            return false;
+        }
+        self.bytes -= cost;
+        self.count -= 1;
+        true
+    }
+    pub fn refund(&mut self, image: &InlineImage) {
+        self.bytes = self.bytes.saturating_add(image.memory()).min(HISTORY_BYTES);
+        self.count = self.count.saturating_add(1).min(HISTORY_IMAGES);
+    }
+    fn can_decode(&self, encoded: usize) -> bool {
+        self.count > 0
+            && encoded > 0
+            && encoded <= ENCODED_BYTES
+            && encoded.saturating_add(THUMB_RESERVE) <= self.bytes
+    }
+}
+impl InlineImage {
     fn memory(&self) -> usize {
-        self.data.len()
-            + self.preview.as_ref().map_or(0, |img| {
-                img.bytes.len() + THUMB_WIDTH as usize * THUMB_HEIGHT as usize * 4
-            })
+        self.0.data.len().saturating_add(THUMB_RESERVE)
+    }
+    fn schedule(&self, budget: &mut Budget) -> Result<()> {
+        ensure!(
+            budget.can_decode(self.0.data.len()),
+            "图片过大或本地图片预算不足"
+        );
+        self.0.format()?;
+        ensure!(budget.account(self), "图片预算不足");
+        self.0.set_status(DecodeState::Loading);
+        if let Err(e) = enqueue(Job::Thumb(Arc::downgrade(&self.0))) {
+            self.0.set_status(DecodeState::Failed);
+            budget.refund(self);
+            return Err(e);
+        }
+        Ok(())
     }
     pub fn from_block(block: &Value, budget: &mut Budget) -> Result<Self> {
         ensure!(block["type"] == "image", "非图像内容");
@@ -144,22 +244,31 @@ impl InlineImage {
             matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
             "不支持的图片类型"
         );
-        let mut img = Self {
+        let img = Self(Arc::new(ImagePayload {
             mime_type: mime.into(),
             data: data.into(),
-            preview: None,
-            dimensions: (0, 0),
-        };
-        img.validate(budget)?;
+            status: Mutex::default(),
+        }));
+        img.schedule(budget)?;
         Ok(img)
     }
     pub fn matches(&self, block: &Value) -> bool {
         block["type"] == "image"
-            && block["mimeType"].as_str() == Some(&self.mime_type)
-            && block["data"].as_str() == Some(self.data.as_ref())
+            && block["mimeType"].as_str() == Some(self.0.mime_type.as_str())
+            && block["data"].as_str() == Some(self.0.data.as_ref())
+    }
+    pub fn failed(&self) -> bool {
+        matches!(self.0.status(), DecodeState::Failed)
     }
 }
 pub fn collect(content: &Value, budget: &mut Budget) -> (Vec<InlineImage>, usize) {
+    collect_reusing(content, budget, Vec::new())
+}
+pub fn collect_reusing(
+    content: &Value,
+    budget: &mut Budget,
+    mut previous: Vec<InlineImage>,
+) -> (Vec<InlineImage>, usize) {
     let mut images = Vec::new();
     let mut skipped = 0usize;
     for block in content
@@ -172,25 +281,82 @@ pub fn collect(content: &Value, budget: &mut Budget) -> (Vec<InlineImage>, usize
             skipped = skipped.saturating_add(1);
             continue;
         }
-        match InlineImage::from_block(block, budget) {
-            Ok(img) => images.push(img),
-            Err(_) => skipped = skipped.saturating_add(1),
+        if let Some(i) = previous.iter().position(|image| image.matches(block)) {
+            let img = previous.swap_remove(i);
+            if !img.failed() && budget.account(&img) {
+                images.push(img);
+            } else {
+                skipped = skipped.saturating_add(1);
+            }
+        } else {
+            match InlineImage::from_block(block, budget) {
+                Ok(img) => images.push(img),
+                Err(_) => skipped = skipped.saturating_add(1),
+            }
         }
     }
     (images, skipped)
 }
-/// Revalidate on disk: no serialized dimensions, preview, or MIME are trusted.
+/// Schedule bounded revalidation on disk; raw persisted bytes cannot render
+/// until a worker verifies them. Failed payloads are purged by Studio::poll.
 pub fn restore(images: &mut Vec<InlineImage>, budget: &mut Budget) -> usize {
     let old = images.len();
     images.truncate(MAX_MESSAGE_IMAGES);
-    images.retain_mut(|img| img.validate(budget).is_ok());
+    images.retain(|img| img.schedule(budget).is_ok());
     old.saturating_sub(images.len())
 }
 
 /// GPUI-component TextView can resolve image or HTML sources itself. Keep the
 /// Markdown AST's text, links, code and tables; replace only automatic media
 /// and raw HTML with a notice, before handing content to TextView.
+// Transcript rendering may be refreshed for every streamed delta. Cache only
+// small immutable sanitized bodies, so unchanged visible messages don't
+// reparse the Markdown AST on every update. This never resolves an image URL.
 pub fn safe_markdown(source: &str) -> String {
+    const CACHE_BYTES: usize = 2 * 1024 * 1024;
+    const CACHE_ITEMS: usize = 128;
+    const CACHE_INPUT: usize = 32 * 1024;
+    type Entry = (u64, String, String);
+    type Cache = (usize, VecDeque<Entry>);
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    if source.len() > CACHE_INPUT {
+        return sanitize_markdown(source);
+    }
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    let key = hasher.finish();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, VecDeque::new())));
+    {
+        let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = state
+            .1
+            .iter()
+            .position(|(h, raw, _)| *h == key && raw == source)
+        {
+            if let Some(entry) = state.1.remove(index) {
+                let result = entry.2.clone();
+                state.1.push_back(entry);
+                return result;
+            }
+        }
+    }
+    let result = sanitize_markdown(source);
+    let cost = source.len() + result.len();
+    if cost <= CACHE_BYTES {
+        let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+        while state.1.len() >= CACHE_ITEMS || state.0.saturating_add(cost) > CACHE_BYTES {
+            if let Some((_, raw, safe)) = state.1.pop_front() {
+                state.0 = state.0.saturating_sub(raw.len() + safe.len());
+            } else {
+                break;
+            }
+        }
+        state.0 += cost;
+        state.1.push_back((key, source.to_owned(), result.clone()));
+    }
+    result
+}
+fn sanitize_markdown(source: &str) -> String {
     use markdown::mdast::Node;
     fn ranges(node: &Node, out: &mut Vec<(usize, usize, &'static str)>) {
         let notice = match node {
@@ -242,12 +408,14 @@ impl Drop for PreviewGuard {
 }
 struct Viewer {
     _guard: PreviewGuard,
-    picture: Arc<Image>,
+    _image: InlineImage,
+    state: Arc<ViewerState>,
     dimensions: (u32, u32),
 }
 impl Render for Viewer {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut body = div()
             .size_full()
             .flex()
             .flex_col()
@@ -257,46 +425,82 @@ impl Render for Viewer {
             .child(div().text_color(white()).child(format!(
                 "图片预览 · 原始 {}×{} · 适屏显示",
                 self.dimensions.0, self.dimensions.1
-            )))
-            .child(
-                div().flex_1().min_h_0().w_full().child(
-                    img(self.picture.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                ),
-            )
+            )));
+        body = match state {
+            DecodeState::Ready { preview, .. } => body.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(img(preview).size_full().object_fit(ObjectFit::Contain)),
+            ),
+            DecodeState::Failed => body.child(
+                div()
+                    .text_color(white())
+                    .child("无法放大预览（图片损坏或后台忙），请关闭后重试。"),
+            ),
+            _ => body.child(div().text_color(white()).child("正在后台生成适屏预览…")),
+        };
+        body
     }
 }
 fn open_viewer(image: InlineImage, cx: &mut App) {
-    // One preview at a time; never multiply full-image decode buffers by clicks.
+    let DecodeState::Ready { dimensions, .. } = image.0.status() else {
+        return;
+    };
     if VIEWER_OPEN.swap(true, Ordering::AcqRel) {
         return;
     }
     let guard = PreviewGuard;
-    if let Ok(picture) = image
-        .decode()
-        .and_then(|decoded| InlineImage::preview_png(&decoded, 1400, 1000))
+    let state = Arc::new(Mutex::new(DecodeState::Loading));
+    if enqueue(Job::Viewer(
+        Arc::downgrade(&image.0),
+        Arc::downgrade(&state),
+    ))
+    .is_err()
     {
-        let dimensions = image.dimensions;
-        let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
-        let _ = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("OMP Studio · 图片预览".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |_, cx| {
-                cx.new(|_| Viewer {
-                    _guard: guard,
-                    picture,
-                    dimensions,
-                })
-            },
-        );
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = DecodeState::Failed;
     }
+    let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
+    let _ = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("OMP Studio · 图片预览".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |_, cx| {
+            cx.new(|cx: &mut Context<Viewer>| {
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        Timer::after(Duration::from_millis(75)).await;
+                        match this.update(cx, |viewer, cx| {
+                            let pending = matches!(
+                                *viewer.state.lock().unwrap_or_else(|e| e.into_inner()),
+                                DecodeState::Loading
+                            );
+                            if !pending {
+                                cx.notify();
+                            }
+                            pending
+                        }) {
+                            Ok(true) => {}
+                            _ => break,
+                        }
+                    }
+                })
+                .detach();
+                Viewer {
+                    _guard: guard,
+                    _image: image,
+                    state,
+                    dimensions,
+                }
+            })
+        },
+    );
 }
 pub fn strip<'a>(
     id: &str,
@@ -306,33 +510,42 @@ pub fn strip<'a>(
     let mut panel = div().flex().flex_col().gap_1();
     let mut row = div().flex().flex_wrap().gap_2();
     for (n, image) in images.into_iter().enumerate() {
-        let Some(preview) = image.preview.clone() else {
-            continue;
-        };
-        let target = image.clone();
-        row = row.child(
-            div()
-                .id(SharedString::from(format!("{id}-image-{n}")))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_1()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0xd8e3f2))
-                .child(
-                    img(preview)
-                        .w(px(THUMB_WIDTH as f32))
-                        .h(px(THUMB_HEIGHT as f32))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(div().text_xs().child(format!(
-                    "{}×{} · 点击放大",
-                    image.dimensions.0, image.dimensions.1
-                )))
-                .on_click(move |_, _, cx| open_viewer(target.clone(), cx)),
-        );
+        match image.0.status() {
+            DecodeState::Ready {
+                preview,
+                dimensions,
+            } => {
+                let target = image.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-image-{n}")))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0xd8e3f2))
+                        .child(
+                            img(preview)
+                                .w(px(THUMB_WIDTH as f32))
+                                .h(px(THUMB_HEIGHT as f32))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{}×{} · 点击放大", dimensions.0, dimensions.1)),
+                        )
+                        .on_click(move |_, _, cx| open_viewer(target.clone(), cx)),
+                );
+            }
+            DecodeState::Failed => {
+                row = row.child(div().p_2().text_xs().child("图片校验失败 · 未显示"))
+            }
+            _ => row = row.child(div().p_2().text_xs().child("正在后台校验图片…")),
+        }
     }
     panel = panel.child(row);
     if omitted > 0 {
@@ -347,12 +560,26 @@ pub fn strip<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
-    pub fn png_block() -> Value {
+    fn png_block() -> Value {
         let mut png = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(9, 7)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png.into_inner())})
+    }
+    fn wait(image: &InlineImage) -> DecodeState {
+        let start = std::time::Instant::now();
+        loop {
+            let status = image.0.status();
+            if matches!(status, DecodeState::Ready { .. } | DecodeState::Failed) {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "background media worker timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn genuine_rpc_image_and_restore() {
@@ -364,12 +591,23 @@ mod tests {
         );
         assert_eq!(images.len(), 1);
         assert_eq!(skipped, 1);
-        assert_eq!(images[0].dimensions, (9, 7));
-        assert!(images[0].preview.is_some());
+        assert!(matches!(
+            wait(&images[0]),
+            DecodeState::Ready {
+                dimensions: (9, 7),
+                ..
+            }
+        ));
         images = serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
-        assert!(images[0].preview.is_none());
+        assert!(matches!(images[0].0.status(), DecodeState::Unscheduled));
         assert_eq!(restore(&mut images, &mut Budget::default()), 0);
-        assert!(images[0].preview.is_some());
+        assert!(matches!(
+            wait(&images[0]),
+            DecodeState::Ready {
+                dimensions: (9, 7),
+                ..
+            }
+        ));
         assert!(
             InlineImage::from_block(
                 &json!({"type":"image","mimeType":"image/svg+xml","data":"dGVzdA=="}),
@@ -379,7 +617,7 @@ mod tests {
         );
     }
     #[test]
-    fn limit_and_invalid_payload() {
+    fn budget_and_invalid_payload_are_bounded() {
         let b = png_block();
         let (images, skipped) = collect(&Value::Array(vec![b.clone(); 12]), &mut Budget::default());
         assert_eq!(images.len(), MAX_MESSAGE_IMAGES);
@@ -387,7 +625,18 @@ mod tests {
         assert!(InlineImage::from_block(&b, &mut Budget { bytes: 1, count: 1 }).is_err());
         let mut bad = b;
         bad["mimeType"] = json!("image/jpeg");
-        assert!(InlineImage::from_block(&bad, &mut Budget::default()).is_err());
+        let bad = InlineImage::from_block(&bad, &mut Budget::default()).unwrap();
+        assert!(matches!(wait(&bad), DecodeState::Failed));
+    }
+    #[test]
+    fn final_frame_reuses_streaming_image_state() {
+        let b = png_block();
+        let mut budget = Budget::default();
+        let img = InlineImage::from_block(&b, &mut budget).unwrap();
+        budget.refund(&img);
+        let (images, skipped) = collect_reusing(&json!([b]), &mut budget, vec![img.clone()]);
+        assert_eq!(skipped, 0);
+        assert!(Arc::ptr_eq(&img.0, &images[0].0));
     }
     #[test]
     fn markdown_does_not_load_documents_or_urls() {

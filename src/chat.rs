@@ -4,6 +4,8 @@ use gpui_component::text::TextView;
 mod agent_hub;
 mod approval;
 mod attachments;
+pub(crate) mod completion;
+pub(crate) mod composer;
 mod references;
 pub mod transcript;
 use approval::{FieldKind, Form, FormOption};
@@ -17,7 +19,7 @@ use transcript::{Pager, Position};
 pub struct TranscriptView {
     pub timeline: Pager,
     search: Pager,
-    search_query: String,
+    search_index: transcript::SearchIndex,
     search_scroll: ScrollHandle,
 }
 
@@ -96,6 +98,14 @@ impl Studio {
             true
         } else {
             false
+        }
+    }
+
+    /// Call after changing an already-recorded message's searchable role/text.
+    /// New appends are detected automatically; this updates only the suffix.
+    pub fn invalidate_transcript_search(&mut self, i: usize, j: usize) {
+        if let Some(view) = self.transcripts.get_mut(&i) {
+            view.search_index.invalidate_from(j);
         }
     }
 
@@ -258,6 +268,7 @@ pub struct ReferenceSearch {
     loading: bool,
     result: references::SearchResult,
     error: String,
+    inline_token: Option<(String, completion::Context)>,
 }
 impl ReferenceSearch {
     fn reset(&mut self) {
@@ -267,6 +278,7 @@ impl ReferenceSearch {
         self.loading = false;
         self.result = references::SearchResult::default();
         self.error.clear();
+        self.inline_token = None;
         // A previous worker may still be running; its generation is invalidated.
     }
 }
@@ -605,18 +617,14 @@ impl Studio {
         );
         let command = text.trim_start().split_whitespace().next().unwrap_or("");
         ensure!(
-            !matches!(
-                command,
-                "/new"
-                    | "/fork"
-                    | "/branch"
-                    | "/session"
-                    | "/resume"
-                    | "/tree"
-                    | "/clear"
-                    | "/handoff"
-            ),
-            "请通过工作台切换会话或使用上下文面板清理；原生分支与交接暂不支持"
+            !command.starts_with('/')
+                || !completion::blocked_command(
+                    command,
+                    self.agents
+                        .get(&i)
+                        .map_or(&[], |a| a.state.commands.as_slice())
+                ),
+            "请通过工作台切换、迁移或清理会话；原生删除、分支及交接暂不支持"
         );
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
@@ -677,6 +685,7 @@ impl Studio {
                                 s.store.sessions[i].messages[message_idx]
                                     .text
                                     .push_str(&format!("\n快照失败：{error:#}"));
+                                s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error));
                             s.dirty = true;
@@ -711,7 +720,8 @@ impl Studio {
                             let msg = &mut session.messages[message_idx];
                             msg.role = "你".into();
                             msg.snapshot = Some(snapshot);
-                            s.record_user_images(i,message_idx,&image_blocks);
+                            s.record_user_images(i, message_idx, &image_blocks);
+                            s.invalidate_transcript_search(i, message_idx);
                             if s.follow_transcript(i) {
                                 s.scroll.scroll_to_bottom();
                             }
@@ -727,6 +737,7 @@ impl Studio {
                                 let msg = &mut s.store.sessions[i].messages[message_idx];
                                 msg.role = "发送失败".into();
                                 msg.text.push_str(&format!("\n{error:#}"));
+                                s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error));
                         }
@@ -755,8 +766,8 @@ impl Studio {
         let m = s.messages.last_mut().unwrap();
         m.snapshot = snapshot;
         m.original_prompt = Some(original);
-        let message_idx=s.messages.len()-1;
-        self.record_user_images(i,message_idx,&image_blocks);
+        let message_idx = s.messages.len() - 1;
+        self.record_user_images(i, message_idx, &image_blocks);
         self.dirty = true;
         if self.follow_transcript(i) {
             self.scroll.scroll_to_bottom();
@@ -783,6 +794,17 @@ impl Studio {
         } else {
             msg
         };
+        let command = msg.trim_start().split_whitespace().next().unwrap_or("");
+        ensure!(
+            !command.starts_with('/')
+                || !completion::blocked_command(
+                    command,
+                    self.agents
+                        .get(&i)
+                        .map_or(&[], |a| a.state.commands.as_slice())
+                ),
+            "请通过工作台切换、迁移或清理会话"
+        );
         let delay = self.val("minutes", cx);
         if !delay.trim().is_empty() {
             let n: i64 = delay.trim().parse()?;
@@ -1018,18 +1040,19 @@ impl Studio {
         let session = &self.store.sessions[i];
         ensure!(!session.deleted && !session.archived, "该会话已关闭");
         let reference = references::project_reference(&session.project, path)?;
-        let old = self.val("prompt", cx);
-        let mut next = old;
-        if !next.trim().is_empty() {
-            next.push(' ');
+        if !self.apply_inline_file_reference(&reference, w, cx)? {
+            let mut next = self.val("prompt", cx);
+            if !next.trim().is_empty() {
+                next.push(' ');
+            }
+            next.push_str(&reference.token);
+            if !next.ends_with(' ') {
+                next.push(' ');
+            }
+            ensure!(next.len() < PROMPT_WIRE_LIMIT, "输入过长，请先拆分");
+            self.set("prompt", next, w, cx);
+            self.keep_draft(cx);
         }
-        next.push_str(&reference.token);
-        if !next.ends_with(' ') {
-            next.push(' ');
-        }
-        ensure!(next.len() < PROMPT_WIRE_LIMIT, "输入过长，请先拆分");
-        self.set("prompt", next, w, cx);
-        self.keep_draft(cx);
         self.chat_panel = None;
         self.reference_search.reset();
         self.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
@@ -1794,7 +1817,7 @@ impl Studio {
                                     ),
                                     "请先结束运行和待确认请求"
                                 );
-                                s.agents.remove(&i);
+                                s.drop_agent(i);
                                 Ok(())
                             })),
                     )
@@ -1822,7 +1845,7 @@ impl Studio {
                                             || a.state.queued_count > 0),
                                         "请先结束当前运行、队列和确认请求"
                                     );
-                                    s.agents.remove(&i);
+                                    s.drop_agent(i);
                                     s.store.sessions[i].readonly = !s.store.sessions[i].readonly;
                                     s.info("模式将在下次连接 OMP 时生效");
                                     Ok(())
@@ -1833,7 +1856,7 @@ impl Studio {
                         btn(cx, if session.follow_runtime_approval {"切换每次询问"} else {"当前：每次询问（切换遵循 OMP）"}, I::Check, move |s,_,_| {
                             ensure!(s.save_enabled, "历史记录目前只读");
                             ensure!(!s.agents.get(&i).is_some_and(|a| a.state.busy || !a.state.requests.is_empty() || a.state.queued_count > 0), "请先结束当前任务、队列和审批");
-                            s.agents.remove(&i);
+                            s.drop_agent(i);
                             s.store.sessions[i].follow_runtime_approval = !s.store.sessions[i].follow_runtime_approval;
                             s.info("工具审批策略将在下次连接 OMP 时生效"); Ok(())
                         })
@@ -1870,50 +1893,56 @@ impl Studio {
         } else {
             String::new()
         };
-        // The normal path is O(PAGE_SIZE), not O(history length). Search still
-        // examines the complete history to preserve matches, but only mounts one
-        // bounded result page and retains a separate reading position.
+        // Normal rendering touches at most one page. Search indexes the full
+        // history once per query, then scans only new records or an edited suffix.
         let searching = !search_query.is_empty();
-        let matched: Vec<usize> = if searching {
-            session
-                .messages
-                .iter()
-                .enumerate()
-                .filter_map(|(j, m)| message_matches(m, &search_query).then_some(j))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let matching = if searching {
-            matched.len()
-        } else {
-            session.messages.len()
-        };
-        let (range, view_scroll, tail, following) = {
+        let (range, view_scroll, tail, following, matching, shown) = {
             let view = self.transcripts.entry(i).or_default();
-            if searching && view.search_query != search_query {
-                view.search_query = search_query.clone();
-                view.search.latest();
-                view.search_scroll = ScrollHandle::new();
-                view.search_scroll.scroll_to_bottom();
-            }
-            let (pager, handle) = if searching {
-                (&mut view.search, view.search_scroll.clone())
+            if searching {
+                if view.search_index.query() != search_query {
+                    view.search.latest();
+                    view.search_scroll = ScrollHandle::new();
+                    view.search_scroll.scroll_to_bottom();
+                }
+                let matches =
+                    view.search_index
+                        .refresh(&search_query, session.messages.len(), |j| {
+                            message_matches(&session.messages[j], &search_query)
+                        });
+                let matching = matches.len();
+                let handle = view.search_scroll.clone();
+                let range = view.search.range(matching, transcript_position(&handle));
+                let following = view.search.following();
+                if following && !transcript_position(&handle).at_bottom() {
+                    handle.scroll_to_bottom();
+                }
+                let shown = matches[range.clone()].to_vec();
+                (
+                    range,
+                    handle,
+                    view.search.is_tail(),
+                    following,
+                    matching,
+                    shown,
+                )
             } else {
-                (&mut view.timeline, self.scroll.clone())
-            };
-            let range = pager.range(matching, transcript_position(&handle));
-            let tail = pager.is_tail();
-            let following = pager.following();
-            if following && !transcript_position(&handle).at_bottom() {
-                handle.scroll_to_bottom();
+                let matching = session.messages.len();
+                let handle = self.scroll.clone();
+                let range = view.timeline.range(matching, transcript_position(&handle));
+                let following = view.timeline.following();
+                if following && !transcript_position(&handle).at_bottom() {
+                    handle.scroll_to_bottom();
+                }
+                let shown = range.clone().collect::<Vec<_>>();
+                (
+                    range,
+                    handle,
+                    view.timeline.is_tail(),
+                    following,
+                    matching,
+                    shown,
+                )
             }
-            (range, handle, tail, following)
-        };
-        let shown: Vec<usize> = if searching {
-            matched[range.clone()].to_vec()
-        } else {
-            range.clone().collect()
         };
         let show_live = !searching && tail;
         if self.chat_panel == Some(ChatPanel::Search) {
@@ -2153,8 +2182,12 @@ impl Studio {
                     );
                 }
             }
-            if !m.images.is_empty() || m.images_omitted>0 {
-                msg=msg.child(media::strip(&format!("message-{i}-{j}"),&m.images,m.images_omitted));
+            if !m.images.is_empty() || m.images_omitted > 0 {
+                msg = msg.child(media::strip(
+                    &format!("message-{i}-{j}"),
+                    &m.images,
+                    m.images_omitted,
+                ));
             }
             messages = messages.child(msg);
         }
@@ -2275,7 +2308,13 @@ impl Studio {
                 );
             }
             if !l.partial_images.is_empty() {
-                messages=messages.child(col().gap_1().child(hint("OMP · 流式图片")).child(media::strip(&format!("live-image-{i}"),l.partial_images.iter().map(|(_,img)|img),0)));
+                messages = messages.child(col().gap_1().child(hint("OMP · 流式图片")).child(
+                    media::strip(
+                        &format!("live-image-{i}"),
+                        l.partial_images.iter().map(|(_, img)| img),
+                        0,
+                    ),
+                ));
             }
             if let Some(q) = l.requests.front() {
                 messages = messages
@@ -2375,6 +2414,16 @@ impl Studio {
                             cx.notify();
                         }
                     }))
+                    .on_action(cx.listener(|s, _: &CompleteComposer, w, cx| {
+                        match s.complete_composer_first(w, cx) {
+                            Ok(true) => cx.notify(),
+                            Ok(false) => cx.propagate(),
+                            Err(e) => {
+                                s.report(Err(e));
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .capture_action(cx.listener(
                         move |s, _: &gpui_component::input::Paste, w, cx| {
                             // Do not change normal text or mixed clipboard input semantics.
@@ -2403,6 +2452,9 @@ impl Studio {
             .child(hint(
                 "拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件",
             ));
+        if let Some(panel) = self.composer_completion_panel(i, w, cx) {
+            composer = composer.child(panel);
+        }
         if let Some(files) = self.attachments.get(&i).filter(|files| !files.is_empty()) {
             let bytes = files.iter().map(Attachment::len).sum::<usize>();
             composer = composer.child(hint(format!(
@@ -2719,21 +2771,26 @@ impl Studio {
 /// TextView retains its parsed state by identity as the stream grows; code can
 /// be copied explicitly, never run as a command.
 pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> TextView {
-    TextView::markdown(SharedString::from(id), media::safe_markdown(&content), w, cx)
-        .selectable(true)
-        .code_block_actions(|block, _, _| {
-            let code = block.code().to_string();
-            row()
-                .id("copy-code")
-                .cursor_pointer()
-                .px_2()
-                .py_1()
-                .child(icon(I::Copy))
-                .child(hint("复制代码"))
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
-                })
-        })
+    TextView::markdown(
+        SharedString::from(id),
+        media::safe_markdown(&content),
+        w,
+        cx,
+    )
+    .selectable(true)
+    .code_block_actions(|block, _, _| {
+        let code = block.code().to_string();
+        row()
+            .id("copy-code")
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .child(icon(I::Copy))
+            .child(hint("复制代码"))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
+            })
+    })
 }
 
 #[cfg(test)]

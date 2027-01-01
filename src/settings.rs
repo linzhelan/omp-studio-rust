@@ -57,6 +57,7 @@ pub struct Panel {
     skill_editing: bool,
     confirm_skill: Option<PathBuf>,
     skill_update_pending: Option<SkillRow>,
+    skill_restore_pending: Option<SkillRow>,
     skill_update_ready: Option<native::PreparedSkillUpdate>,
     probe_pending: Option<native::ModelRow>,
     active_probe: Option<ActiveProbe>,
@@ -147,6 +148,7 @@ impl Studio {
         self.settings_panel.auth_login_pending = None;
         if self.settings_panel.loaded_project != self.project {
             self.settings_panel.skill_update_pending = None;
+            self.settings_panel.skill_restore_pending = None;
             self.discard_skill_stage();
         }
         self.settings_panel.busy = true;
@@ -452,6 +454,7 @@ impl Studio {
                 s.settings_panel.scope = Scope::User;
                 s.settings_panel.editing_mcp = None;
                 s.settings_panel.skill_update_pending = None;
+                s.settings_panel.skill_restore_pending = None;
                 s.discard_skill_stage();
                 Ok(())
             }))
@@ -464,6 +467,7 @@ impl Studio {
                         s.settings_panel.scope = Scope::Project;
                         s.settings_panel.editing_mcp = None;
                         s.settings_panel.skill_update_pending = None;
+                        s.settings_panel.skill_restore_pending = None;
                         s.discard_skill_stage();
                         Ok(())
                     },
@@ -951,7 +955,7 @@ impl Studio {
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
-                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.discard_skill_stage();
+                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -1605,16 +1609,17 @@ impl Studio {
             std::thread::spawn(move || drop(stage));
         }
     }
-    fn prepare_selected_skill_update(&mut self) -> Result<()> {
+    fn prepare_selected_skill_update(&mut self, restore: bool) -> Result<()> {
         ensure!(
             !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
             "请等待当前配置操作完成"
         );
-        let row = self
-            .settings_panel
-            .skill_update_pending
-            .take()
-            .context("请选择技能")?;
+        let row = if restore {
+            self.settings_panel.skill_restore_pending.take()
+        } else {
+            self.settings_panel.skill_update_pending.take()
+        }
+        .context("请选择技能")?;
         let inv = self
             .settings_panel
             .inventory
@@ -1640,7 +1645,11 @@ impl Studio {
                         native::agent_dir(&project)? == agent,
                         "OMP 配置目录已改变，请刷新"
                     );
-                    native::prepare_skill_update(&agent, &project, &row)
+                    if restore {
+                        native::prepare_skill_restore(&agent, &project, &row)
+                    } else {
+                        native::prepare_skill_update(&agent, &project, &row)
+                    }
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("技能暂存操作异常终止")));
                 Ok(result)
@@ -1678,7 +1687,11 @@ impl Studio {
         self.settings_panel.preview = None;
         self.settings_panel.skill_editing = false;
         self.settings_work(
-            "技能已更新，旧版本及原启用状态已备份；新版本保持关闭",
+            if prepared.is_restore() {
+                "已恢复旧版本，当前版本也已备份；恢复版本保持关闭"
+            } else {
+                "技能已更新，旧版本及原启用状态已备份；新版本保持关闭"
+            },
             move |agent, project| native::apply_skill_update(agent, project, prepared),
         )
     }
@@ -1701,6 +1714,7 @@ impl Studio {
             for (i, r) in rows.enumerate().take(150) {
                 let preview = r.clone();
                 let update = r.clone();
+                let restore = r.clone();
                 let toggle = r.clone();
                 let remove = r.clone();
                 let confirmed = state.confirm_skill.as_ref() == Some(&r.file);
@@ -1767,8 +1781,29 @@ impl Studio {
                                     move |s, _, _| {
                                         ensure!(!s.settings_panel.busy, "请等待当前配置操作");
                                         s.discard_skill_stage();
+                                        s.settings_panel.skill_restore_pending = None;
                                         s.settings_panel.skill_update_pending =
                                             Some(update.clone());
+                                        Ok(())
+                                    },
+                                ))
+                            },
+                        )
+                        .when(
+                            r.native.is_some()
+                                && r.provenance.as_ref().is_some_and(|p| p.backup.is_some())
+                                && !state.busy,
+                            |d| {
+                                d.child(action(
+                                    cx,
+                                    format!("skill-restore-{i}"),
+                                    "恢复上版",
+                                    move |s, _, _| {
+                                        ensure!(!s.settings_panel.busy, "请等待当前配置操作");
+                                        s.discard_skill_stage();
+                                        s.settings_panel.skill_update_pending = None;
+                                        s.settings_panel.skill_restore_pending =
+                                            Some(restore.clone());
                                         Ok(())
                                     },
                                 ))
@@ -1858,21 +1893,49 @@ impl Studio {
                     .child(hint(format!("原目录：{}",pending.file.parent().unwrap_or(&pending.file).display())))
                     .child(hint("已记录来源，下载前还会核对当前目录的文件与权限指纹；有本地修改、无法证明提交继承关系或内容不安全则拒绝。只下载和检查，不运行脚本。"))
                     .child(row().child(action(cx,"skill-update-cancel","取消",|s,_,_|{s.settings_panel.skill_update_pending=None;Ok(())}))
-                        .child(action(cx,"skill-update-download","确认下载暂存版本",|s,_,_|s.prepare_selected_skill_update()))));
+                        .child(action(cx,"skill-update-download","确认下载暂存版本",|s,_,_|s.prepare_selected_skill_update(false)))));
+            }
+        }
+        if let Some(pending) = &state.skill_restore_pending {
+            if let Some(receipt) = &pending.provenance {
+                result=result.child(card().child(title(format!("恢复 {} 的上个备份",pending.name)))
+                    .child(hint(format!("当前提交：{}",receipt.commit)))
+                    .child(hint(format!("待检查备份：{}",receipt.backup.as_deref().unwrap_or_default())))
+                    .child(hint("仅在本机检查 Studio 原生备份目录与来源记录，核对备份和当前版本指纹。不联网、不执行脚本。当前版本如果存在本地修改将不自动替换。"))
+                    .child(row().child(action(cx,"skill-restore-cancel","取消",|s,_,_|{s.settings_panel.skill_restore_pending=None;Ok(())}))
+                        .child(action(cx,"skill-restore-stage","检查并暂存备份",|s,_,_|s.prepare_selected_skill_update(true)))));
             }
         }
         if let Some(stage) = &state.skill_update_ready {
             let (files, bytes, executables) = stage.stats();
             let mut review = card()
-                .child(title("暂存版本审查"))
+                .child(title(if stage.is_restore() {
+                    "恢复备份审查（本地）"
+                } else {
+                    "暂存版本审查"
+                }))
                 .child(hint(format!("来源：{}", stage.source())))
                 .child(hint(format!(
-                    "旧提交：{}\n新提交：{}",
+                    "当前提交：{}\n拟安装提交：{}",
                     stage.old_commit(),
                     stage.new_commit()
                 )))
                 .child(hint(format!("原目录：{}", stage.original().display())))
                 .child(hint(format!("暂存目录：{}", stage.staged_dir().display())))
+                .when(stage.is_restore(), |d| {
+                    d.child(hint(format!(
+                        "原备份：{}；备份创建时：{}。恢复后仍保持关闭。",
+                        stage
+                            .restore_from()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        if stage.restored_was_enabled() == Some(true) {
+                            "启用"
+                        } else {
+                            "关闭"
+                        }
+                    )))
+                })
                 .child(hint(format!(
                     "{} 个文件 · {} 字节 · 仓库中 {} 个可执行文件（复制时不保留 Unix 执行权限）",
                     files, bytes, executables
@@ -1905,7 +1968,11 @@ impl Studio {
                         d.child(action(
                             cx,
                             "skill-stage-apply",
-                            "备份旧版并安装关闭版本",
+                            if stage.is_restore() {
+                                "备份当前并恢复旧版（关闭）"
+                            } else {
+                                "备份旧版并安装关闭版本"
+                            },
                             |s, _, _| s.apply_selected_skill_update(),
                         ))
                     })

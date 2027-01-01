@@ -42,6 +42,7 @@ pub struct PreparedSkillUpdate {
     old_row: SkillRow,
     old_receipt: SkillProvenance,
     new_receipt: SkillProvenance,
+    restore_from: Option<PathBuf>,
     pub preview: String,
     pub manifest: Vec<String>,
 }
@@ -70,6 +71,19 @@ impl PreparedSkillUpdate {
     }
     pub fn was_enabled(&self) -> bool {
         self.old_row.enabled
+    }
+    pub fn is_restore(&self) -> bool {
+        self.restore_from.is_some()
+    }
+    pub fn restore_from(&self) -> Option<&Path> {
+        self.restore_from.as_deref()
+    }
+    pub fn restored_was_enabled(&self) -> Option<bool> {
+        if self.is_restore() {
+            self.new_receipt.previously_enabled
+        } else {
+            None
+        }
     }
     pub fn changed(&self) -> bool {
         self.old_receipt.commit != self.new_receipt.commit
@@ -222,8 +236,19 @@ pub fn load_receipt(
     if !path.try_exists()? {
         return Ok(None);
     }
-    safe_metadata(&path, false)?;
-    let raw = bytes(&path, MAX_RECEIPT)?.context("来源记录不存在")?;
+    Ok(Some(read_valid_receipt(
+        &path, agent, project, scope, name,
+    )?))
+}
+fn read_valid_receipt(
+    path: &Path,
+    agent: &Path,
+    project: &Path,
+    scope: Scope,
+    name: &str,
+) -> Result<SkillProvenance> {
+    safe_metadata(path, false)?;
+    let raw = bytes(path, MAX_RECEIPT)?.context("来源记录不存在")?;
     let receipt: SkillProvenance =
         serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("来源记录格式错误"))?;
     ensure!(
@@ -236,8 +261,9 @@ pub fn load_receipt(
             && valid_hash(&receipt.digest, 64),
         "来源记录无效"
     );
-    Ok(Some(receipt))
+    Ok(receipt)
 }
+
 fn write_receipt(path: &Path, receipt: &SkillProvenance) -> Result<()> {
     if path.try_exists()? {
         safe_metadata(path, false)?;
@@ -640,6 +666,85 @@ pub fn prepare_skill_update(
         old_row: row.clone(),
         old_receipt: receipt,
         new_receipt,
+        restore_from: None,
+        preview,
+        manifest,
+    })
+}
+/// Stage the most recent Studio-created backup, without using Git or OMP.
+/// Both the installed tree and the backup receipt/tree are verified before
+/// copying. The existing backup remains untouched.
+pub fn prepare_skill_restore(
+    agent: &Path,
+    project: &Path,
+    row: &SkillRow,
+) -> Result<PreparedSkillUpdate> {
+    let scope = row.native.context("非原生技能不能恢复 Studio 备份")?;
+    let current = row.provenance.clone().context("没有可靠的技能来源记录")?;
+    verified_current(agent, project, row, &current)?;
+    let raw = current
+        .backup
+        .as_deref()
+        .context("没有已记录的 Studio 更新备份")?;
+    let base = scope_dir(agent, project, scope, false)?;
+    safe_metadata(&base, true)?;
+    let allowed = base.join(".studio-skill-backups");
+    safe_metadata(&allowed, true)?;
+    let path = PathBuf::from(raw);
+    ensure!(path.is_absolute(), "备份路径无效");
+    let leaf = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("备份目录名无效")?;
+    let prefix = format!("{}-", row.name);
+    let suffix = leaf.strip_prefix(&prefix).context("备份目录与技能不匹配")?;
+    let id = uuid::Uuid::parse_str(suffix).context("备份目录 ID 无效")?;
+    ensure!(id.to_string() == suffix, "备份目录 ID 无效");
+    // Validate lexical parent before touching the referenced path. A receipt
+    // cannot redirect restore to a different local folder or network share.
+    ensure!(
+        path.parent() == Some(allowed.as_path()),
+        "备份不在当前作用域的 Studio 恢复目录"
+    );
+    safe_metadata(&path, true)?;
+    let canonical = path.canonicalize()?;
+    ensure!(
+        canonical.parent() == Some(allowed.canonicalize()?.as_path()),
+        "备份路径越过允许目录"
+    );
+    let previous =
+        read_valid_receipt(&path.join("receipt.json"), agent, project, scope, &row.name)?;
+    ensure!(
+        previous.source == current.source
+            && previous.commit != current.commit
+            && previous.previously_enabled.is_some(),
+        "备份来源、提交或原启用状态不匹配"
+    );
+    let backup_skill = path.join("skill");
+    safe_metadata(&backup_skill, true)?;
+    let (digest, _) = tree_digest(&backup_skill)?;
+    ensure!(
+        digest == previous.digest,
+        "备份内容或权限已改变，不自动恢复"
+    );
+    let disabled = skill_root(agent, project, scope, false, true)?;
+    let temp = tempfile::tempdir_in(&disabled)?;
+    let staging = temp.path().join("skill");
+    copy_skill(&backup_skill, &staging, &mut 0, &mut 0)?;
+    let (copied_digest, _) = tree_digest(&staging)?;
+    ensure!(
+        copied_digest == previous.digest,
+        "备份复制后的文件指纹不匹配"
+    );
+    let preview = validate_skill_text(&staging.join("SKILL.md"))?;
+    let manifest = manifest(&staging)?;
+    Ok(PreparedSkillUpdate {
+        _temp: temp,
+        staging,
+        old_row: row.clone(),
+        old_receipt: current,
+        new_receipt: previous,
+        restore_from: Some(path),
         preview,
         manifest,
     })
@@ -795,6 +900,7 @@ mod tests {
             old_row: row,
             old_receipt: old,
             new_receipt: new,
+            restore_from: None,
             preview: "new".into(),
             manifest: vec![],
         };
@@ -804,7 +910,7 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(fs::read_to_string(&row.file).unwrap().ends_with("new"));
-        let receipt = row.provenance.unwrap();
+        let receipt = row.provenance.clone().unwrap();
         assert_eq!(receipt.previously_enabled, Some(true));
         let backup = PathBuf::from(receipt.backup.unwrap());
         assert!(
@@ -813,6 +919,39 @@ mod tests {
                 .ends_with("old")
         );
         assert!(backup.join("receipt.json").is_file());
+        let restored = prepare_skill_restore(&agent, Path::new(""), &row).unwrap();
+        assert!(restored.is_restore());
+        assert_eq!(restored.restored_was_enabled(), Some(true));
+        assert_eq!(restored.restore_from(), Some(backup.as_path()));
+        apply_skill_update(&agent, Path::new(""), restored).unwrap();
+        let mut row = scan_skills(&agent, Path::new(""), Scope::User, false)
+            .unwrap()
+            .remove(0);
+        assert!(fs::read_to_string(&row.file).unwrap().ends_with("old"));
+        assert!(!row.enabled && !active.exists());
+        assert!(backup.join("skill/SKILL.md").is_file());
+        let mut receipt = row.provenance.clone().unwrap();
+        let recovery = PathBuf::from(receipt.backup.clone().unwrap());
+        assert!(
+            fs::read_to_string(recovery.join("skill/SKILL.md"))
+                .unwrap()
+                .ends_with("new")
+        );
+        // A tampered receipt cannot direct reading an unrelated folder.
+        receipt.backup = Some(
+            d.path()
+                .join(format!("test-{}", uuid::Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        write_receipt(
+            &receipt_path(&agent, Path::new(""), Scope::User, "test", false).unwrap(),
+            &receipt,
+        )
+        .unwrap();
+        row.provenance = Some(receipt);
+        assert!(prepare_skill_restore(&agent, Path::new(""), &row).is_err());
+        assert!(fs::read_to_string(&row.file).unwrap().ends_with("old"));
     }
     #[test]
     fn locally_modified_or_unknown_skill_refuses_update_before_network() {
@@ -903,6 +1042,7 @@ mod tests {
             old_row: row,
             old_receipt: old,
             new_receipt: new,
+            restore_from: None,
             preview: "new".into(),
             manifest: vec![],
         };

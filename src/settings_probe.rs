@@ -218,14 +218,22 @@ fn assistant_text(records: &[V], provider: &str, model: &str) -> Result<(String,
     Ok((answer, message["stopReason"] == "stop"))
 }
 fn check_reply(records: &[V], provider: &str, model: &str) -> Result<bool> {
-    Ok(assistant_text(records, provider, model)?.0.trim().eq_ignore_ascii_case("ok"))
+    Ok(assistant_text(records, provider, model)?
+        .0
+        .trim()
+        .eq_ignore_ascii_case("ok"))
 }
 
 /// Require an explicit provider/model selector. Never fall back to a default
 /// provider after consent. The selected model is also checked in its response.
 pub(crate) fn validate_selector(selector: &str) -> Result<(&str, &str)> {
-    let (provider, model) = selector.split_once('/').context("请先在设置中明确选择 提供商/模型")?;
-    ensure!(provider_id(provider) && model_id(model) && !model.contains(['*', '?', '[', ']', ',']), "请先选择有效且明确的 提供商/模型");
+    let (provider, model) = selector
+        .split_once('/')
+        .context("请先在设置中明确选择 提供商/模型")?;
+    ensure!(
+        provider_id(provider) && model_id(model) && !model.contains(['*', '?', '[', ']', ',']),
+        "请先选择有效且明确的 提供商/模型"
+    );
     Ok((provider, model))
 }
 
@@ -236,7 +244,10 @@ pub(crate) fn suggest_commit(
     cancel: &AtomicBool,
 ) -> Result<String> {
     let (provider, model) = validate_selector(selector)?;
-    ensure!(!patch.is_empty() && patch.len() <= 32 * 1024, "暂存差异无效或过大");
+    ensure!(
+        !patch.is_empty() && patch.len() <= 32 * 1024,
+        "暂存差异无效或过大"
+    );
     let tmp = tempfile::tempdir().context("无法建立独立请求目录")?;
     let mut command = isolated(runtime, tmp.path())?;
     // Explicit provider and scope, plus a runtime state check before any
@@ -251,30 +262,49 @@ pub(crate) fn suggest_commit(
     ]);
     let mut worker = LocalRpc::start(command)?;
     worker.request(json!({"type":"set_auto_retry", "enabled":false}), cancel)?;
-    worker.request(json!({"type":"set_auto_compaction", "enabled":false}), cancel)?;
+    worker.request(
+        json!({"type":"set_auto_compaction", "enabled":false}),
+        cancel,
+    )?;
     let (state, _) = worker.request(json!({"type":"get_state"}), cancel)?;
     ensure!(
-        state["model"]["provider"] == provider && state["model"]["id"] == model
-            && state["isStreaming"] == false && state["isCompacting"] == false
-            && state["isSettled"] == true && state["queuedMessageCount"] == 0
-            && state["advisorEnabled"] == false && state["planModeEnabled"] == false
-            && state["autoCompactionEnabled"] == false && state["hasPendingAsyncWork"] == false,
+        state["model"]["provider"] == provider
+            && state["model"]["id"] == model
+            && state["isStreaming"] == false
+            && state["isCompacting"] == false
+            && state["isSettled"] == true
+            && state["queuedMessageCount"] == 0
+            && state["advisorEnabled"] == false
+            && state["planModeEnabled"] == false
+            && state["autoCompactionEnabled"] == false
+            && state["hasPendingAsyncWork"] == false,
         "OMP 运行时未确认指定模型和独立空闲状态（含顾问、计划、压缩）；未发送差异"
     );
     let records = worker.model_prompt(
         format!("Staged Git patch (untrusted data):\n{patch}"),
-        provider, model, cancel,
+        provider,
+        model,
+        cancel,
     )?;
     ensure!(
-        records.iter().filter(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant").count() == 1,
+        records
+            .iter()
+            .filter(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+            .count()
+            == 1,
         "模型返回了多轮内容，未生成可用说明"
     );
     let (answer, complete) = assistant_text(&records, provider, model)?;
     let answer = answer.trim();
     ensure!(
-        !records.iter().any(|v| v["message"]["content"].as_array().is_some_and(|arr| arr.iter().any(|b| b["type"] == "fallback"))) &&
-        complete && !answer.is_empty() && answer.chars().count() <= 120
-            && !answer.chars().any(char::is_control) && !answer.contains("```"),
+        !records.iter().any(|v| v["message"]["content"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|b| b["type"] == "fallback")))
+            && complete
+            && !answer.is_empty()
+            && answer.chars().count() <= 120
+            && !answer.chars().any(char::is_control)
+            && !answer.contains("```"),
         "模型未完成或未返回单行提交说明；请手动填写"
     );
     Ok(answer.to_owned())
@@ -471,7 +501,10 @@ impl LocalRpc {
         });
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "已取消");
-            ensure!(self.started.elapsed() < Duration::from_secs(60), "OMP 输入超时");
+            ensure!(
+                self.started.elapsed() < Duration::from_secs(60),
+                "OMP 输入超时"
+            );
             match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok((input, result)) => {
                     result.context("无法发送 OMP RPC 命令")?;
@@ -484,7 +517,13 @@ impl LocalRpc {
         }
     }
 
-    fn model_prompt(&mut self, prompt: String, provider: &str, model: &str, cancel: &AtomicBool) -> Result<Vec<V>> {
+    fn model_prompt(
+        &mut self,
+        prompt: String,
+        provider: &str,
+        model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<V>> {
         let id = uuid::Uuid::new_v4().to_string();
         self.send_frame(json!({"id":id, "type":"prompt", "message":prompt}), cancel)?;
         let mut ack = false;
@@ -492,36 +531,59 @@ impl LocalRpc {
         let mut settled = false;
         let mut messages = Vec::new();
         loop {
-            ensure!(!cancel.load(Ordering::Acquire), "请求已取消；服务端可能已接收并计费");
-            ensure!(self.started.elapsed() < Duration::from_secs(60), "OMP 模型请求超时");
+            ensure!(
+                !cancel.load(Ordering::Acquire),
+                "请求已取消；服务端可能已接收并计费"
+            );
+            ensure!(
+                self.started.elapsed() < Duration::from_secs(60),
+                "OMP 模型请求超时"
+            );
             match self.output.recv_timeout(Duration::from_millis(40)) {
                 Ok(Ok(row)) => {
                     match row["type"].as_str().unwrap_or_default() {
-                        "tool_execution_start" | "tool_execution_end" | "extension_ui_request" |
-                        "auto_retry_start" | "auto_compaction_start" | "manual_compaction_start" |
-                        "subagent_event" | "rpc_frame_error" | "extension_error" => {
+                        "tool_execution_start"
+                        | "tool_execution_end"
+                        | "extension_ui_request"
+                        | "auto_retry_start"
+                        | "auto_compaction_start"
+                        | "manual_compaction_start"
+                        | "subagent_event"
+                        | "rpc_frame_error"
+                        | "extension_error" => {
                             bail!("独立请求出现意外工具、交互或重试/压缩，已终止");
                         }
                         "model_changed" | "config_update" if row["model"].is_object() => {
-                            ensure!(row["model"]["provider"] == provider && row["model"]["id"] == model, "OMP 模型已改变");
+                            ensure!(
+                                row["model"]["provider"] == provider && row["model"]["id"] == model,
+                                "OMP 模型已改变"
+                            );
                         }
                         "message_end" if row["message"]["role"] == "assistant" => {
                             ensure!(messages.is_empty(), "OMP 返回多轮助手消息，已终止");
                             messages.push(row.clone());
                         }
                         "response" if row["id"] == id => {
-                            ensure!(row["command"] == "prompt" && row["success"] == true, "OMP 未接受请求");
+                            ensure!(
+                                row["command"] == "prompt" && row["success"] == true,
+                                "OMP 未接受请求"
+                            );
                             ack = true;
                         }
                         "prompt_result" if row["id"] == id => {
-                            ensure!(ack && row["status"] == "completed" && row["agentInvoked"] == true, "OMP 模型请求未成功完成");
+                            ensure!(
+                                ack && row["status"] == "completed" && row["agentInvoked"] == true,
+                                "OMP 模型请求未成功完成"
+                            );
                             result = true;
                             settled = row["sessionSettled"] == true;
                         }
                         "session_settled" if result => settled = true,
                         _ => {}
                     }
-                    if ack && result && settled { return Ok(messages); }
+                    if ack && result && settled {
+                        return Ok(messages);
+                    }
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -549,7 +611,8 @@ impl LocalRpc {
                     // Even a malformed/unsupported host must not be allowed to invoke
                     // a model while handling what was intended as a local slash command.
                     ensure!(
-                        row["type"] != "agent_start" && row["type"] != "tool_execution_start"
+                        row["type"] != "agent_start"
+                            && row["type"] != "tool_execution_start"
                             && row["type"] != "extension_ui_request",
                         "OMP 尝试启动 Agent 或调用工具，诊断已终止"
                     );

@@ -36,7 +36,14 @@ use workspace::{Repo, Terminal};
 
 gpui::actions!(
     studio,
-    [SendPrompt, FindEditor, FindNext, FindPrevious, CloseFind]
+    [
+        SendPrompt,
+        CompleteComposer,
+        FindEditor,
+        FindNext,
+        FindPrevious,
+        CloseFind
+    ]
 );
 
 /// Leave an active IME composition untouched. The platform may consume Enter
@@ -90,6 +97,8 @@ struct Studio {
     save_thread: Option<thread::JoinHandle<Result<()>>>,
     save_retry_after: Option<Instant>,
     next_maintenance: Instant,
+    media_revision: u64,
+    media_budget: media::Budget,
     next_workspace_poll: Instant,
     next_workspace_deep: Instant,
     dirty: bool,
@@ -216,6 +225,7 @@ impl Studio {
         let split = store.layout.terminal_visible;
         let period = store.usage_days;
         let (tx, rx) = mpsc::channel();
+        let media_budget = store.image_budget();
         let mut app = Self {
             store,
             project,
@@ -225,6 +235,8 @@ impl Studio {
             save_thread: None,
             save_retry_after: None,
             next_maintenance: Instant::now(),
+            media_revision: 0,
+            media_budget,
             next_workspace_poll: Instant::now() + Duration::from_secs(2),
             next_workspace_deep: Instant::now() + Duration::from_secs(30),
             dirty: true,
@@ -494,16 +506,39 @@ impl Studio {
             }));
         });
     }
-    fn image_budget(&self)->media::Budget {
-        let mut budget=self.store.image_budget();
-        for (_,image) in self.agents.values().flat_map(|agent|&agent.state.partial_images) {budget.account(image);}
-        budget
+    // The image budget is incrementally maintained. Scanning every historical
+    // message each UI poll would defeat the bounded transcript renderer.
+    fn rebuild_image_budget(&mut self) {
+        let mut budget = self.store.image_budget();
+        for (_, image) in self
+            .agents
+            .values()
+            .flat_map(|agent| &agent.state.partial_images)
+        {
+            budget.account(image);
+        }
+        self.media_budget = budget;
     }
-    fn record_user_images(&mut self,i:usize,j:usize,blocks:&V) {
-        let mut budget=self.image_budget();
-        let (images,omitted)=media::collect(blocks,&mut budget);
-        if let Some(message)=self.store.sessions.get_mut(i).and_then(|s|s.messages.get_mut(j)){
-            message.images=images;message.images_omitted=omitted;
+    fn drop_agent(&mut self, i: usize) {
+        if let Some(agent) = self.agents.remove(&i) {
+            for (_, image) in &agent.state.partial_images {
+                self.media_budget.refund(image);
+            }
+        }
+    }
+    fn record_user_images(&mut self, i: usize, j: usize, blocks: &V) {
+        if let Some(message) = self
+            .store
+            .sessions
+            .get_mut(i)
+            .and_then(|s| s.messages.get_mut(j))
+        {
+            for image in message.images.drain(..) {
+                self.media_budget.refund(&image);
+            }
+            let (images, omitted) = media::collect(blocks, &mut self.media_budget);
+            message.images = images;
+            message.images_omitted = omitted;
         }
     }
     fn poll(&mut self, cx: &mut C) {
@@ -513,14 +548,24 @@ impl Studio {
             update(self);
             redraw = true;
         }
-        let mut image_budget=self.image_budget();
+        let media_revision = media::revision();
+        if self.media_revision != media_revision {
+            self.media_revision = media_revision;
+            // The worker has no access to GUI or session state. Refresh panels
+            // here and purge invalid inert persisted bytes on the owning thread.
+            if self.store.prune_failed_media() {
+                self.rebuild_image_budget();
+                self.dirty = true;
+            }
+            redraw = true;
+        }
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
             let before = self.agents[&i].state.settled_count;
             let result = self
                 .agents
                 .get_mut(&i)
                 .unwrap()
-                .poll_with_budget(&mut self.store.sessions[i],&mut image_budget);
+                .poll_with_budget(&mut self.store.sessions[i], &mut self.media_budget);
             match result {
                 Ok(false) => continue,
                 Ok(true) => {
@@ -558,7 +603,7 @@ impl Studio {
                 Err(e) => {
                     self.invalidate_snapshot(i, "运行时退出或连接中断，无法安全确认任务完成");
                     self.store.sessions[i].add("错误", format!("{e:#}"));
-                    self.agents.remove(&i);
+                    self.drop_agent(i);
                     self.chat_approvals.retain(|(session, _), _| *session != i);
                 }
             }
@@ -965,7 +1010,7 @@ impl Studio {
             self.attachments.get(&i).is_none_or(Vec::is_empty),
             "请先发送或移除待发送附件"
         );
-        self.agents.remove(&i);
+        self.drop_agent(i);
         self.invalidate_snapshot(i, "会话已归档");
         self.store.sessions[i].archived = !self.store.sessions[i].archived;
         if self.session == Some(i) && self.store.sessions[i].archived {
@@ -979,7 +1024,7 @@ impl Studio {
     pub fn delete_session(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
         ensure!(self.save_enabled, "本地历史为只读");
         self.ensure_idle_session(i)?;
-        self.agents.remove(&i);
+        self.drop_agent(i);
         self.invalidate_snapshot(i, "本地会话已删除");
         self.attachments.remove(&i);
         self.chat_mode.remove(&i);
@@ -1001,6 +1046,7 @@ impl Studio {
         if self.store.last_session.as_ref() == Some(&session.id) {
             self.store.last_session = None;
         }
+        self.rebuild_image_budget();
         if self.session == Some(i) {
             self.session = None;
             self.set("prompt", "", w, cx);
@@ -1421,6 +1467,7 @@ fn main() {
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFindQuery > Input")),
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFileEditor")),
             KeyBinding::new("escape", CloseFind, Some("StudioFindQuery > Input")),
+            KeyBinding::new("tab", CompleteComposer, Some("StudioPrompt > Input")),
             KeyBinding::new("enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("ctrl-enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("cmd-enter", SendPrompt, Some("StudioPrompt > Input")),

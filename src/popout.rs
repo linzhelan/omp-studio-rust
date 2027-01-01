@@ -125,6 +125,9 @@ impl Popout {
         });
     }
     fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if composer_is_composing(&self.input, w, cx) {
+            return;
+        }
         let message = self.input.read(cx).value().trim().to_owned();
         if message.is_empty() {
             return;
@@ -152,6 +155,153 @@ impl Popout {
             Err(e) => self.error = format!("{e:#}"),
         }
         cx.notify();
+    }
+    fn choose_completion(
+        &mut self,
+        id: &str,
+        expected: &chat::completion::Context,
+        choice: &chat::completion::Choice,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let field = self.input.clone();
+        let now = chat::composer::current(&field, cx).context("补全位置已改变")?;
+        {
+            let s = self.studio.read(cx);
+            ensure!(
+                s.save_enabled
+                    && s.store
+                        .sessions
+                        .get(self.session)
+                        .is_some_and(|s| s.id == id && !s.deleted && !s.archived),
+                "会话已关闭或只读"
+            );
+            ensure!(
+                chat::composer::valid(
+                    &now,
+                    expected,
+                    choice,
+                    s.agents.get(&self.session).map(|a| &a.state)
+                ),
+                "运行时目录、Agent 或输入已变化，请重新选择"
+            );
+        }
+        chat::composer::replace(&field, expected, &choice.insertion, w, cx)?;
+        self.keep_draft(cx);
+        Ok(())
+    }
+    fn first_completion(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<bool> {
+        if composer_is_composing(&self.input, w, cx) {
+            return Ok(false);
+        }
+        let Some(token) = chat::composer::current(&self.input, cx) else {
+            return Ok(false);
+        };
+        let (id, choice) = {
+            let s = self.studio.read(cx);
+            let id = s
+                .store
+                .sessions
+                .get(self.session)
+                .context("会话已关闭")?
+                .id
+                .clone();
+            let choice =
+                chat::composer::options(&token, s.agents.get(&self.session).map(|a| &a.state))
+                    .into_iter()
+                    .next();
+            (id, choice)
+        };
+        let Some(choice) = choice else {
+            return Ok(false);
+        };
+        self.choose_completion(&id, &token, &choice, w, cx)?;
+        Ok(true)
+    }
+    fn completion_panel(&self, w: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        if composer_is_composing(&self.input, w, cx) {
+            return None;
+        }
+        let token = chat::composer::current(&self.input, cx)?;
+        let (id, ready, connected, picks) = {
+            let s = self.studio.read(cx);
+            let session = s
+                .store
+                .sessions
+                .get(self.session)
+                .filter(|r| !r.deleted && !r.archived && s.save_enabled)?;
+            let live = s.agents.get(&self.session).map(|a| &a.state);
+            (
+                session.id.clone(),
+                live.is_some_and(|l| l.ready),
+                live.is_some(),
+                chat::composer::options(&token, live),
+            )
+        };
+        let mention = matches!(token.trigger, chat::completion::Trigger::Mention { .. });
+        if picks.is_empty() && matches!(token.trigger, chat::completion::Trigger::Subcommand { .. })
+        {
+            return None;
+        }
+        let mut d = card().gap_1().child(hint(if mention {
+            "原生 Agent 引用 · 只填入 agent:// URI"
+        } else {
+            "原生 OMP 指令 · 只填入草稿，发送时才执行"
+        }));
+        if picks.is_empty() {
+            if mention {
+                d = d.child(hint(
+                    "无匹配的本会话原生 Agent；项目文件请使用主窗口引用面板。",
+                ));
+            } else if !connected {
+                d = d.child(Self::action(
+                    cx,
+                    "pop-native-connect",
+                    "连接 OMP 获取原生指令",
+                    move |p, _, cx| {
+                        let i = p.session;
+                        let result = p.studio.update(cx, |s, cx| {
+                            let result = s.connect_composer_catalog(i, &id);
+                            cx.notify();
+                            result
+                        });
+                        if let Err(e) = result {
+                            p.error = format!("{e:#}");
+                            cx.notify();
+                        }
+                    },
+                ));
+            } else if !ready {
+                d = d.child(hint("等待 OMP 连接和指令目录"));
+            } else {
+                d = d.child(hint("没有匹配的可用原生指令"));
+            }
+        } else {
+            d = d.child(hint("Tab 补全首项 · 点击选择"));
+            let mut list = col()
+                .gap_1()
+                .max_h(px(180.))
+                .id("pop-native-completion")
+                .overflow_y_scroll();
+            for (n, choice) in picks.into_iter().enumerate() {
+                let expect = token.clone();
+                let id = id.clone();
+                let label = format!("{}\n{}", choice.label, choice.detail);
+                list = list.child(Self::action(
+                    cx,
+                    format!("pop-native-{n}"),
+                    label,
+                    move |p, w, cx| {
+                        if let Err(e) = p.choose_completion(&id, &expect, &choice, w, cx) {
+                            p.error = format!("{e:#}");
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            d = d.child(list);
+        }
+        Some(d)
     }
     fn answer(&mut self, id: &V, answer: V, cx: &mut Context<Self>) {
         let i = self.session;
@@ -332,7 +482,11 @@ impl Render for Popout {
                 } else {
                     String::new()
                 },
-                if tail { live.map(|l| l.partial_images.clone()).unwrap_or_default() } else { Vec::new() },
+                if tail {
+                    live.map(|l| l.partial_images.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 live.is_some_and(|l| l.busy),
                 live.and_then(|l| l.requests.front().cloned()),
                 studio.chat_mode.get(&i).copied().unwrap_or(false),
@@ -424,7 +578,13 @@ impl Render for Popout {
                             )),
                     )
                     .child(content)
-                    .when(!images.is_empty() || images_omitted>0,|d|d.child(media::strip(&format!("pop-message-{i}-{j}"),&images,images_omitted)))
+                    .when(!images.is_empty() || images_omitted > 0, |d| {
+                        d.child(media::strip(
+                            &format!("pop-message-{i}-{j}"),
+                            &images,
+                            images_omitted,
+                        ))
+                    })
                     .when(long, |d| {
                         d.child(
                             row()
@@ -492,7 +652,16 @@ impl Render for Popout {
                 );
             }
             if !partial_images.is_empty() {
-                msgs=msgs.child(col().gap_1().child(hint("OMP · 流式图片")).child(media::strip(&format!("pop-live-image-{i}"),partial_images.iter().map(|(_,img)|img),0)));
+                msgs = msgs.child(
+                    col()
+                        .gap_1()
+                        .child(hint("OMP · 流式图片"))
+                        .child(media::strip(
+                            &format!("pop-live-image-{i}"),
+                            partial_images.iter().map(|(_, img)| img),
+                            0,
+                        )),
+                );
             }
             if let Some(q) = &request {
                 msgs = msgs.child(self.question(q, cx));
@@ -573,6 +742,7 @@ impl Render for Popout {
             |p, w, cx| p.send(w, cx),
             true,
         ));
+        let completion = self.completion_panel(w, cx);
         col()
             .size_full()
             .p_5()
@@ -599,8 +769,19 @@ impl Render for Popout {
                             p.send(w, cx);
                         }
                     }))
+                    .on_action(cx.listener(|p, _: &CompleteComposer, w, cx| {
+                        match p.first_completion(w, cx) {
+                            Ok(true) => cx.notify(),
+                            Ok(false) => cx.propagate(),
+                            Err(e) => {
+                                p.error = format!("{e:#}");
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .child(Input::new(&self.input)),
             )
+            .children(completion)
             .child(actions)
     }
 }

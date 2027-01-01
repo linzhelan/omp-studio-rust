@@ -137,6 +137,57 @@ impl Pager {
     }
 }
 
+/// Incremental result indexes avoid rescanning an entire history on every
+/// streamed token. Appends are scanned once; explicit in-place message edits
+/// invalidate their suffix before the next query render.
+#[derive(Default, Debug)]
+pub struct SearchIndex {
+    query: String,
+    matches: Vec<usize>,
+    scanned: usize,
+}
+impl SearchIndex {
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    pub fn invalidate_from(&mut self, index: usize) {
+        if index < self.scanned {
+            self.matches
+                .truncate(self.matches.partition_point(|hit| *hit < index));
+            self.scanned = index;
+        }
+    }
+    pub fn refresh(
+        &mut self,
+        query: &str,
+        total: usize,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> &[usize] {
+        if total < self.scanned {
+            self.invalidate_from(total);
+        }
+        if self.query != query {
+            // Extending a nonempty substring query can only remove previous
+            // matches. This avoids scanning large unmatched message contents
+            // again for each character typed.
+            if !self.query.is_empty() && query.starts_with(&self.query) {
+                self.matches.retain(|index| matches(*index));
+            } else {
+                self.matches.clear();
+                self.scanned = 0;
+            }
+            self.query = query.to_owned();
+        }
+        for index in self.scanned..total {
+            if matches(index) {
+                self.matches.push(index);
+            }
+        }
+        self.scanned = total;
+        &self.matches
+    }
+}
+
 pub fn preview(text: &str, full: bool) -> (&str, bool) {
     if full || text.len() <= PREVIEW_BYTES {
         (text, false)
@@ -239,6 +290,44 @@ mod tests {
         assert_eq!(pager.reveal(3000, 3000), None);
         assert!(pager.range(5, reading()).end <= 5);
     }
+    #[test]
+    fn search_index_scans_appends_only_and_honors_in_place_edits() {
+        let mut index = SearchIndex::default();
+        let mut scanned = 0;
+        let total = 100_000;
+        let hits = index.refresh("test", total, |j| {
+            scanned += 1;
+            j % 100 == 0
+        });
+        assert_eq!(hits.len(), 1000);
+        assert_eq!(scanned, total);
+        let hits = index.refresh("test", total, |_| panic!("unchanged history was rescanned"));
+        assert_eq!(hits.len(), 1000);
+        let hits = index.refresh("test", total + 1, |j| {
+            scanned += 1;
+            j == total
+        });
+        assert_eq!(hits.last(), Some(&total));
+        assert_eq!(scanned, total + 1);
+        index.invalidate_from(total - 2);
+        let hits = index.refresh("test", total + 1, |j| j == total - 1);
+        assert_eq!(hits.last(), Some(&(total - 1)));
+        let mut narrowed = 0;
+        let hits = index.refresh("testing", total + 1, |j| {
+            narrowed += 1;
+            j == 0
+        });
+        assert_eq!(hits, &[0]);
+        assert_eq!(narrowed, 1001);
+        let mut widened = 0;
+        let hits = index.refresh("tes", total + 1, |j| {
+            widened += 1;
+            j == 42
+        });
+        assert_eq!(hits, &[42]);
+        assert_eq!(widened, total + 1);
+    }
+
     #[test]
     fn previews_preserve_unicode_and_full_original() {
         let source = "你好🚀".repeat(PREVIEW_BYTES);

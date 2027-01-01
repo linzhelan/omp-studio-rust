@@ -174,7 +174,9 @@ impl Studio {
         self.content_search = false;
         self.set("filter", "", w, cx);
         self.index(cx);
-        if !is_directory {
+        if is_directory {
+            self.reveal_tree_dir(path);
+        } else {
             self.open_file(&path, 0, w, cx)?;
         }
         self.info("已新建，未覆盖已有文件");
@@ -1853,9 +1855,12 @@ impl Studio {
                         ))
                         .child(changes)
                         .child(self.input("commit"))
-                        .child(btn(cx, "AI 生成提交说明 · 先预览", I::Search, |s, _, _| {
-                            s.start_git_ai_preview()
-                        }))
+                        .child(btn(
+                            cx,
+                            "AI 生成提交说明 · 先预览",
+                            I::Search,
+                            |s, _, _| s.start_git_ai_preview(),
+                        ))
                         .child(primary_btn(
                             cx,
                             "提交已暂存的改动",
