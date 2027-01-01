@@ -1,37 +1,101 @@
+//! Standard OMP JSONL RPC, not the patched Studio Host bridge.
+//! Wire reference: can1357/oh-my-pi v19.9.2 docs/rpc.md and wire/{commands,events,frames,state}.ts.
 use crate::data::Session;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
 use std::{
-    collections::VecDeque,
-    io::{BufRead, BufReader, Write},
-    path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, sync_channel},
+    collections::{HashMap, HashSet, VecDeque},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
-pub fn binary(setting: &str) -> PathBuf {
-    if !setting.trim().is_empty() {
-        return setting.into();
+const FRAME_LIMIT: usize = 1024 * 1024;
+const LOGICAL_LIMIT: usize = 64 * 1024 * 1024;
+const TEXT_LIMIT: usize = 200_000;
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) { "omp.exe" } else { "omp" }
+}
+
+/// Resolve outside the project before changing cwd, never through a relative PATH entry.
+pub fn resolve_binary(setting: &str) -> Result<PathBuf> {
+    fn file(path: &Path, automatic: bool) -> Option<PathBuf> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let real = path.canonicalize().ok()?;
+        let meta = real.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 || (automatic && mode & 0o022 != 0) {
+                return None;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = automatic;
+        Some(real)
     }
-    let exe = if cfg!(windows) { "omp.exe" } else { "omp" };
-    let mut locations = vec![];
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        locations.push(PathBuf::from(base).join("omp").join(exe));
+    let setting = setting.trim();
+    if !setting.is_empty() {
+        let path = Path::new(setting);
+        ensure!(path.is_absolute(), "OMP 路径必须是绝对路径");
+        return file(path, false).context("指定的 OMP 路径不存在或不可执行");
     }
+    let exe = exe_name();
+    let mut candidates = Vec::new();
+    // The packaged, checksum-verified runtime is preferred over machine-wide installations.
     if let Ok(me) = std::env::current_exe() {
-        locations.push(me.with_file_name(exe));
+        candidates.push(me.with_file_name(exe));
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(base).join("omp").join(exe));
     }
     if let Some(home) = dirs::home_dir() {
-        for dir in [".local/bin", ".bun/bin", ".omp/bin"] {
-            locations.push(home.join(dir).join(exe));
+        for dir in [".local/bin", ".bun/bin", ".omp/bin", ".cargo/bin"] {
+            candidates.push(home.join(dir).join(exe));
         }
     }
-    locations
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
+            candidates.push(directory.join(exe));
+        }
+    }
+    candidates
         .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| exe.into())
+        .find_map(|p| file(&p, true))
+        .context("未找到可执行的 OMP，请在设置中指定完整路径")
 }
+
+pub fn binary(setting: &str) -> PathBuf {
+    resolve_binary(setting).unwrap_or_else(|_| {
+        if setting.trim().is_empty() {
+            // Compatibility helper for old callers. Preserve failure instead of executing
+            // an unverified executable relative to the selected project.
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name(exe_name()))
+                .unwrap_or_else(|| PathBuf::from(exe_name()))
+        } else {
+            PathBuf::from(setting.trim())
+        }
+    })
+}
+
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
@@ -42,12 +106,97 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     c
 }
+
+#[derive(Clone, Debug)]
+pub struct RuntimeInfo {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+pub fn detect(setting: &str) -> Result<RuntimeInfo> {
+    let path = resolve_binary(setting)?;
+    let mut child = command(&path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动 OMP 版本检查")?;
+    let read = |stream: Box<dyn Read + Send>| {
+        let (tx, rx) = sync_channel(1);
+        thread::spawn(move || {
+            let mut captured = Vec::new();
+            let result = stream
+                .take(32_768)
+                .read_to_end(&mut captured)
+                .map(|_| String::from_utf8_lossy(&captured).trim().to_owned());
+            let _ = tx.send(result);
+        });
+        rx
+    };
+    let out = read(Box::new(child.stdout.take().context("OMP stdout 不可用")?));
+    let err = read(Box::new(child.stderr.take().context("OMP stderr 不可用")?));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("OMP 版本检测超时（8 秒）：{}", path.display());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = out
+        .recv_timeout(Duration::from_secs(1))
+        .context("OMP 版本输出未关闭")??;
+    let stderr = err
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or(Ok(String::new()))?;
+    ensure!(
+        status.success() && !stdout.is_empty(),
+        "OMP 版本检查失败（{status}）：{}",
+        short(&stderr, 2000)
+    );
+    Ok(RuntimeInfo {
+        path,
+        version: short(&stdout, 500),
+    })
+}
+
+enum Incoming {
+    Frame(V),
+    Stderr(String),
+    Failed(String),
+    Closed,
+}
+
 pub struct Agent {
     child: Child,
-    input: ChildStdin,
-    rx: Receiver<V>,
+    output: Option<SyncSender<Vec<u8>>>,
+    stopping: Arc<AtomicBool>,
+    rx: Receiver<Incoming>,
+    state_since: Instant,
+    phase: Phase,
+    session_id: String,
+    next_id: u64,
+    frame_limit: usize,
+    waiting: VecDeque<V>,
+    stdout_closed: bool,
+    child_exit: Option<(String, Instant)>,
+    issued: HashSet<String>,
     pub state: Live,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    AwaitReady,
+    AwaitProtocol,
+    AwaitState,
+    Running,
+}
+
 #[derive(Default)]
 pub struct Live {
     pub ready: bool,
@@ -60,18 +209,100 @@ pub struct Live {
     pub current: String,
     pub diagnostics: VecDeque<String>,
     pub unread: bool,
+
+    pub pending_prompts: usize,
+    pub thinking_level: String,
+    pub thinking_levels: Vec<String>,
+    pub session_id: String,
+    pub session_file: String,
+    pub steering_messages: Vec<String>,
+    pub follow_up_messages: Vec<String>,
+    pub live_steered: usize,
+    pub queued_count: usize,
+    pub last_status: String,
+    pub model_rows: Vec<V>,
+    pub login_providers: Vec<V>,
+    pub logout_accounts: Vec<V>,
+    pub logout_provider: String,
+    pub open_urls: VecDeque<V>,
+    pub state_data: V,
+    pub commands: Vec<V>,
+    pub worker_messages: HashMap<String, Vec<V>>,
+    pub active_tools: Vec<V>,
+    pub settled_count: u64,
+    pub turn_failed: bool,
+
+    pending: HashMap<String, Pending>,
+    prompts: HashSet<String>,
+    streaming: bool,
+    runtime_active: bool,
+    modern: bool,
+    legacy_yielded: bool,
+    stretch_candidate: bool,
+    stretch_success: bool,
+    ended_ids: VecDeque<String>,
 }
+
+#[derive(Clone)]
+struct Pending {
+    command: String,
+    reference: String,
+    from_byte: u64,
+    sent: Instant,
+    warned: bool,
+}
+
 impl Drop for Agent {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.output.take();
+        // If idle, let EOF allow the runtime to persist its session. Never wait on a
+        // blocked writer or unattended approval. Upstream session leases fence a restart.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        if !self.state.busy {
+            while Instant::now() < deadline {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                while self.rx.try_recv().is_ok() {}
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // On Unix contain the ordinary OMP descendants in the process group we created.
+        // Independently detached jobs are owned by OMP itself and are not claimed killed.
+        #[cfg(unix)]
+        if self.child.try_wait().ok().flatten().is_none() {
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                // SIGKILL; negative PID targets this child's new process group.
+                unsafe {
+                    kill(-pid, 9);
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
+
 impl Agent {
     pub fn start(path: &str, s: &Session) -> Result<Self> {
-        let mut c = command(binary(path));
-        c.current_dir(&s.project)
-            .args(["--mode", "rpc", "--session-id", &s.id]);
+        ensure!(s.project.is_dir(), "项目目录不存在");
+        let id = uuid::Uuid::parse_str(&s.id).context("本地会话 ID 无效")?;
+        ensure!(id.to_string() == s.id, "本地会话 ID 不是标准 UUID");
+        let program = resolve_binary(path)?;
+        let mut c = command(&program);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        // rpc-ui enables real tool UI as well as extension UI. Do not use --no-ui or
+        // auto-confirm flags; the runtime's approvals, project trust and policy stay in force.
+        c.current_dir(s.project.canonicalize()?)
+            .args(["--mode", "rpc-ui", "--session-id", &s.id]);
         if s.readonly {
             c.arg("--no-tools").arg("--untrusted-project");
         }
@@ -86,225 +317,1536 @@ impl Agent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("无法启动 omp，请在设置中检查安装位置")?;
-        let input = child.stdin.take().unwrap();
-        let out = child.stdout.take().unwrap();
-        let err = child.stderr.take().unwrap();
-        let (tx, rx) = sync_channel(512);
+            .with_context(|| format!("无法启动 OMP：{}", program.display()))?;
+        let input = child.stdin.take().expect("piped stdin");
+        let out = child.stdout.take().expect("piped stdout");
+        let err = child.stderr.take().expect("piped stderr");
+        let (tx, rx) = sync_channel(24);
+        let (output, outgoing) = sync_channel::<Vec<u8>>(32);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stopping);
+        let failure = tx.clone();
+        thread::spawn(move || {
+            let mut input = input;
+            for line in outgoing {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(e) = input.write_all(&line).and_then(|_| input.flush()) {
+                    let _ = failure.send(Incoming::Failed(format!("OMP stdin 写入失败：{e}")));
+                    break;
+                }
+            }
+        });
         let log = tx.clone();
         thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if log.send(json!({"type":"stderr","line":line})).is_err() {
+            let mut err = BufReader::new(err);
+            // Bounded stderr records prevent arbitrary log lines from exhausting the GUI.
+            while let Ok(Some(line)) = read_record(&mut err, FRAME_LIMIT) {
+                if log
+                    .send(Incoming::Stderr(short(
+                        &String::from_utf8_lossy(&line),
+                        3000,
+                    )))
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let event = serde_json::from_str(&line)
-                    .unwrap_or_else(|_| json!({"type":"stderr","line":line}));
-                if tx.send(event).is_err() {
-                    break;
+            let mut out = BufReader::new(out);
+            let mut decoder = FrameDecoder::default();
+            let result = (|| -> Result<()> {
+                while let Some(line) = read_record(&mut out, FRAME_LIMIT)? {
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    if let Some(frame) = decoder.decode(&line)? {
+                        if tx.send(Incoming::Frame(frame)).is_err() {
+                            return Ok(());
+                        }
+                    }
                 }
+                ensure!(decoder.chunk.is_none(), "OMP 在分块帧传输中断开");
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = tx.send(Incoming::Failed(format!("OMP RPC 协议错误：{e:#}")));
             }
+            let _ = tx.send(Incoming::Closed);
         });
-        let mut a = Self {
+        Ok(Self {
             child,
-            input,
+            output: Some(output),
+            stopping,
             rx,
-            state: Live::default(),
-        };
-        a.send(json!({"type":"get_state"}))?;
-        a.send(json!({"type":"set_subagent_subscription","level":"progress"}))?;
-        Ok(a)
+            state_since: Instant::now(),
+            phase: Phase::AwaitReady,
+            session_id: s.id.clone(),
+            next_id: 0,
+            frame_limit: FRAME_LIMIT,
+            waiting: VecDeque::new(),
+            stdout_closed: false,
+            child_exit: None,
+            issued: HashSet::new(),
+            state: Live {
+                last_status: "正在启动 OMP".into(),
+                ..Live::default()
+            },
+        })
     }
-    pub fn send(&mut self, value: V) -> Result<()> {
-        let line = serde_json::to_string(&value)?;
-        ensure!(line.len() < 1_000_000, "消息过长，请拆分后发送");
-        writeln!(self.input, "{line}")?;
+
+    fn id(&mut self, value: &mut V) -> Result<String> {
+        ensure!(
+            value.is_object() && value["type"].is_string(),
+            "无效 RPC 命令"
+        );
+        if let Some(id) = value["id"].as_str() {
+            ensure!(
+                !id.is_empty() && !self.issued.contains(id),
+                "RPC 请求 ID 已使用"
+            );
+            ensure!(
+                self.issued.len() < 1_000_000,
+                "RPC 请求 ID 历史已满，请重新连接"
+            );
+            self.issued.insert(id.to_owned());
+            return Ok(id.to_owned());
+        }
+        ensure!(value["id"].is_null(), "RPC 请求 ID 必须是字符串");
+        self.next_id = self.next_id.checked_add(1).context("RPC 请求 ID 已耗尽")?;
+        let mut id = format!("studio-{}", self.next_id);
+        while self.issued.contains(&id) {
+            self.next_id = self.next_id.checked_add(1).context("RPC 请求 ID 已耗尽")?;
+            id = format!("studio-{}", self.next_id);
+        }
+        ensure!(
+            self.issued.len() < 1_000_000,
+            "RPC 请求 ID 历史已满，请重新连接"
+        );
+        self.issued.insert(id.clone());
+        value["id"] = json!(id);
+        Ok(id)
+    }
+
+    fn write(&self, value: &V) -> Result<()> {
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        ensure!(
+            line.len() <= self.frame_limit,
+            "RPC 消息超过 OMP 允许的大小，请拆分后发送"
+        );
+        match self.output.as_ref().context("OMP 已断开")?.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => bail!("OMP 输入队列已满，请稍后再试"),
+            Err(TrySendError::Disconnected(_)) => bail!("OMP 已断开"),
+        }
+    }
+
+    fn control(&mut self, mut value: V) -> Result<()> {
+        let id = self.id(&mut value)?;
+        self.write(&value)?;
+        self.state.record_command(&id, &value, false);
         Ok(())
     }
+
+    pub fn send(&mut self, mut value: V) -> Result<()> {
+        ensure!(
+            !self.stdout_closed && !self.stopping.load(Ordering::Acquire),
+            "OMP 已断开"
+        );
+        let kind = string(&value["type"]).to_owned();
+        if kind == "extension_ui_response" {
+            let id = value["id"].clone();
+            return self.respond(&id, value);
+        }
+        // The UI must not change the native conversation behind the UUID's back.
+        ensure!(
+            !matches!(
+                kind.as_str(),
+                "new_session" | "open_session" | "switch_session" | "fork" | "branch"
+            ),
+            "此操作需要由会话管理器重新绑定原生会话，当前不支持"
+        );
+        if self.phase != Phase::Running
+            && matches!(kind.as_str(), "abort" | "abort_and_restore_queue")
+        {
+            let cancelled: Vec<_> = self
+                .waiting
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        string(&p["type"]),
+                        "prompt" | "abort_and_prompt" | "steer" | "follow_up" | "resume"
+                    )
+                })
+                .map(|p| string(&p["id"]).to_owned())
+                .collect();
+            self.waiting
+                .retain(|p| !cancelled.iter().any(|id| id == string(&p["id"])));
+            for id in cancelled {
+                self.state.remove_pending(&id);
+            }
+            self.state.turn_failed = true;
+            self.state.stretch_candidate = false;
+            self.state.last_status = "启动前已取消待发送任务".into();
+            self.state.recompute_busy();
+            return Ok(());
+        }
+        ensure!(
+            self.state.pending.len() < 128 && self.state.prompts.len() < 64,
+            "等待中的 RPC 请求过多"
+        );
+        let id = self.id(&mut value)?;
+        ensure!(
+            serde_json::to_vec(&value)?.len() < self.frame_limit,
+            "RPC 消息超过限制"
+        );
+        if self.phase == Phase::Running {
+            self.write(&value)?;
+        } else {
+            ensure!(self.waiting.len() < 32, "启动队列已满，请等待 OMP 就绪");
+            self.waiting.push_back(value.clone());
+        }
+        self.state.record_command(&id, &value, true);
+        Ok(())
+    }
+
+    /// Replies are bound to the exact currently visible request, never dequeued by position.
+    /// Runtime validation remains authoritative; cancellation never sets timedOut (which
+    /// would accept defaults for asks/forms). No host-side remembered approvals.
+    pub fn respond(&mut self, id: &V, value: V) -> Result<()> {
+        let id_str = id
+            .as_str()
+            .filter(|i| !i.is_empty())
+            .context("无效的交互请求 ID")?;
+        let request = self
+            .state
+            .requests
+            .iter()
+            .find(|r| r["id"] == *id)
+            .context("这个交互请求已取消或已处理")?;
+        let response = validate_answer(request, id_str, value)?;
+        self.write(&response)?;
+        self.state.requests.retain(|r| r["id"] != *id);
+        self.state.recompute_busy();
+        Ok(())
+    }
+
+    fn refresh(&mut self, kind: &str) -> Result<()> {
+        if self.phase == Phase::Running && !self.state.pending.values().any(|p| p.command == kind) {
+            self.control(json!({"type":kind}))?;
+        }
+        Ok(())
+    }
+
+    fn handshake(&mut self, frame: &V) -> Result<()> {
+        let kind = string(&frame["type"]);
+        if kind == "ready" {
+            ensure!(self.phase == Phase::AwaitReady, "收到重复 OMP ready 帧");
+            ensure!(
+                frame["protocolVersion"].as_u64().unwrap_or(1) == 1,
+                "不支持的 OMP 启动协议"
+            );
+            if let Some(max) = frame["maxFrameBytes"].as_u64() {
+                ensure!(max >= 1024, "OMP 宣告的 RPC 帧上限无效");
+                self.frame_limit = usize::try_from(max).unwrap_or(FRAME_LIMIT).min(FRAME_LIMIT);
+            }
+            let v2 = frame["supportedProtocolVersions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(2)));
+            self.state.modern = v2;
+            self.state_since = Instant::now();
+            if v2 {
+                self.phase = Phase::AwaitProtocol;
+                self.control(json!({"type":"negotiate_protocol","protocolVersion":2}))?;
+            } else {
+                self.phase = Phase::AwaitState;
+                self.control(json!({"type":"get_state"}))?;
+            }
+        } else if kind == "response" {
+            let command = string(&frame["command"]);
+            let known = self.state.pending.get(string(&frame["id"]));
+            ensure!(
+                known.is_none_or(|p| p.command == command),
+                "RPC 响应命令与请求不匹配"
+            );
+            ensure!(
+                command != "parse",
+                "OMP 无法解析发送的 RPC 请求：{}",
+                error_text(&frame["error"])
+            );
+            let correlated = known.is_some();
+            if self.phase == Phase::AwaitProtocol && command == "negotiate_protocol" && correlated {
+                ensure!(
+                    frame["success"] == true && frame["data"]["protocolVersion"] == 2,
+                    "OMP RPC v2 协商失败：{}",
+                    error_text(&frame["error"])
+                );
+                self.phase = Phase::AwaitState;
+                self.state_since = Instant::now();
+                self.control(json!({"type":"get_state"}))?;
+            } else if command == "get_state" && correlated {
+                if self.phase == Phase::AwaitState {
+                    ensure!(
+                        frame["success"] == true,
+                        "OMP 会话初始化失败：{}",
+                        error_text(&frame["error"])
+                    );
+                }
+                if frame["success"] == true {
+                    ensure!(
+                        frame["data"]["sessionId"].as_str() == Some(self.session_id.as_str()),
+                        "OMP 加载了不同的原生会话；已停止，未向错误会话发送任务"
+                    );
+                    if self.phase == Phase::AwaitState {
+                        self.phase = Phase::Running;
+                        self.state.ready = true;
+                        self.state.last_status = "OMP 已连接".into();
+                        self.control(
+                            json!({"type":"set_subagent_subscription","level":"progress"}),
+                        )?;
+                        self.control(json!({"type":"get_available_commands"}))?;
+                        self.control(json!({"type":"get_session_stats"}))?;
+                    }
+                }
+            }
+        } else if kind == "session_info_update" && frame["sessionId"].is_string() {
+            ensure!(
+                frame["sessionId"].as_str() == Some(self.session_id.as_str()),
+                "OMP 会话发生切换，已断开以保护本地会话"
+            );
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, s: &mut Session, detail: String) -> Result<bool> {
+        if !self.state.partial.is_empty() {
+            s.add("未完成的回复", std::mem::take(&mut self.state.partial));
+        }
+        if self.state.busy || !self.state.prompts.is_empty() || !self.state.requests.is_empty() {
+            s.add("错误", "运行中断：部分任务或审批的最终结果未知。不会自动重新发送；重新连接将恢复 OMP 原生会话，请先检查状态。");
+        }
+        self.state.turn_failed = true;
+        self.state.ready = false;
+        self.state.busy = false;
+        self.state.requests.clear();
+        self.state.open_urls.clear();
+        self.waiting.clear();
+        let diagnostics = self
+            .state
+            .diagnostics
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("{detail}\n{diagnostics}")
+    }
+
     pub fn poll(&mut self, s: &mut Session) -> Result<bool> {
         let mut changed = false;
         for _ in 0..256 {
-            let Ok(v) = self.rx.try_recv() else { break };
-            changed = true;
-            if let Some(reply) = self.state.apply(s, v) {
-                self.send(reply)?;
+            match self.rx.try_recv() {
+                Ok(Incoming::Frame(v)) => {
+                    changed = true;
+                    if let Err(e) = self.handshake(&v) {
+                        return self.fail(s, format!("{e:#}"));
+                    }
+                    if v["type"] == "extension_ui_request"
+                        && self.state.requests.len() >= 128
+                        && matches!(
+                            string(&v["method"]),
+                            "select"
+                                | "input"
+                                | "editor"
+                                | "confirm"
+                                | "form"
+                                | "ask"
+                                | "multiselect"
+                        )
+                        && !self.state.requests.iter().any(|r| r["id"] == v["id"])
+                    {
+                        return self
+                            .fail(s, "OMP 待处理交互过多，已断开；未自动提交任何审批".into());
+                    }
+                    let refresh = self.state.apply(s, v);
+                    if let Some(reply) = refresh {
+                        if let Err(e) = self.refresh(string(&reply["type"])) {
+                            // A full input queue should not discard user commands; refresh later.
+                            self.state.log(format!("刷新 RPC 状态失败：{e:#}"));
+                        }
+                    }
+                }
+                Ok(Incoming::Stderr(line)) => {
+                    self.state.log(line);
+                    changed = true;
+                }
+                Ok(Incoming::Failed(e)) => return self.fail(s, e),
+                Ok(Incoming::Closed) | Err(TryRecvError::Disconnected) => {
+                    self.stdout_closed = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
             }
         }
-        if let Some(status) = self.child.try_wait()? {
-            anyhow::bail!(
-                "omp 已退出 ({status})\n{}",
-                self.state
-                    .diagnostics
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
+        if self.phase == Phase::Running && !self.stdout_closed {
+            while let Some(value) = self.waiting.front() {
+                match self.write(value) {
+                    Ok(()) => {
+                        self.waiting.pop_front();
+                        changed = true;
+                    }
+                    Err(e) => {
+                        if self.output.as_ref().is_some()
+                            && !self.stopping.load(Ordering::Acquire)
+                            && e.to_string().contains("队列已满")
+                        {
+                            break;
+                        }
+                        return self.fail(s, format!("{e:#}"));
+                    }
+                }
+            }
+        }
+        // Startup dialogs are allowed to remain pending indefinitely for the user;
+        // after dismissal/answer restart the handshake budget instead of approving.
+        if self.phase != Phase::Running {
+            if !self.state.requests.is_empty() {
+                self.state_since = Instant::now();
+            }
+            if self.state_since.elapsed() > START_TIMEOUT {
+                return self.fail(s, "OMP RPC 初始化超时，请检查运行时、模型或项目配置".into());
+            }
+        }
+        // The stdout reader sends closure after all complete frames; don't lose final
+        // messages just because the OS already reports the process exited.
+        if self.child_exit.is_none() {
+            if let Some(status) = self.child.try_wait()? {
+                self.child_exit = Some((status.to_string(), Instant::now()));
+            }
+        }
+        if self.stdout_closed
+            || self
+                .child_exit
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() > Duration::from_secs(3))
+        {
+            let status = self
+                .child_exit
+                .as_ref()
+                .map(|(status, _)| status.as_str())
+                .unwrap_or("stdout 已关闭");
+            return self.fail(s, format!("OMP 已退出或连接中断（{status}）"));
+        }
+        if self.phase == Phase::Running && self.state.requests.is_empty() {
+            for pending in self.state.pending.values_mut() {
+                let limit = if pending.command == "login" { 600 } else { 60 };
+                if !pending.warned && pending.sent.elapsed() > Duration::from_secs(limit) {
+                    pending.warned = true;
+                    self.state.last_status = format!(
+                        "OMP 尚未响应 {}；可以检查运行状态或断开，不会自动重试",
+                        pending.command
+                    );
+                    changed = true;
+                }
+            }
         }
         Ok(changed)
     }
 }
+
+/// Read one bounded physical JSONL record. End-of-stream without a full JSONL record
+/// is an error for stdout; this is intentionally stricter than a log parser.
+fn read_record(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>> {
+    let mut record = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            ensure!(record.is_empty(), "未结束的 RPC 记录");
+            return Ok(None);
+        }
+        let end = buf.iter().position(|b| *b == b'\n');
+        let take = end.map_or(buf.len(), |n| n + 1);
+        ensure!(
+            record.len().checked_add(take).is_some_and(|n| n <= limit),
+            "RPC 帧超过传输上限"
+        );
+        record.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if end.is_some() {
+            return Ok(Some(record));
+        }
+    }
+}
+
+#[derive(Default)]
+struct FrameDecoder {
+    v2: bool,
+    logical_limit: Option<usize>,
+    physical_limit: Option<usize>,
+    chunk: Option<Chunks>,
+}
+struct Chunks {
+    id: String,
+    count: usize,
+    length: usize,
+    next: usize,
+    bytes: Vec<u8>,
+}
+impl FrameDecoder {
+    fn decode(&mut self, line: &[u8]) -> Result<Option<V>> {
+        ensure!(
+            line.len() <= self.physical_limit.unwrap_or(FRAME_LIMIT),
+            "RPC 帧超过声明的上限"
+        );
+        let frame: V = serde_json::from_slice(line).context("无效 JSONL")?;
+        ensure!(
+            frame.is_object() && frame["type"].is_string(),
+            "RPC 帧缺少 type"
+        );
+        if frame["type"] != "rpc_chunk" {
+            ensure!(self.chunk.is_none(), "分块帧传输被打断");
+            if frame["type"] == "ready" {
+                let limit = frame["maxReassembledFrameBytes"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(LOGICAL_LIMIT);
+                self.logical_limit = Some(limit.min(LOGICAL_LIMIT));
+                self.physical_limit = frame["maxFrameBytes"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .map(|v| v.min(FRAME_LIMIT));
+            }
+            if frame["type"] == "response"
+                && frame["command"] == "negotiate_protocol"
+                && frame["success"] == true
+                && frame["data"]["protocolVersion"] == 2
+            {
+                self.v2 = true;
+            }
+            return Ok(Some(frame));
+        }
+        ensure!(self.v2, "尚未协商 RPC v2");
+        let id = frame["chunkId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("分块 ID 无效")?;
+        let n = |name: &str| -> Result<usize> {
+            frame[name]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .context("分块数字无效")
+        };
+        let (index, count, length) = (n("index")?, n("count")?, n("byteLength")?);
+        ensure!(
+            count > 0
+                && count <= 1024
+                && length > 0
+                && count <= length
+                && index < count
+                && length <= self.logical_limit.unwrap_or(LOGICAL_LIMIT),
+            "分块数量或长度超限"
+        );
+        if self.chunk.is_none() {
+            ensure!(index == 0, "分块序列未从零开始");
+            self.chunk = Some(Chunks {
+                id: id.into(),
+                count,
+                length,
+                next: 0,
+                bytes: Vec::new(),
+            });
+        }
+        let c = self.chunk.as_mut().unwrap();
+        ensure!(
+            c.id == id && c.count == count && c.length == length && c.next == index,
+            "分块序列交错或次序不正确"
+        );
+        let bytes = STANDARD
+            .decode(frame["data"].as_str().context("分块内容无效")?)
+            .context("分块 Base64 无效")?;
+        ensure!(
+            !bytes.is_empty()
+                && c.bytes
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_some_and(|n| n <= length),
+            "分块内容长度不正确"
+        );
+        c.bytes.extend(bytes);
+        c.next += 1;
+        if c.next != count {
+            return Ok(None);
+        }
+        let complete = self.chunk.take().unwrap();
+        ensure!(complete.bytes.len() == length, "重组长度与声明不符");
+        let value: V = serde_json::from_slice(&complete.bytes).context("重组 JSON 无效")?;
+        ensure!(
+            value.is_object() && value["type"].is_string() && value["type"] != "rpc_chunk",
+            "重组帧无效"
+        );
+        Ok(Some(value))
+    }
+}
+
+fn validate_answer(request: &V, id: &str, value: V) -> Result<V> {
+    ensure!(value.is_object(), "交互回复必须为对象");
+    // Never send a host-side timeout: the protocol may turn it into defaults/approval.
+    if value["cancelled"] == true {
+        return Ok(json!({"type":"extension_ui_response","id":id,"cancelled":true}));
+    }
+    let mut response = json!({"type":"extension_ui_response","id":id});
+    match string(&request["method"]) {
+        "confirm" => {
+            response["confirmed"] =
+                json!(value["confirmed"].as_bool().context("请明确同意或拒绝")?);
+        }
+        "select" => {
+            let chosen = value["value"].as_str().context("请选择一个选项")?;
+            ensure!(
+                request["options"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(chosen))),
+                "选项不属于当前请求"
+            );
+            response["value"] = json!(chosen);
+        }
+        "input" | "editor" => {
+            ensure!(
+                request["secret"] != true,
+                "当前界面不支持安全输入，请取消并在 OMP 终端中完成"
+            );
+            response["value"] = json!(value["value"].as_str().context("请输入文本")?);
+        }
+        "form" => {
+            let data = value["data"].as_object().context("缺少表单回答")?;
+            ensure!(
+                data.values().all(|v| v.is_string()
+                    || v.is_number()
+                    || v.as_array().is_some_and(|a| a.iter().all(V::is_string))),
+                "表单回答的数据类型不正确"
+            );
+            response["data"] = V::Object(data.clone());
+        }
+        "ask" => {
+            let questions = request["questions"].as_array().context("无效问题")?;
+            let answers = value["answers"].as_array().context("缺少问题回答")?;
+            ensure!(questions.len() == answers.len(), "每道问题都需要回答");
+            let mut normalized = Vec::new();
+            for (q, a) in questions.iter().zip(answers) {
+                ensure!(
+                    q["id"].is_string() && a["id"] == q["id"],
+                    "回答不属于当前问题"
+                );
+                let labels = a["selectedOptions"].as_array().context("缺少所选选项")?;
+                let options = q["options"].as_array().context("无效选项")?;
+                let mut seen = HashSet::new();
+                for label in labels {
+                    let label = label.as_str().context("选项必须是文本")?;
+                    ensure!(
+                        seen.insert(label)
+                            && options.iter().any(|o| o["label"].as_str() == Some(label)),
+                        "选项无效或重复"
+                    );
+                }
+                let custom = a["customInput"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                ensure!(
+                    a["customInput"].is_null() || a["customInput"].is_string(),
+                    "自定义回答必须是文本"
+                );
+                ensure!(
+                    q["multi"] == true
+                        || (labels.len() <= 1 && (labels.is_empty() || custom.is_none())),
+                    "单选问题不能提交多个答案"
+                );
+                let mut item = json!({"id":q["id"],"selectedOptions":labels});
+                if let Some(custom) = custom {
+                    item["customInput"] = json!(custom);
+                }
+                normalized.push(item);
+            }
+            response["answers"] = json!(normalized);
+        }
+        _ => bail!("未知交互类型，只能取消，不能猜测回答"),
+    }
+    Ok(response)
+}
+
 pub fn string(v: &V) -> &str {
     v.as_str().unwrap_or_default()
 }
 pub fn model(v: &V) -> String {
-    format!("{}/{}", string(&v["provider"]), string(&v["id"]))
+    let provider = string(&v["provider"]);
+    let id = string(&v["id"]);
+    if provider.is_empty() || id.is_empty() {
+        String::new()
+    } else {
+        format!("{provider}/{id}")
+    }
 }
 fn content(v: &V) -> String {
     if let Some(a) = v.as_array() {
         a.iter()
-            .filter_map(|b| b["text"].as_str())
+            .filter_map(|b| b["text"].as_str().or_else(|| b.as_str()))
             .collect::<Vec<_>>()
             .join("\n")
     } else {
         string(v).to_owned()
     }
 }
+fn short(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        s.to_owned()
+    } else {
+        format!("{}\n… 已截短", &s[..s.floor_char_boundary(limit)])
+    }
+}
+fn append_text(dst: &mut String, s: &str) {
+    let room = TEXT_LIMIT.saturating_sub(dst.len());
+    if room > 0 {
+        dst.push_str(&s[..s.floor_char_boundary(room.min(s.len()))]);
+    }
+}
+fn values(v: &V) -> Vec<V> {
+    v.as_array().cloned().unwrap_or_default()
+}
+fn strings(v: &V) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            s.as_str()
+                .map(str::to_owned)
+                .or_else(|| s["text"].as_str().map(str::to_owned))
+        })
+        .collect()
+}
+fn error_text(v: &V) -> String {
+    if let Some(s) = v.as_str().or_else(|| v["message"].as_str()) {
+        short(s, 5000)
+    } else {
+        "未知错误".into()
+    }
+}
+fn redact(v: &V) -> V {
+    match v {
+        V::Object(o) => V::Object(
+            o.iter()
+                .map(|(k, v)| {
+                    let key = k.to_ascii_lowercase().replace(['-', '_'], "");
+                    let hidden = [
+                        "password",
+                        "secret",
+                        "apikey",
+                        "authorization",
+                        "accesstoken",
+                        "refreshtoken",
+                        "credential",
+                        "token",
+                    ]
+                    .iter()
+                    .any(|p| key == *p);
+                    (
+                        k.clone(),
+                        if hidden {
+                            json!("[已隐藏]")
+                        } else {
+                            redact(v)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        V::Array(a) => V::Array(a.iter().map(redact).collect()),
+        _ => v.clone(),
+    }
+}
+
 impl Live {
+    fn log(&mut self, message: String) {
+        if self.diagnostics.len() >= 30 {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(short(&message, 3000));
+    }
+
+    fn recompute_busy(&mut self) {
+        self.pending_prompts = self.prompts.len();
+        self.busy = self.runtime_active
+            || !self.prompts.is_empty()
+            || self.queued_count > 0
+            || !self.requests.is_empty()
+            || self.pending.values().any(|p| {
+                matches!(
+                    p.command.as_str(),
+                    "steer"
+                        | "follow_up"
+                        | "resume"
+                        | "compact"
+                        | "login"
+                        | "logout"
+                        | "abort_and_deliver_queue"
+                )
+            });
+    }
+
+    fn record_command(&mut self, id: &str, v: &V, user: bool) {
+        let command = string(&v["type"]);
+        let prompt = matches!(command, "prompt" | "abort_and_prompt");
+        if user && prompt {
+            if self.busy || !self.prompts.is_empty() || command == "abort_and_prompt" {
+                self.turn_failed = true;
+            } else {
+                self.turn_failed = false;
+                self.stretch_candidate = true;
+                self.stretch_success = false;
+            }
+            self.prompts.insert(id.into());
+            self.legacy_yielded = false;
+            self.last_status = "任务已排入发送队列，等待 OMP 确认".into();
+        }
+        if matches!(
+            command,
+            "abort"
+                | "abort_and_prompt"
+                | "abort_and_restore_queue"
+                | "abort_and_deliver_queue"
+                | "resume"
+                | "steer"
+                | "follow_up"
+                | "remove_queued_message"
+                | "promote_queued_message"
+                | "clear_context"
+        ) {
+            self.turn_failed = true;
+        }
+        self.pending.insert(
+            id.to_owned(),
+            Pending {
+                command: command.into(),
+                reference: v["subagentId"]
+                    .as_str()
+                    .or_else(|| v["providerId"].as_str())
+                    .unwrap_or_default()
+                    .into(),
+                from_byte: v["fromByte"].as_u64().unwrap_or_default(),
+                sent: Instant::now(),
+                warned: false,
+            },
+        );
+        self.recompute_busy();
+    }
+
+    fn remove_pending(&mut self, id: &str) {
+        self.pending.remove(id);
+        self.prompts.remove(id);
+        self.recompute_busy();
+    }
+
+    fn settled(&mut self) {
+        self.runtime_active = false;
+        self.streaming = false;
+        if self.prompts.is_empty() {
+            self.queued_count = 0;
+            self.steering_messages.clear();
+            self.follow_up_messages.clear();
+            self.live_steered = 0;
+            if self.stretch_candidate && self.stretch_success && !self.turn_failed {
+                self.settled_count = self.settled_count.saturating_add(1);
+            }
+            self.stretch_candidate = false;
+            self.stretch_success = false;
+            self.unread = true;
+            self.last_status = if self.turn_failed {
+                "会话结束（有中断或错误）"
+            } else {
+                "会话已结束"
+            }
+            .into();
+        }
+        self.recompute_busy();
+    }
+
+    fn apply_state(&mut self, s: &mut Session, d: &V) {
+        self.current = model(&d["model"]);
+        if let Some(t) = d["configuredThinkingLevel"]
+            .as_str()
+            .or_else(|| d["thinkingLevel"].as_str())
+        {
+            self.thinking_level = t.into();
+        }
+        if d["thinkingLevels"].is_array() {
+            self.thinking_levels = strings(&d["thinkingLevels"]);
+        }
+        if let Some(id) = d["sessionId"].as_str() {
+            self.session_id = id.into();
+        }
+        if let Some(file) = d["sessionFile"].as_str() {
+            self.session_file = file.into();
+        }
+        self.streaming = d["isStreaming"] == true;
+        self.runtime_active = d["isSettled"] == false
+            || self.streaming
+            || d["isCompacting"] == true
+            || d["hasPendingAsyncWork"] == true;
+        if let Some(count) = d["queuedMessageCount"].as_u64() {
+            self.queued_count = count as usize;
+        }
+        if d["queuedMessages"].is_object() {
+            self.steering_messages = strings(&d["queuedMessages"]["steering"]);
+            self.follow_up_messages = strings(&d["queuedMessages"]["followUp"]);
+        }
+        self.state_data = d.clone();
+        if let Some(o) = self.state_data.as_object_mut() {
+            o.remove("systemPrompt");
+            o.remove("dumpTools");
+        }
+        // Old runtimes may not implement correlated prompt_result. A verified idle
+        // state can recover UI liveness, but is never successful snapshot evidence.
+        if !self.modern
+            && self.legacy_yielded
+            && !self.runtime_active
+            && self.queued_count == 0
+            && !self.prompts.is_empty()
+            && self.prompts.iter().all(|id| !self.pending.contains_key(id))
+        {
+            self.prompts.clear();
+            self.turn_failed = true;
+            self.stretch_candidate = false;
+            self.unread = true;
+        }
+        if self.session_matches(s) {
+            // The authoritative configured effort is shown separately from transient effective effort.
+            if !self.thinking_level.is_empty() {
+                s.thinking = self.thinking_level.clone();
+            }
+        }
+    }
+    fn session_matches(&self, s: &Session) -> bool {
+        self.session_id == s.id
+    }
+
     pub fn apply(&mut self, s: &mut Session, v: V) -> Option<V> {
         let d = &v["data"];
+        let mut refresh = None;
         match string(&v["type"]) {
-            "stderr" => {
-                if self.diagnostics.len() >= 15 {
-                    self.diagnostics.pop_front();
+            "stderr" => self.log(string(&v["line"]).into()),
+            "ready" => {}
+            "response" => {
+                let id = string(&v["id"]);
+                let cmd = string(&v["command"]);
+                let pending = self.pending.remove(id);
+                if pending.as_ref().is_some_and(|p| p.command != cmd) {
+                    self.turn_failed = true;
+                    self.log(format!("RPC 响应命令不匹配：{cmd}"));
+                    return None;
                 }
-                self.diagnostics.push_back(string(&v["line"]).into());
-            }
-            "ready" => self.ready = true,
-            "response" if v["success"] == false => {
-                if v["command"] == "prompt" {
-                    self.busy = false;
+                if pending.is_none() && !self.prompts.contains(id) && cmd != "parse" {
+                    // Unknown/stale response, not authoritative for a current action.
+                    return None;
                 }
-                s.add("错误", string(&v["error"]));
-            }
-            "response" => match string(&v["command"]) {
-                "get_state" | "set_model" => {
-                    if d["model"].is_object() {
-                        self.current = model(&d["model"]);
+                if v["success"] != true {
+                    if matches!(cmd, "prompt" | "abort_and_prompt") {
+                        self.prompts.remove(id);
+                        self.turn_failed = true;
+                    }
+                    if cmd == "login" {
+                        self.open_urls.clear();
+                    }
+                    let msg = format!("{cmd}：{}", error_text(&v["error"]));
+                    self.last_status = short(&msg, 1000);
+                    s.add("错误", msg);
+                } else {
+                    match cmd {
+                        "get_state" => self.apply_state(s, d),
+                        "prompt" | "abort_and_prompt" => {
+                            if d["agentInvoked"] == false {
+                                self.prompts.remove(id);
+                                if !self.runtime_active && self.prompts.is_empty() {
+                                    self.stretch_candidate = false;
+                                    self.unread = true;
+                                }
+                            } else {
+                                self.last_status = "OMP 已接收任务".into();
+                            }
+                        }
+                        "set_model" => {
+                            let selected = model(if d["model"].is_object() {
+                                &d["model"]
+                            } else {
+                                d
+                            });
+                            if !selected.is_empty() {
+                                self.current = selected.clone();
+                                s.model = selected;
+                            }
+                            refresh = Some(json!({"type":"get_state"}));
+                        }
+                        "cycle_model"
+                        | "set_thinking_level"
+                        | "cycle_thinking_level"
+                        | "set_fast_mode"
+                        | "set_slow_mode"
+                        | "set_paused"
+                        | "resume"
+                        | "clear_context"
+                        | "abort"
+                        | "abort_and_restore_queue"
+                        | "abort_and_deliver_queue"
+                        | "steer"
+                        | "follow_up"
+                        | "remove_queued_message"
+                        | "promote_queued_message" => {
+                            if matches!(
+                                cmd,
+                                "resume" | "steer" | "follow_up" | "abort_and_deliver_queue"
+                            ) {
+                                self.runtime_active = true;
+                            }
+                            refresh = Some(json!({"type":"get_state"}));
+                        }
+                        "get_available_thinking_levels" => {
+                            self.thinking_levels = strings(&d["levels"])
+                        }
+                        "get_available_commands" => self.commands = values(&d["commands"]),
+                        "get_subagents" => self.workers = values(&d["subagents"]),
+                        "get_subagent_messages" => {
+                            if let Some(p) = pending.as_ref().filter(|p| !p.reference.is_empty()) {
+                                let messages = values(&d["messages"]);
+                                let dst =
+                                    self.worker_messages.entry(p.reference.clone()).or_default();
+                                if p.from_byte == 0 || d["reset"] == true {
+                                    dst.clear();
+                                }
+                                dst.extend(messages);
+                                if dst.len() > 1000 {
+                                    dst.drain(..dst.len() - 1000);
+                                }
+                            }
+                        }
+                        "get_available_models" => {
+                            self.models = values(&d["models"])
+                                .iter()
+                                .map(model)
+                                .filter(|m| !m.is_empty())
+                                .collect();
+                        }
+                        "get_model_picker" => self.model_rows = values(&d["rows"]),
+                        "get_login_providers" => self.login_providers = values(&d["providers"]),
+                        "get_logout_accounts" => {
+                            self.logout_provider = pending
+                                .as_ref()
+                                .map(|p| p.reference.clone())
+                                .unwrap_or_default();
+                            self.logout_accounts = values(&d["accounts"]);
+                        }
+                        "login" | "logout" => {
+                            self.open_urls.clear();
+                            self.logout_accounts.clear();
+                            self.logout_provider.clear();
+                            self.models.clear();
+                            self.model_rows.clear();
+                            self.last_status = if cmd == "login" {
+                                "OMP 登录完成".into()
+                            } else if d["signOutError"].is_string() {
+                                format!(
+                                    "本地凭证已移除，服务商注销失败：{}",
+                                    error_text(&d["signOutError"])
+                                )
+                            } else {
+                                "OMP 凭证已移除".into()
+                            };
+                            refresh = Some(json!({"type":"get_login_providers"}));
+                        }
+                        "get_session_stats" => {
+                            if d["sessionId"].as_str() == Some(s.id.as_str()) {
+                                if let Some(t) = d["tokens"]["total"].as_u64() {
+                                    s.tokens = t;
+                                }
+                                if let Some(c) =
+                                    d["cost"].as_f64().filter(|n| n.is_finite() && *n >= 0.)
+                                {
+                                    s.cost = c;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                "get_subagents" => {
-                    self.workers = d["subagents"].as_array().cloned().unwrap_or_default()
-                }
-                "get_available_models" => {
-                    self.models = d["models"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(model)
-                        .collect()
-                }
-                _ => {}
-            },
-            "agent_start" => self.busy = true,
+            }
+            "agent_start" => {
+                self.legacy_yielded = false;
+                self.runtime_active = true;
+                self.streaming = true;
+                self.last_status = "执行中".into();
+                self.partial.clear();
+                self.thinking.clear();
+            }
+            "message_start" if v["message"]["role"] == "assistant" => {
+                self.partial.clear();
+                self.thinking.clear();
+            }
             "message_update" => {
                 let e = &v["assistantMessageEvent"];
                 match string(&e["type"]) {
-                    "text_delta" => self.partial.push_str(string(&e["delta"])),
-                    "thinking_delta" => self.thinking.push_str(string(&e["delta"])),
+                    "text_delta" => append_text(&mut self.partial, string(&e["delta"])),
+                    "thinking_delta" => append_text(&mut self.thinking, string(&e["delta"])),
                     _ => {}
                 }
             }
             "message_end" if v["message"]["role"] == "assistant" => {
+                if let Some(id) = v["messageId"].as_str() {
+                    if self.ended_ids.iter().any(|seen| seen == id) {
+                        return None;
+                    }
+                    if self.ended_ids.len() >= 4096 {
+                        self.ended_ids.pop_front();
+                    }
+                    self.ended_ids.push_back(id.into());
+                }
                 let m = &v["message"];
                 let mut text = content(&m["content"]);
                 if text.is_empty() {
                     text = std::mem::take(&mut self.partial);
                 }
                 self.partial.clear();
-                if !self.thinking.is_empty() {
-                    s.add("思考", std::mem::take(&mut self.thinking));
+                let mut reasoning = m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["thinking"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if reasoning.is_empty() {
+                    reasoning = std::mem::take(&mut self.thinking);
+                }
+                self.thinking.clear();
+                if !reasoning.is_empty() {
+                    s.add("思考", reasoning);
                 }
                 let tokens = m["usage"]["totalTokens"].as_u64().unwrap_or(0);
-                s.tokens += tokens;
-                s.cost += m["usage"]["cost"]["total"].as_f64().unwrap_or_default();
+                s.tokens = s.tokens.saturating_add(tokens);
+                s.cost += m["usage"]["cost"]["total"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.)
+                    .unwrap_or_default();
                 if !text.is_empty() || tokens > 0 {
                     s.add("OMP", text);
-                    s.messages.last_mut().unwrap().tokens = tokens;
+                    if let Some(last) = s.messages.last_mut() {
+                        last.tokens = tokens;
+                    }
                 }
-                if let Some(error) = m["errorMessage"].as_str() {
-                    s.add("错误", error);
+                if matches!(string(&m["stopReason"]), "error" | "aborted") {
+                    self.turn_failed = true;
+                }
+                if let Some(error) = m["errorMessage"].as_str().filter(|s| !s.is_empty()) {
+                    s.add("错误", short(error, 5000));
                 }
             }
-            "tool_execution_start" => s.add(
-                "调用工具",
-                format!("{}  {}", string(&v["toolName"]), v["args"]),
-            ),
-            "tool_execution_end" => s.add(
+            "tool_execution_start" => {
+                let id = string(&v["toolCallId"]);
+                self.active_tools
+                    .retain(|t| t["toolCallId"].as_str() != Some(id));
+                self.active_tools.push(redact(&v));
+                s.add(
+                    "调用工具",
+                    format!(
+                        "{}  {}",
+                        string(&v["toolName"]),
+                        short(&redact(&v["args"]).to_string(), 12000)
+                    ),
+                );
+            }
+            "tool_execution_update" | "tool_stream_update" => {
+                let id = string(&v["toolCallId"]);
+                if let Some(tool) = self
+                    .active_tools
+                    .iter_mut()
+                    .find(|t| t["toolCallId"].as_str() == Some(id))
+                {
+                    let update = v
+                        .get("partialResult")
+                        .or_else(|| v.get("update"))
+                        .map(redact)
+                        .unwrap_or(V::Null);
+                    tool["progress"] = json!(short(&update.to_string(), 16000));
+                }
+            }
+            "tool_execution_end" => {
+                let id = string(&v["toolCallId"]);
+                self.active_tools
+                    .retain(|t| t["toolCallId"].as_str() != Some(id));
+                let result = content(&v["result"]["content"]);
                 if v["isError"] == true {
-                    "错误"
+                    self.turn_failed = true;
+                }
+                s.add(
+                    if v["isError"] == true {
+                        "错误"
+                    } else {
+                        "工具结果"
+                    },
+                    if result.is_empty() {
+                        short(&redact(&v["result"]).to_string(), TEXT_LIMIT)
+                    } else {
+                        result
+                    },
+                );
+            }
+            "queue_update" => {
+                self.steering_messages = strings(&v["steering"]);
+                self.follow_up_messages = strings(&v["followUp"]);
+                self.live_steered = v["liveSteered"].as_u64().unwrap_or(0) as usize;
+                self.queued_count = self
+                    .steering_messages
+                    .len()
+                    .saturating_sub(self.live_steered)
+                    + self.follow_up_messages.len();
+            }
+            "subagent_lifecycle" => {
+                let payload = &v["payload"];
+                if let Some(id) = payload["id"].as_str() {
+                    if let Some(worker) = self
+                        .workers
+                        .iter_mut()
+                        .find(|w| w["id"].as_str() == Some(id))
+                    {
+                        if let Some(fields) = payload.as_object() {
+                            for (k, v) in fields {
+                                worker[k.as_str()] = v.clone();
+                            }
+                        }
+                    } else {
+                        self.workers.push(payload.clone());
+                    }
+                }
+                refresh = Some(json!({"type":"get_subagents"}));
+            }
+            "subagent_progress" => {
+                let payload = &v["payload"];
+                if let Some(worker) = self
+                    .workers
+                    .iter_mut()
+                    .find(|w| w["index"] == payload["index"] && w["agent"] == payload["agent"])
+                {
+                    for key in [
+                        "progress",
+                        "task",
+                        "assignment",
+                        "compactionBoundaries",
+                        "sessionFile",
+                    ] {
+                        if let Some(v) = payload.get(key) {
+                            worker[key] = v.clone();
+                        }
+                    }
                 } else {
-                    "工具结果"
-                },
-                content(&v["result"]["content"]),
-            ),
-            "subagent_lifecycle" => return Some(json!({"type":"get_subagents"})),
+                    refresh = Some(json!({"type":"get_subagents"}));
+                }
+            }
             "extension_ui_request" => match string(&v["method"]) {
                 "cancel" => self.requests.retain(|r| r["id"] != v["targetId"]),
-                "notify" => s.add("通知", string(&v["message"])),
-                "select" | "input" | "editor" | "confirm" | "form" | "multiselect" => {
-                    self.requests.push_back(v)
+                "notify" => self.last_status = short(string(&v["message"]), 2000),
+                "setStatus" => self.last_status = short(string(&v["statusText"]), 2000),
+                "open_url" => {
+                    // Kept in memory for explicit user action; not opened or persisted here.
+                    if self.open_urls.len() >= 8 {
+                        self.open_urls.pop_front();
+                    }
+                    self.open_urls.push_back(v);
+                }
+                "select" | "input" | "editor" | "confirm" | "form" | "ask" | "multiselect" => {
+                    if v["id"].as_str().is_some_and(|id| !id.is_empty())
+                        && !self.requests.iter().any(|r| r["id"] == v["id"])
+                    {
+                        self.requests.push_back(v);
+                        self.last_status = "等待用户交互".into();
+                    }
                 }
                 _ => {}
             },
-            "agent_end" | "prompt_result" | "session_settled" => {
-                self.busy = false;
-                self.unread = true;
-                if let Some(err) = v["error"].as_str() {
-                    s.add("错误", err);
+            "available_commands_update" => self.commands = values(&v["commands"]),
+            "config_update" | "model_changed" => {
+                let selected = model(&v["model"]);
+                if !selected.is_empty() {
+                    self.current = selected.clone();
+                    s.model = selected;
                 }
+                if let Some(level) = v["thinkingLevel"].as_str() {
+                    self.thinking_level = level.into();
+                    s.thinking = level.into();
+                }
+                refresh = Some(json!({"type":"get_state"}));
+            }
+            "thinking_level_changed" => {
+                if let Some(level) = v["configured"]
+                    .as_str()
+                    .or_else(|| v["thinkingLevel"].as_str())
+                {
+                    self.thinking_level = level.into();
+                    s.thinking = level.into();
+                }
+            }
+            "session_info_update" => {
+                if let Some(title) = v["title"].as_str().filter(|t| !t.trim().is_empty()) {
+                    s.title = short(title, 300);
+                }
+                refresh = Some(json!({"type":"get_state"}));
+            }
+            "command_output" => s.add("通知", string(&v["text"])),
+            "notice" | "extension_error" | "rpc_frame_error" => {
+                let error = v["level"] == "error" || v["type"] != "notice";
+                if error {
+                    self.turn_failed = true;
+                }
+                let msg = v["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .unwrap_or("OMP 通知");
+                self.log(msg.into());
+                s.add(if error { "错误" } else { "通知" }, short(msg, 5000));
+            }
+            "auto_retry_start" => self.last_status = "OMP 正在重试".into(),
+            "auto_retry_end" if v["success"] == false => self.turn_failed = true,
+            "manual_compaction_start" | "auto_compaction_start" => {
+                self.runtime_active = true;
+                self.last_status = "正在整理上下文".into();
+            }
+            "manual_compaction_end" | "auto_compaction_end" => {
+                if v["aborted"] == true || v["errorMessage"].is_string() {
+                    self.turn_failed = true;
+                }
+                refresh = Some(json!({"type":"get_state"}));
+            }
+            "agent_end" => {
+                self.legacy_yielded = v["yielded"] != false && v["isTerminal"] != false;
+                self.streaming = false;
+                self.last_status = if v["yielded"] == false {
+                    "等待 OMP 继续"
+                } else {
+                    "等待会话结束"
+                }
+                .into();
+                // An agent yield is not a session completion. Background work or queued
+                // prompts may continue; get_state is only a UI refresh.
+                refresh = Some(json!({"type":"get_state"}));
+            }
+            "prompt_result" => {
+                let id = string(&v["id"]);
+                if self.prompts.remove(id) {
+                    self.pending.remove(id);
+                    match string(&v["status"]) {
+                        "completed" if v["agentInvoked"] == true => self.stretch_success = true,
+                        "completed" => {}
+                        "aborted" => {
+                            self.turn_failed = true;
+                            self.last_status = "任务已中止".into();
+                        }
+                        "error" => {
+                            self.turn_failed = true;
+                            s.add("错误", error_text(&v["error"]));
+                        }
+                        _ => self.turn_failed = true,
+                    }
+                    if v["sessionSettled"] == true {
+                        self.settled();
+                    } else {
+                        self.runtime_active = true;
+                    }
+                }
+            }
+            "session_settled" => {
+                self.settled();
+                refresh = Some(json!({"type":"get_session_stats"}));
             }
             _ => {}
         }
-        None
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn stream() {
-        let mut l = Live::default();
-        let mut s = Session::default();
-        for v in [
-            json!({"type":"agent_start"}),
-            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}),
-            json!({"type":"message_end","message":{"role":"assistant","content":[{"text":"hi"}],"usage":{"totalTokens":24}}}),
-            json!({"type":"agent_end"}),
-        ] {
-            l.apply(&mut s, v);
-        }
-        assert_eq!(s.messages.len(), 1);
-        assert_eq!(s.tokens, 24);
-        assert!(!l.busy);
-        assert!(l.partial.is_empty());
-    }
-    #[test]
-    fn approval() {
-        let mut l = Live::default();
-        let mut s = Session::default();
-        assert!(
-            l.apply(
-                &mut s,
-                json!({"type":"extension_ui_request","method":"confirm","id":"a"})
-            )
-            .is_none()
-        );
-        assert_eq!(l.requests.len(), 1);
-        l.apply(
-            &mut s,
-            json!({"type":"extension_ui_request","method":"cancel","targetId":"a"}),
-        );
-        assert!(l.requests.is_empty());
+        self.recompute_busy();
+        refresh
     }
 }
 
 #[cfg(test)]
-mod smoke {
+mod tests {
     use super::*;
+    fn session() -> Session {
+        Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        }
+    }
+    fn prompt(l: &mut Live, id: &str) {
+        l.record_command(id, &json!({"type":"prompt"}), true);
+    }
+    fn ack(l: &mut Live, s: &mut Session, id: &str) {
+        l.apply(
+            s,
+            json!({"type":"response","command":"prompt","id":id,"success":true}),
+        );
+    }
+    fn completed(l: &mut Live, s: &mut Session, id: &str, settled: bool) {
+        l.apply(s, json!({"type":"prompt_result","id":id,"agentInvoked":true,"status":"completed","sessionSettled":settled}));
+    }
+    #[test]
+    fn prompt_yield_is_not_settle() {
+        let mut l = Live {
+            modern: true,
+            ..Default::default()
+        };
+        let mut s = session();
+        prompt(&mut l, "p");
+        ack(&mut l, &mut s, "p");
+        for v in [
+            json!({"type":"agent_start"}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}),
+            json!({"type":"message_end","messageId":"m1","message":{"role":"assistant","content":[{"text":"hi"}],"usage":{"totalTokens":24}}}),
+            json!({"type":"agent_end","yielded":true}),
+        ] {
+            l.apply(&mut s, v);
+        }
+        assert!(l.busy);
+        assert_eq!(l.settled_count, 0);
+        completed(&mut l, &mut s, "p", false);
+        assert!(l.busy);
+        l.apply(&mut s, json!({"type":"session_settled"}));
+        assert!(!l.busy);
+        assert_eq!(l.settled_count, 1);
+        assert!(l.partial.is_empty());
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.tokens, 24);
+        l.apply(&mut s, json!({"type":"session_settled"}));
+        assert_eq!(l.settled_count, 1);
+    }
+    #[test]
+    fn overlapping_aborted_and_stale_prompts_never_count_snapshot() {
+        let mut l = Live::default();
+        let mut s = session();
+        prompt(&mut l, "a");
+        ack(&mut l, &mut s, "a");
+        prompt(&mut l, "b");
+        ack(&mut l, &mut s, "b");
+        completed(&mut l, &mut s, "a", false);
+        completed(&mut l, &mut s, "unknown", true);
+        assert!(l.busy);
+        l.apply(&mut s,json!({"type":"prompt_result","id":"b","agentInvoked":true,"status":"aborted","sessionSettled":true}));
+        assert_eq!(l.settled_count, 0);
+        assert!(l.turn_failed);
+        prompt(&mut l, "fresh");
+        assert!(!l.turn_failed);
+        ack(&mut l, &mut s, "fresh");
+        completed(&mut l, &mut s, "fresh", true);
+        assert_eq!(l.settled_count, 1);
+    }
+    #[test]
+    fn explicit_approval_and_cancellation() {
+        let mut l = Live::default();
+        let mut s = session();
+        let approval = json!({"type":"extension_ui_request","method":"select","id":"a","approval":true,"options":["Yes once","Deny"]});
+        let form = json!({"type":"extension_ui_request","method":"form","id":"b","html":"<form/>"});
+        l.apply(&mut s, approval.clone());
+        l.apply(&mut s, form.clone());
+        l.apply(&mut s, approval.clone());
+        assert_eq!(l.requests.len(), 2);
+        assert!(validate_answer(&approval, "a", json!({"value":"Guess"})).is_err());
+        assert!(validate_answer(&approval, "a", json!({"confirmed":true})).is_err());
+        assert_eq!(
+            validate_answer(&form, "b", json!({"cancelled":true,"timedOut":true})).unwrap(),
+            json!({"type":"extension_ui_response","id":"b","cancelled":true})
+        );
+        l.apply(
+            &mut s,
+            json!({"type":"extension_ui_request","method":"cancel","targetId":"b"}),
+        );
+        assert_eq!(l.requests[0]["id"], "a");
+        assert_eq!(l.requests.len(), 1);
+    }
+    #[test]
+    fn exact_ask_shape_and_no_secret_input() {
+        let request = json!({"method":"ask","questions":[{"id":"q","multi":false,"options":[{"label":"test"}]}]});
+        assert!(
+            validate_answer(
+                &request,
+                "a",
+                json!({"answers":[{"id":"different","selectedOptions":["test"]}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_answer(
+                &request,
+                "a",
+                json!({"answers":[{"id":"q","selectedOptions":["test","test"]}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_answer(
+                &request,
+                "a",
+                json!({"answers":[{"id":"q","selectedOptions":["test"],"customInput":"other"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_answer(
+                &request,
+                "a",
+                json!({"answers":[{"id":"q","selectedOptions":[],"customInput":"other"}]})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_answer(
+                &json!({"method":"input","secret":true}),
+                "s",
+                json!({"value":"secret"})
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn correct_response_shape_for_set_model() {
+        let mut l = Live::default();
+        let mut s = session();
+        l.record_command("m", &json!({"type":"set_model"}), true);
+        l.apply(&mut s,json!({"type":"response","command":"set_model","id":"m","success":true,"data":{"provider":"p","id":"model"}}));
+        assert_eq!(s.model, "p/model");
+        assert_eq!(l.current, "p/model");
+    }
+    #[test]
+    fn chunk_sequence_verified_and_bounded() {
+        let bytes = serde_json::to_vec(&json!({"type":"notice","message":"你好"})).unwrap();
+        let chunk = |index: usize, data: &[u8]| {
+            serde_json::to_vec(&json!({
+                "type":"rpc_chunk","chunkId":"id","index":index,"count":2,
+                "byteLength":bytes.len(),"data":STANDARD.encode(data)
+            }))
+            .unwrap()
+        };
+        let first = chunk(0, &bytes[..8]);
+        let second = chunk(1, &bytes[8..]);
+        let mut d = FrameDecoder::default();
+        assert!(d.decode(&first).is_err());
+        d.decode(br#"{"type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}"#).unwrap();
+        assert!(d.decode(&first).unwrap().is_none());
+        assert_eq!(d.decode(&second).unwrap().unwrap()["message"], "你好");
+        assert!(d.decode(&second).is_err());
+        assert!(d.decode(&first).unwrap().is_none());
+        assert!(d.decode(br#"{"type":"ready"}"#).is_err());
+    }
+    #[test]
+    fn physical_frames_are_bounded() {
+        let mut reader = BufReader::new(&b"{}\n{}\n"[..]);
+        assert!(read_record(&mut reader, 4).unwrap().is_some());
+        assert!(read_record(&mut reader, 4).unwrap().is_some());
+        assert!(read_record(&mut reader, 4).unwrap().is_none());
+        let mut reader = BufReader::new(&b"xxxxxxxx\n"[..]);
+        assert!(read_record(&mut reader, 4).is_err());
+    }
     #[test]
     #[ignore = "requires a local OMP configuration with a loopback studio/test model"]
     fn local_omp() {
@@ -320,10 +1862,11 @@ mod smoke {
         agent.send(json!({"type":"prompt","message":"hello","images":[],"streamingBehavior":"followUp"})).unwrap();
         for _ in 0..600 {
             agent.poll(&mut session).unwrap();
-            if session
-                .messages
-                .iter()
-                .any(|m| m.role == "OMP" && m.text == "Studio connected.")
+            if agent.state.settled_count == 1
+                && session
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "OMP" && m.text == "Studio connected.")
             {
                 return;
             }
