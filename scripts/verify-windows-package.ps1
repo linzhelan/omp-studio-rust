@@ -54,6 +54,55 @@ try {
     if ($info.ProductVersion -ne $version) { throw "Unexpected application version: $($info.ProductVersion)" }
     # No AI credentials, projects, or model enumeration. Runtime was verified in package.ps1.
     Write-Host 'MSI: real per-user install, payload, version information and Start menu verified.'
+
+    # Try the actual installed GPUI window on the hosted runner, not just the
+    # PE file. Hosted Windows may run without an interactive DirectX desktop,
+    # so a missing window is recorded distinctly rather than called a pass.
+    $profile = Join-Path $temp 'gui-profile'
+    New-Item -ItemType Directory -Path $profile | Out-Null
+    @{
+        runtime = (Join-Path $temp 'intentionally-missing-omp.exe')
+        readonly = $true
+    } | ConvertTo-Json | Set-Content (Join-Path $profile 'studio.json') -Encoding utf8NoBOM
+    $oldHome = $env:OMP_STUDIO_HOME
+    $env:OMP_STUDIO_HOME = $profile
+    $gui = $null
+    try {
+        $gui = Start-Process -FilePath (Join-Path $install 'omp-studio.exe') -WorkingDirectory $temp -PassThru
+        $windowObserved = $false
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            $gui.Refresh()
+            if ($gui.HasExited) { break }
+            if ($gui.MainWindowHandle -ne [IntPtr]::Zero) {
+                $windowObserved = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($windowObserved) {
+            Write-Host 'WINDOW_SMOKE: native Windows application window observed.'
+            if ($gui.CloseMainWindow() -and $gui.WaitForExit(10000) -and $gui.ExitCode -eq 0) {
+                Write-Host 'WINDOW_SMOKE: native window closed normally.'
+            } else {
+                Write-Warning 'WINDOW_SMOKE: window observed, graceful exit not verified.'
+            }
+        } elseif ($gui.HasExited) {
+            Write-Warning "WINDOW_SMOKE: no native window observed; hosted process exited with code $($gui.ExitCode)."
+        } else {
+            Write-Warning 'WINDOW_SMOKE: no interactive window observed on hosted runner; Windows desktop launch remains unverified.'
+        }
+    } catch {
+        Write-Warning "WINDOW_SMOKE: could not verify native window: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $gui) {
+            $gui.Refresh()
+            if (-not $gui.HasExited) {
+                Stop-Process -Id $gui.Id -Force
+                $gui.WaitForExit()
+            }
+        }
+        $env:OMP_STUDIO_HOME = $oldHome
+    }
 } finally {
     try {
         if ($installed) {
