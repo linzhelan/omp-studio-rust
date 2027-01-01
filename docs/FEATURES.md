@@ -110,3 +110,5 @@ Linux 真实优化版 `cargo build --release --locked --offline` 成功（约 47
 Windows 首版所有五项门禁及 ZIP 打包已成功；MSI 在 WiX ICE64 目录规则报错，已从安装层级移除无必要的自定义 ProgramsFolder，并将便携 ZIP+SHA256 独立先上传。新的 Windows CI 中，需实际确认 MSI 和发布资产成功。
 
 第二轮真实 UI 验证：58 条默认测试及两个单独外部测试（官方 Runtime 19.9.2、本地测试模型，以及官方公共发布元数据）均成功；Linux 调试构建通过。原生程序实际打开多文件标签并保留两份独立未保存草稿，外部改动检测提示及时且禁止覆盖，显式放弃一个标签仍保留另一份草稿，另一个保存成功。真实 OMP 新增文件、逐次权限确认、并排差异、打开关联文件、返回审查和原生上下文分类读取均成功。实际截图：[工作台](workbench.png)、[多标签](editor-tabs.png)、[外部冲突保护](editor-conflict.png)、[左右 Diff](review.png)、[上下文分类](context.png)。第二轮 Windows 仍待验收。
+
+附件增强：59 条常规测试全部通过（另两个外部烟测已单独通过），Linux debug 构建成功。真实 X11 剪贴板 PNG 粘贴，图像尺寸/缩略图/字节数可见，未自动发送；移除附件后普通文本粘贴保持正常。真实项目路径搜索面板能选中文件并插入原生 OMP @ 路径；无自动发送。见 [附件](attachment.png) 与 [路径引用](reference.png)。系统文件拖放及 Windows 剪贴板需对应桌面回归。
