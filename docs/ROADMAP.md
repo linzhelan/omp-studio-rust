@@ -88,3 +88,5 @@ cargo build --release --locked
 ### 第五轮候选 0.1.3
 
 原生节点历史分支、真实 MCP 能力查询/整会话正常重开、Skills 范围与元数据安全、自动版本检测已实际合并；继续通过完整门禁、实际 GUI 和 Windows MSI 升级验收后再发布。严格密钥导入仅独立实验，不替换官方 bundled Runtime。下一轮应以真实系统凭据管理器验证、GUI 密钥安全与模型连接（不写普通配置、不绕过安全确认）、Windows DPI/输入法、剩余高级消息操作和文件/终端体验为重点，不把未实测功能标成完全完成。
+
+第五轮全部 Linux 本地构建门禁和六项隔离 native OMP adapter 烟测已通过；实际原生节点 fork、Skills、MCP、更新检测和 Linux 原生窗口关闭记录见功能表。开始 Windows release CI（含真实旧 MSI 升级验收）。第六轮独立开发正在推进严格凭据库、按原生节点重发/编辑分支、大图有界压缩与实际 Windows ConPTY。

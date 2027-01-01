@@ -197,3 +197,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 | 更新检测 | 默认关闭、明确 opt-in，启动持久化上次尝试、24h 节流、可手动取消、异渠道和未知 ancestry 不误报；GUI 隔离测试发现环境无法连接 GitHub，因此显示真实失败而非假成功。第四版真实官方资产手动下载验证保持有效。 |
 | Windows | 加入旧 0.1.2 官方 MSI SHA256/大小校验及真实升级/卸载/合成数据保护验证；Hosted 窗口 resize 只在已观察真实原生窗口后读取实际 DPI 和尺寸，不能等价于实机多 DPI。CI 结果待发布后记录。 |
 | 安全密钥 | [独立实验分支](https://github.com/linzhelan/omp-studio-rust/tree/phase5-vault-safety) 基于固定上游 v19.9.2，独立严格导入命令 27 项 Bun 测试、两包类型检查真实通过，Windows PE 交叉构建成功，尚未实际 Windows 系统凭据库验收，也未随 Studio 发行；GUI 不采集 API Key。 |
+
+第五轮最终 Linux release 源码实测：`cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline`、`cargo test --locked --offline`（135 passed / 7 ignored / 0 failed）、`cargo build --release --locked --offline` 均退出 0。实际 release 可执行文件 61,979,712 字节，SHA256 `4bb1fa68c038af722f8cd4343828455cdbb2b269dbda5da55b754f17330ddc51`。独立 Linux GPUI 软件 Vulkan 原生窗口启动并通过真正 WM_DELETE_WINDOW 正常关闭（exit 0，无 panic），[首次启动缺少 Runtime 的真实诊断画面](phase5-release-home.png) 刻意采用空白测试配置，不是 bundled Windows Runtime 缺失。0.1.3 实际整合测试二进制重新运行六项官方 OMP 19.9.2（指定消息节点、完整 fork、只对话、Git AI、MCP、Agent Hub）localhost 隔离实际协议烟测全部成功。Windows 发布门禁及实机升级需查看对应 release CI。
