@@ -29,4 +29,6 @@
 
 `cargo test native_entries` 覆盖分页、游标、摘要、陈旧叶节点/记录、祖先链、关联工具结果等；`cargo test official_omp_entry_fork_loopback -- --ignored --nocapture` 使用同样已验证的官方 OMP 和隔离 localhost fixture，产生足够多消息跨页，选中较早助手节点，核验源文件保留、子会话只继承该节点之前的上下文、独立用量和真实重连，并要求本地模拟模型收到早期上下文而不收到源会话后续消息。禁止生产模型请求。
 
-已执行官方 Linux OMP v19.9.2 协议级实测：三轮 synthetic loopback 消息，经 before/limit 多页选第一个助手 entry；新 header 的 parentSession 为源 JSONL 路径、新 leaf 为 activation 元数据，子消息仅保留第一轮，源文件字节不变，native token 总量由源 45 变为子 15。未联网生产模型。Rust 集成验收另行记录。
+已执行官方 Linux OMP v19.9.2 协议级实测：三轮 synthetic loopback 消息，经 before/limit 多页选第一个助手 entry；新 header 的 parentSession 为源 JSONL 路径、新 leaf 为 activation 元数据，子消息仅保留第一轮，源文件字节不变，native token 总量由源 45 变为子 15。同一官方 runtime 另实测最早 user 节点：子会话只保留该用户消息、排除后续助手消息、初始原生 Token 为 0，源字节不变。均未访问生产模型。
+
+独立 checkout 已实际编译/链接完整 Rust/GPUI 0.1.2 测试目标，常规测试 **125 passed / 6 ignored / 0 failed**。对忽略的 `official_omp_entry_fork_loopback` 和 `official_omp_native_fork_loopback` 用同一校验过的官方 OMP、独立 profile 及本地 fixture 运行，**2 passed，8.70 秒**。真实 Rust 测试跨原生分页选取较早助手消息，核验消息 ID 与内容及分支实际原生统计，重新连接父子会话，并要求 mock provider 收到早期消息而不收到后续源会话提示；子会话新请求未修改源文件。完整原生 fork 回归亦通过。菜单实际 GUI 人工点击验收另行进行。

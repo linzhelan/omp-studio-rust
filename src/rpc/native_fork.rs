@@ -618,7 +618,16 @@ mod tests {
         assert_eq!(fork.inherited_tokens, first_tokens);
         assert_eq!(fs::read(&path).unwrap(), original);
         let child_messages = entries(&fs::read(&fork.native_file).unwrap());
-        assert_eq!(child_messages, entries(&first));
+        // OMP's partial-fork journal rewrite can add native metadata such
+        // as errorId:0. Identity and visible transcript must be unchanged;
+        // the actual fork verifier compares normalized RPC message digests.
+        let transcript = |messages: Vec<V>| -> Vec<V> {
+            messages.into_iter().map(|entry| json!({
+                "id":entry["id"],"parentId":entry["parentId"],
+                "role":entry["message"]["role"],"content":entry["message"]["content"]
+            })).collect()
+        };
+        assert_eq!(transcript(child_messages), transcript(entries(&first)));
         old.native_session_file = Some(fork.source_file.clone());
         let mut branch = crate::native_fork::branch_session(&old, fork);
         assert_eq!(branch.tokens, 0);

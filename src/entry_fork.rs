@@ -325,6 +325,7 @@ impl Studio {
             d=d.child(card().p_3().gap_2()
                 .child(title(format!("确认原生节点 {}",selected.choice.id)))
                 .child(hint(format!("{} · {}",if selected.choice.role=="user"{"用户"}else{"助手"},selected.choice.timestamp)))
+                .child(hint(selected.choice.preview.chars().take(140).collect::<String>()).truncate())
                 .child(hint("新分支保留该消息及其原生祖先（助手工具调用必要的工具结果可能随同保留），不会重放消息、修改原会话或复制旧用量。确认前将再次核对节点内容与会话叶节点。"))
                 .child(row().flex_wrap()
                     .child(primary_btn(cx,"确认创建节点分支",I::Check,|s,_,_|s.confirm_entry_fork()))
