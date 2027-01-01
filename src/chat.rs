@@ -37,6 +37,7 @@ fn image_mime(path: &Path, data: &[u8]) -> Result<Option<&'static str>> {
     };
     Ok(mime)
 }
+#[cfg(test)]
 fn payload(message: &str, paths: &[PathBuf]) -> Result<V> {
     payload_mode(message, paths, "followUp")
 }
@@ -1737,7 +1738,7 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{payload, payload_mode, project_mention, string};
     #[test]
     fn attachments_are_explicit_and_bounded() {
         let d = tempfile::tempdir().unwrap();
