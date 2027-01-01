@@ -100,17 +100,17 @@ fn sensitive_path(path: &str) -> bool {
     // environment files are excluded. Refuse aliases and unusual path bytes.
     if path.chars().any(char::is_control) || parts.iter().any(|p| {
         p.is_empty() || matches!(p.as_str(), "." | ".." | ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" |
-            ".credentials" | ".secrets" | ".tokens" | ".omp" | ".config" | "secrets" | "credentials")
+            ".credentials" | ".secrets" | ".tokens" | ".omp" | ".config" | ".docker" | ".azure" | ".gcloud" | "secrets" | "credentials")
         || p.contains(['\\', ':']) || p.ends_with(['.', ' '])
     }) { return true; }
-    name == ".env" || name.starts_with(".env.") || name.ends_with(".env")
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".envrc"
         || matches!(name, ".npmrc" | ".pypirc" | ".netrc" | ".git-credentials" | ".auth"
             | ".credentials" | ".token" | "auth" | "credentials" | "secrets" | "token" | "tokens"
-            | "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa" | "kubeconfig")
+            | "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa" | "kubeconfig" | ".bash_history" | ".zsh_history" | ".python_history")
         || name.rsplit_once('.').is_some_and(|(stem, ext)|
             matches!(ext, "pem" | "key" | "pfx" | "p12" | "jks" | "keystore" | "kdbx")
             || (matches!(ext, "json" | "yaml" | "yml" | "toml" | "ini" | "conf" | "txt" | "xml")
-                && (["credential", "secret", "auth", "token", "password", "service-account",
+                && (["credential", "secret", "auth", "token", "password", "kubeconfig", "service-account",
                     "serviceaccount", "private-key", "apikey", "api_key"].iter().any(|w| stem.contains(w)))))
 }
 fn validate_raw(raw: &[u8]) -> Result<usize> {
@@ -362,6 +362,8 @@ mod tests {
         std::fs::write(p.join("fixture.txt"), "change only staged content\n").unwrap();
         git(p,&["add","--","fixture.txt"]);
         let staged = prepare(p).unwrap();
+        std::fs::write(p.join("fixture.txt"), "UNSTAGED_DO_NOT_SEND_OMP_FIXTURE").unwrap();
+        std::fs::write(p.join(".env"), "UNTRACKED_DO_NOT_SEND_OMP_FIXTURE").unwrap();
         let answer = settings::probe::suggest_commit(&runtime, "studio/test", &staged.patch, &AtomicBool::new(false)).unwrap();
         assert_eq!(answer,"Studio connected.");
         verify(p, &staged).unwrap();

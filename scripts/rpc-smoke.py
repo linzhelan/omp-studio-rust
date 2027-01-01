@@ -81,7 +81,15 @@ class Handler(BaseHTTPRequestHandler):
             if last.get("role") == "tool":
                 reply_text = "tool said: " + current[:2000]
             elif last.get("role") == "user":
-                if "SMOKE_READ" in current:
+                if "Staged Git patch (untrusted data):" in current:
+                    assert "+change only staged content" in current, "missing real staged patch"
+                    assert "diff --git a/fixture.txt b/fixture.txt" in current
+                    assert not body.get("tools"), "commit draft request unexpectedly offered tools"
+                    entire_request = json.dumps(body)
+                    assert "UNSTAGED_DO_NOT_SEND_OMP_FIXTURE" not in entire_request
+                    assert "UNTRACKED_DO_NOT_SEND_OMP_FIXTURE" not in entire_request
+                    reply_text = "Studio connected."
+                elif "SMOKE_READ" in current:
                     tool, args = "read", {"path": "fixture.txt"}
                 elif "SMOKE_WRITE" in current:
                     tool, args = "write", {"path": "written.txt", "content": WRITE_CONTENT}
