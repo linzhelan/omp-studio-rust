@@ -264,6 +264,10 @@ mod tests {
         wait_idle(&mut agent,&mut old);
         let source_path = PathBuf::from(&agent.state.session_file);
         let original = fs::read(&source_path).unwrap();
+        let transcript = |bytes: &[u8]| -> Vec<V> {
+            bytes.split(|b| *b == b'\n').filter_map(|line|serde_json::from_slice::<V>(line).ok())
+                .filter(|entry| entry["type"] == "message").collect()
+        };
         let fork = agent.fork_native(&old.id,&old.project).unwrap();
         assert_ne!(fork.id,old.id);
         assert!(fork.inherited_tokens > 0);
@@ -276,12 +280,17 @@ mod tests {
         let mut original_agent = Agent::start(&runtime,&old).unwrap();
         wait_idle(&mut original_agent,&mut old);
         drop(original_agent);
+        // Reconnecting the source may append OMP's own activation metadata.
+        // Its existing transcript must remain unchanged, and the later child
+        // turn must not touch the source file at all.
+        let reopened = fs::read(&source_path).unwrap();
+        assert_eq!(transcript(&reopened),transcript(&original));
         let mut branch_agent = Agent::start(&runtime,&branch).unwrap();
         wait_idle(&mut branch_agent,&mut branch);
         assert_eq!(branch.tokens,0);
         branch_agent.send(json!({"type":"prompt","message":"Independent branch message"})).unwrap();
         wait_idle(&mut branch_agent,&mut branch);
         assert!(branch.tokens>0);
-        assert_eq!(fs::read(&source_path).unwrap(),original);
+        assert_eq!(fs::read(&source_path).unwrap(),reopened);
     }
 }
