@@ -1113,7 +1113,7 @@ impl Studio {
             }
         } else {
             d = d.child(hint(
-                "先在上方检查 OMP 官方稳定发行并完成本机 Runtime 资产下载与校验。",
+                "先在上方检查 OMP 官方稳定发行，或主动获取固定校验版，再完成本机 Runtime 资产下载与校验。",
             ));
         }
         if let Some(installed) = &p.runtime_installed {
@@ -1192,12 +1192,41 @@ impl Studio {
         }
         d
     }
+    fn pinned_runtime_card(&self, cx: &C) -> Div {
+        let mut d=card().child(section_title(
+            "固定校验版 Runtime（可选）",
+            "随 Studio 版本固定的独立官方资产。GitHub 发行 API 不可用时仍可显式核验本地同名缓存，或通过官方资产地址获取；不是最新发行查询。",
+        ));
+        if let Some(asset) = release::pinned_runtime_asset() {
+            let p = &self.settings_panel.updates;
+            d=d.child(pill("OMP v19.9.2 · 已知校验值"))
+                .child(hint(format!("{} · {:.1} MiB",asset.name,asset.size as f64/1048576.0)))
+                .child(mono(asset.digest.clone()))
+                .child(hint("固定版本可能比当前 Runtime 旧；不会宣称最新，也不会自动安装、切换或执行。大小和 SHA-256 不符则拒绝。请仅在需要这个已知版本时使用。"));
+            if !p.release_busy() {
+                d = d.child(action(
+                    cx,
+                    "download-pinned-runtime",
+                    "获取 / 重新校验固定 Runtime 19.9.2",
+                    |s, _, _| {
+                        let asset = release::pinned_runtime_asset()
+                            .context("本机没有已核验的固定 Runtime 资产")?;
+                        s.begin_update_download(asset, false)
+                    },
+                ));
+            }
+        } else {
+            d=d.child(hint("目前只提供已分别核验的 Windows x64 和 Linux glibc x64 固定资产。其他平台请使用正常官方发行查询或手动配置本地路径。"));
+        }
+        d
+    }
     pub(super) fn runtime_update_card(&self, cx: &C) -> Div {
         let bundled = release::bundled_runtime(&self.runtime_path);
         col().gap_4()
             .child(card().child(section_title("本地 Runtime 状态","首次启动仅检查本地 OMP，优先使用随 Studio 一起发布的运行时，不自动下载任何资产。"))
                 .child(hint(if bundled {"已检测到 Studio 同目录的 bundled Runtime；无需额外安装。"}else if self.runtime_path.is_empty(){"未检测到可用路径或仍在检测。可以在下方显式下载、安装并选用官方 Runtime，或使用完整的官方 ZIP/MSI 包。"}else{"正在使用独立的本地 Runtime；可以继续使用，不需要自动下载。"})))
             .child(self.update_release_card(cx,Target::RuntimeStable))
+            .child(self.pinned_runtime_card(cx))
             .child(card().child(section_title("Runtime 更新方式","这里只查询 OMP 官方公开稳定发行；实际安装方式、已选渠道和包管理器由 OMP 管理。"))
                 .child(hint(if bundled {
                     "当前检测的是 Studio 同目录 Runtime；建议下载已校验 Studio 包替换为新目录，不直接覆盖其 omp.exe。"

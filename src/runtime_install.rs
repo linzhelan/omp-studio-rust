@@ -614,20 +614,7 @@ mod tests {
         let parent = std::env::var_os("OMP_STUDIO_RUNTIME_TEST_ROOT")
             .expect("same-filesystem isolated test root");
         let root = tempfile::tempdir_in(parent).unwrap();
-        let asset = Asset {
-            target: Target::RuntimeStable,
-            tag: "v19.9.2".into(),
-            name: native_asset().expect("official native x64 name").into(),
-            size: if cfg!(windows) { 394484480 } else { 394013200 },
-            digest: if cfg!(windows) {
-                "0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04"
-            } else {
-                "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f"
-            }
-            .into(),
-            url: super::super::asset_url(Target::RuntimeStable, "v19.9.2", native_asset().unwrap())
-                .unwrap(),
-        };
+        let asset = super::super::pinned_runtime_asset().expect("pinned official native x64 asset");
         let path = super::super::safe_download_dir(root.path(), &asset)
             .unwrap()
             .join(&asset.name);
