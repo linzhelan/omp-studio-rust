@@ -99,7 +99,8 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{branch_session, data, rpc};
+    use std::path::PathBuf;
     #[test]
     fn new_branch_keeps_source_and_starts_new_drafts_and_usage() {
         let mut original = data::Session {
