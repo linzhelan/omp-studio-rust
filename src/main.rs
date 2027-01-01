@@ -3,6 +3,7 @@ mod chat;
 mod data;
 mod popout;
 mod rpc;
+mod settings;
 mod timeline;
 mod tools;
 mod ui;
@@ -49,6 +50,8 @@ type Update = Box<dyn FnOnce(&mut Studio) + Send>;
 struct Studio {
     store: Store,
     save_enabled: bool,
+    _store_lock: Option<std::fs::File>,
+    save_thread: Option<thread::JoinHandle<Result<()>>>,
     dirty: bool,
     page: Page,
     project: PathBuf,
@@ -62,35 +65,59 @@ struct Studio {
     rx: Receiver<Update>,
     pending: usize,
     scroll: ScrollHandle,
+    chat_scrolls: HashMap<usize, ScrollHandle>,
+    project_menu: Option<PathBuf>,
+    session_menu: Option<usize>,
+    confirm_delete: Option<usize>,
     expanded: HashSet<(usize, usize)>,
     archive: bool,
     period: usize,
-    snapshot: Option<(timeline::Snapshot, Vec<PathBuf>)>,
+    snapshot: Option<timeline::Review>,
+    pending_snapshots: HashMap<usize, (String, u64)>,
     files: Vec<PathBuf>,
+    file_dir: PathBuf,
+    file_dirs: HashSet<PathBuf>,
+    file_generation: u64,
+    file_loading: bool,
+    file_truncated: bool,
+    right_preview: Option<(PathBuf, String)>,
+    preview_generation: u64,
     hits: Vec<(PathBuf, usize, String)>,
     content_search: bool,
     doc: Option<Document>,
     repo: Repo,
     patch: String,
     git_tab: usize,
+    git_generation: u64,
+    git_busy: bool,
+    git_selection: String,
+    git_detail: String,
     terminals: Vec<Terminal>,
     term: usize,
     focus: FocusHandle,
     attachments: HashMap<usize, Vec<PathBuf>>,
+    chat_approvals: HashMap<(usize, String), chat::ApprovalDraft>,
+    chat_mode: HashMap<usize, bool>,
     split: bool,
     show_options: bool,
     show_picker: bool,
     version: String,
+    runtime_path: String,
+    runtime_error: String,
+    settings_panel: settings::Panel,
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut C) -> Self {
+        let lock = data::acquire_store_lock(&home());
         let load = Store::load(&home());
-        let save_enabled = load.is_ok();
-        let status = load
-            .as_ref()
-            .err()
-            .map(|e| format!("历史记录读取失败，已暂停保存以保护原文件。{e}"))
-            .unwrap_or_default();
+        let save_enabled = load.is_ok() && lock.is_ok();
+        let status = if let Err(e) = &lock {
+            format!("无法获取数据写入权限，已暂停保存以保护历史记录。{e:#}")
+        } else {
+            load.as_ref().err()
+                .map(|e| format!("历史记录读取失败，已暂停保存以保护原文件。{e:#}"))
+                .unwrap_or_default()
+        };
         let mut store = load.unwrap_or_default();
         for session in &mut store.sessions {
             if let Some((_, message)) = session.scheduled.take() {
@@ -102,50 +129,76 @@ impl Studio {
             .and_then(|p| std::fs::canonicalize(p).ok())
             .filter(|p| p.is_dir())
         {
+            if store.last_project.as_ref() != Some(&p) {
+                store.last_session = None;
+            }
             store.visit(p);
         }
-        let project = store
-            .projects
-            .iter()
-            .find(|p| p.is_dir())
-            .cloned()
+        let project = store.last_project.clone().filter(|p| p.is_dir())
+            .or_else(|| store.projects.iter().find(|p| p.is_dir()).cloned())
             .unwrap_or_default();
+        let session = store.restore_session(&project);
+        let collapsed = store.layout.left_collapsed;
+        let split = store.layout.terminal_visible;
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             store,
             project,
-            page: Home,
+            page: if session.is_some() { Chat } else { Home },
             save_enabled,
+            _store_lock: lock.ok(),
+            save_thread: None,
             dirty: true,
             status,
             error: !save_enabled,
-            session: None,
+            session,
             agents: HashMap::new(),
             fields: HashMap::new(),
-            collapsed: false,
+            collapsed,
             tx,
             rx,
             pending: 0,
             scroll: ScrollHandle::new(),
+            chat_scrolls: HashMap::new(),
+            project_menu: None,
+            session_menu: None,
+            confirm_delete: None,
             expanded: HashSet::new(),
             archive: false,
             period: 7,
             snapshot: None,
+            pending_snapshots: HashMap::new(),
             files: vec![],
+            file_dir: PathBuf::new(),
+            file_dirs: HashSet::new(),
+            file_generation: 0,
+            file_loading: false,
+            file_truncated: false,
+            right_preview: None,
+            preview_generation: 0,
             hits: vec![],
             content_search: false,
             doc: None,
             repo: Repo::default(),
             patch: String::new(),
             git_tab: 0,
+            git_generation: 0,
+            git_busy: false,
+            git_selection: String::new(),
+            git_detail: String::new(),
             attachments: HashMap::new(),
+            chat_approvals: HashMap::new(),
+            chat_mode: HashMap::new(),
             terminals: vec![],
             term: 0,
             focus: cx.focus_handle(),
-            split: false,
+            split,
             show_options: false,
             show_picker: false,
             version: "检测中".into(),
+            runtime_path: String::new(),
+            runtime_error: String::new(),
+            settings_panel: settings::Panel::default(),
         };
         for (id, placeholder) in [
             ("prompt", "描述你想完成的任务…"),
@@ -164,10 +217,31 @@ impl Studio {
             ("attached", "输入图片或文本路径"),
             ("branch", "新分支名称"),
             ("tree", "新工作树的目录路径"),
+            ("worker_prompt", "给子 Agent 的补充要求"),
+            ("worker_search", "搜索 Agent"),
+            ("terminal_input", "输入法 / 多字节命令…"),
+            ("new_path", "新文件 / 文件夹名称"),
+            ("provider_id", "自定义服务商 ID"),
+            ("provider_url", "https://…/v1"),
+            ("provider_model", "模型 ID"),
+            ("provider_label", "模型显示名"),
+            ("provider_context", "上下文长度，例如 128000"),
+            ("provider_output", "输出 Token，例如 8192"),
+            ("provider_env", "API Key 环境变量名"),
+            ("mcp_name", "服务名"),
+            ("mcp_target", "命令路径或 HTTPS URL"),
+            ("mcp_args", "JSON 字符串数组"),
+            ("mcp_env", "JSON 环境变量引用映射"),
+            ("skill_path", "本地目录或 HTTPS GitHub 地址"),
+            ("skill_name", "技能安装目录名"),
+            ("skill_search", "搜索技能"),
+            ("skill_body", "编辑 SKILL.md"),
         ] {
             let initial = match id {
                 "runtime" => app.store.runtime.clone(),
                 "model" => app.store.model.clone(),
+                "prompt" => app.session.map(|i| app.store.sessions[i].draft.clone()).unwrap_or_default(),
+                "title" => app.session.map(|i| app.store.sessions[i].title.clone()).unwrap_or_default(),
                 _ => String::new(),
             };
             let field = cx.new(|cx| {
@@ -176,6 +250,8 @@ impl Studio {
                     .default_value(initial);
                 if id == "prompt" {
                     f.auto_grow(3, 10)
+                } else if id == "skill_body" {
+                    f.auto_grow(5, 16)
                 } else {
                     f
                 }
@@ -203,6 +279,7 @@ impl Studio {
                         }
                         "folder" => this.visit(PathBuf::from(this.val("folder", cx)), w, cx),
                         "url" => this.open_url(cx),
+                        "terminal_input" => this.send_terminal_line(w, cx),
                         _ => Ok(()),
                     };
                     this.report(r);
@@ -234,28 +311,43 @@ impl Studio {
                         return false;
                     }
                     studio.keep_draft(cx);
-                    studio.save();
+                    studio.flush_save();
                     true
                 })
                 .unwrap_or(true)
         });
         app.detect();
+        if app.session.is_some() {
+            app.scroll.scroll_to_bottom();
+            if let Some(i) = app.session { app.chat_scrolls.insert(i, app.scroll.clone()); }
+            app.index(cx);
+            if app.store.layout.right_changes {
+                app.refresh_git();
+            }
+        }
         app
     }
     fn detect(&mut self) {
-        let bin = rpc::binary(&self.store.runtime);
+        let setting = self.store.runtime.clone();
         self.version = "检测中".into();
+        self.runtime_error.clear();
         self.job(
-            move || {
-                Ok(rpc::command(bin)
-                    .arg("--version")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_else(|| "未找到 omp".into()))
+            move || Ok((setting.clone(), rpc::detect(&setting))),
+            |s, (setting, runtime)| {
+                if s.store.runtime != setting { return; }
+                match runtime {
+                    Ok(info) => {
+                        s.version = info.version;
+                        s.runtime_path = info.path.display().to_string();
+                        s.runtime_error.clear();
+                    }
+                    Err(error) => {
+                        s.version = "运行时未就绪".into();
+                        s.runtime_path.clear();
+                        s.runtime_error = format!("{error:#}");
+                    }
+                }
             },
-            |s, v| s.version = v,
         );
     }
     fn job<T: Send + 'static>(
@@ -266,7 +358,8 @@ impl Studio {
         let tx = self.tx.clone();
         self.pending += 1;
         thread::spawn(move || {
-            let result = run();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("后台任务异常终止")));
             let _ = tx.send(Box::new(move |s| match result {
                 Ok(data) => done(s, data),
                 Err(e) => s.report(Err(e)),
@@ -276,24 +369,43 @@ impl Studio {
     fn poll(&mut self, tick: u32, cx: &mut C) {
         let mut redraw = false;
         while let Ok(update) = self.rx.try_recv() {
-            self.pending -= 1;
+            self.pending = self.pending.saturating_sub(1);
             update(self);
             redraw = true;
         }
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
-            let s = &mut self.store.sessions[i];
-            let agent = self.agents.get_mut(&i).unwrap();
-            match agent.poll(s) {
+            let before = self.agents[&i].state.settled_count;
+            let result = self.agents.get_mut(&i).unwrap().poll(&mut self.store.sessions[i]);
+            match result {
                 Ok(false) => continue,
                 Ok(true) => {
-                    if self.session == Some(i) && self.page == Chat {
-                        agent.state.unread = false;
+                    let state = &self.agents[&i].state;
+                    let settled = state.settled_count;
+                    let failed = state.turn_failed;
+                    let follow = (self.scroll.offset().y.abs() - self.scroll.max_offset().height.abs()).abs()
+                        <= px(64.);
+                    if self.session == Some(i) && self.page == Chat && follow {
+                        self.agents.get_mut(&i).unwrap().state.unread = false;
                         self.scroll.scroll_to_bottom();
+                    }
+                    if failed {
+                        self.invalidate_snapshot(i, "运行时报告失败或任务重叠，无法安全归因修改");
+                    } else if let Some((_, generation)) = self.pending_snapshots.get(&i)
+                        && settled > *generation
+                    {
+                        self.finish_snapshot(i);
+                    }
+                    if settled > before && self.project == self.store.sessions[i].project {
+                        if self.store.layout.right_visible && self.store.layout.right_changes {
+                            self.refresh_git();
+                        }
                     }
                 }
                 Err(e) => {
-                    s.add("错误", format!("{e:#}"));
+                    self.invalidate_snapshot(i, "运行时退出或连接中断，无法安全确认任务完成");
+                    self.store.sessions[i].add("错误", format!("{e:#}"));
                     self.agents.remove(&i);
+                    self.chat_approvals.retain(|(session, _), _| *session != i);
                 }
             }
             self.dirty = true;
@@ -305,7 +417,8 @@ impl Studio {
         if tick % 14 == 0 {
             let now = chrono::Local::now().timestamp();
             for i in 0..self.store.sessions.len() {
-                if self.store.sessions[i]
+                if !self.store.sessions[i].deleted && !self.store.sessions[i].archived
+                    && self.store.sessions[i]
                     .scheduled
                     .as_ref()
                     .is_some_and(|(t, _)| *t <= now)
@@ -319,7 +432,7 @@ impl Studio {
                     redraw = true;
                 }
             }
-            if self.dirty {
+            if self.dirty || self.save_thread.as_ref().is_some_and(|t| t.is_finished()) {
                 self.save();
                 redraw = true;
             }
@@ -328,12 +441,41 @@ impl Studio {
             cx.notify();
         }
     }
-    fn save(&mut self) {
-        if self.save_enabled {
-            let result = self.store.save(&home());
+    fn sync_layout(&mut self) {
+        self.store.layout.left_collapsed = self.collapsed;
+        self.store.layout.terminal_visible = self.split;
+        self.store.layout.normalize();
+    }
+    fn collect_save(&mut self) {
+        if let Some(worker) = self.save_thread.take() {
+            let result = worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("保存任务异常终止")));
+            if result.is_err() { self.dirty = true; }
             self.report(result);
         }
+    }
+    /// One coalesced writer per process; serialization and storage happen off the UI thread.
+    fn save(&mut self) {
+        if self.save_thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        self.collect_save();
+        if !self.dirty || !self.save_enabled {
+            self.dirty = false;
+            return;
+        }
+        self.sync_layout();
+        let store = self.store.clone();
         self.dirty = false;
+        self.save_thread = Some(thread::spawn(move || store.save(&home())));
+    }
+    fn flush_save(&mut self) {
+        self.collect_save();
+        if self.save_enabled && self.dirty {
+            self.sync_layout();
+            let result = self.store.save(&home());
+            if result.is_ok() { self.dirty = false; }
+            self.report(result);
+        }
     }
     fn report(&mut self, result: Result<()>) {
         if let Err(e) = result {
@@ -356,9 +498,14 @@ impl Studio {
         Input::new(&self.fields[key])
     }
     fn keep_draft(&mut self, cx: &App) {
-        if let Some(i) = self.session {
-            self.store.sessions[i].draft = self.val("prompt", cx);
-            self.dirty = true;
+        if let Some(i) = self.session
+            && self.store.sessions.get(i).is_some_and(|s| !s.deleted)
+        {
+            let draft = self.val("prompt", cx);
+            if self.store.sessions[i].draft != draft {
+                self.store.sessions[i].draft = draft;
+                self.dirty = true;
+            }
         }
     }
     fn check_doc(&self, cx: &App) -> Result<()> {
@@ -376,14 +523,32 @@ impl Studio {
         self.keep_draft(cx);
         self.project = p.canonicalize()?;
         self.store.visit(self.project.clone());
+        self.store.last_session = None;
         self.session = None;
+        self.session_menu = None;
+        self.project_menu = None;
+        self.confirm_delete = None;
         self.doc = None;
         self.snapshot = None;
         self.files.clear();
+        self.file_dirs.clear();
+        self.file_dir.clear();
+        self.file_generation = self.file_generation.wrapping_add(1);
+        self.file_loading = false;
+        self.file_truncated = false;
         self.hits.clear();
+        self.content_search = false;
+        self.right_preview = None;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
         self.repo = Repo::default();
         self.patch.clear();
-        self.split = false;
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.git_busy = false;
+        self.git_detail.clear();
+        self.git_selection.clear();
+        if let Some(i) = self.terminals.iter().rposition(|t| t.project == self.project) {
+            self.term = i;
+        }
         self.set("filter", "", w, cx);
         self.set("commit", "", w, cx);
         self.set("prompt", "", w, cx);
@@ -427,6 +592,7 @@ impl Studio {
         }
         match p {
             Chat if self.session.is_none() => return self.create(w, cx),
+            Settings if self.settings_panel.needs_refresh() || !self.settings_panel.project_matches(&self.project) => self.refresh_settings(),
             Files => self.index(cx),
             Git => self.refresh_git(),
             Shell => {
@@ -452,16 +618,23 @@ impl Studio {
             self.info("先选择一个本地项目");
             return Ok(());
         }
+        ensure!(self.save_enabled, "本地历史为只读，不能新建会话");
         let i = self.store.create(&self.project);
         self.select(i, w, cx)
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
-        let p = self.store.sessions[i].project.clone();
+        let session = self.store.sessions.get(i).context("找不到会话")?;
+        ensure!(!session.deleted, "会话已删除");
+        let p = session.project.clone();
         if p != self.project {
             self.visit(p, w, cx)?;
         }
         self.keep_draft(cx);
         self.session = Some(i);
+        self.store.last_session = (!self.store.sessions[i].archived).then(|| self.store.sessions[i].id.clone());
+        self.session_menu = None;
+        self.confirm_delete = None;
+        self.scroll = self.chat_scrolls.entry(i).or_default().clone();
         self.set("minutes", "", w, cx);
         self.set("reply", "", w, cx);
         self.set("prompt", self.store.sessions[i].draft.clone(), w, cx);
@@ -472,16 +645,270 @@ impl Studio {
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
         }
-        self.scroll.scroll_to_bottom();
+        if self.scroll.max_offset().height == px(0.) {
+            self.scroll.scroll_to_bottom();
+        }
+        if self.store.layout.right_visible {
+            self.index(cx);
+            if self.store.layout.right_changes { self.refresh_git(); }
+        }
         self.dirty = true;
         Ok(())
+    }
+    pub fn toggle_favorite(&mut self, i: usize) -> Result<()> {
+        ensure!(self.save_enabled, "本地历史为只读");
+        let session = self.store.sessions.get_mut(i).context("找不到会话")?;
+        ensure!(!session.deleted, "会话已删除");
+        session.favorite = !session.favorite;
+        self.dirty = true;
+        Ok(())
+    }
+    pub fn rename_session(&mut self, i: usize, title: String) -> Result<()> {
+        ensure!(self.save_enabled, "本地历史为只读");
+        let title = title.trim();
+        ensure!(!title.is_empty() && title.chars().count() <= 80, "请输入 1 至 80 字的会话名称");
+        let session = self.store.sessions.get_mut(i).context("找不到会话")?;
+        ensure!(!session.deleted, "会话已删除");
+        session.title = title.to_owned();
+        session.updated = data::now();
+        self.dirty = true;
+        Ok(())
+    }
+    fn ensure_idle_session(&self, i: usize) -> Result<()> {
+        let session = self.store.sessions.get(i).context("找不到会话")?;
+        ensure!(
+            !self.agents.get(&i).is_some_and(|a| a.state.busy || !a.state.requests.is_empty())
+                && session.scheduled.is_none(),
+            "请先停止运行、完成审批或取消定时任务"
+        );
+        Ok(())
+    }
+    pub fn archive_session(&mut self, i: usize) -> Result<()> {
+        ensure!(self.save_enabled, "本地历史为只读");
+        self.ensure_idle_session(i)?;
+        ensure!(!self.store.sessions[i].deleted, "会话已删除");
+        self.agents.remove(&i);
+        self.invalidate_snapshot(i, "会话已归档");
+        self.store.sessions[i].archived = !self.store.sessions[i].archived;
+        if self.session == Some(i) && self.store.sessions[i].archived {
+            self.store.last_session = None;
+            self.page = History;
+        }
+        self.session_menu = None;
+        self.dirty = true;
+        Ok(())
+    }
+    pub fn delete_session(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled, "本地历史为只读");
+        self.ensure_idle_session(i)?;
+        self.agents.remove(&i);
+        self.invalidate_snapshot(i, "本地会话已删除");
+        self.attachments.remove(&i);
+        self.chat_mode.remove(&i);
+        self.chat_scrolls.remove(&i);
+        self.chat_approvals.retain(|(session, _), _| *session != i);
+        self.expanded.retain(|(session, _)| *session != i);
+        let session = &mut self.store.sessions[i];
+        session.deleted = true;
+        session.archived = true;
+        session.favorite = false;
+        session.title = "已删除对话".into();
+        session.messages.clear();
+        session.draft.clear();
+        session.popout_draft.clear();
+        session.tokens = 0;
+        session.cost = 0.;
+        if self.store.last_session.as_ref() == Some(&session.id) {
+            self.store.last_session = None;
+        }
+        if self.session == Some(i) {
+            self.session = None;
+            self.set("prompt", "", w, cx);
+            self.page = History;
+        }
+        self.session_menu = None;
+        self.confirm_delete = None;
+        self.dirty = true;
+        self.info("已删除 Studio 本地会话；OMP 自身的原始历史不受影响");
+        self.save();
+        Ok(())
+    }
+    fn remove_project(&mut self, project: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled, "本地历史为只读");
+        if self.project == project {
+            self.check_doc(cx)?;
+            self.keep_draft(cx);
+            self.session = None;
+            self.store.last_session = None;
+            self.project = PathBuf::new();
+            self.doc = None;
+            self.files.clear();
+            self.file_dirs.clear();
+            self.file_dir.clear();
+            self.hits.clear();
+            self.right_preview = None;
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            self.repo = Repo::default();
+            self.patch.clear();
+            self.file_generation = self.file_generation.wrapping_add(1);
+            self.git_generation = self.git_generation.wrapping_add(1);
+            self.file_loading = false;
+            self.git_busy = false;
+            self.set("prompt", "", w, cx);
+            self.page = Home;
+        }
+        self.store.remove_recent(&project);
+        self.project_menu = None;
+        self.dirty = true;
+        self.info("已移出最近项目；文件及历史会话均未删除");
+        Ok(())
+    }
+    /// A rollback point is trusted only between an isolated accepted prompt and the
+    /// runtime's explicit successful quiescence. Concurrent sessions are view-only.
+    pub fn track_snapshot(&mut self, i: usize, id: &str) {
+        let project = self.store.sessions[i].project.clone();
+        let dir = home().join("snapshots");
+        let overlapping: Vec<_> = self.pending_snapshots.keys().copied()
+            .filter(|j| self.store.sessions[*j].project == project).collect();
+        let concurrent = self.agents.iter().any(|(j, agent)| *j != i
+            && self.store.sessions[*j].project == project && agent.state.busy);
+        if concurrent || !overlapping.is_empty() {
+            for j in overlapping {
+                self.invalidate_snapshot(j, "同一项目同时运行多个任务，无法可靠归因修改");
+            }
+            let result = timeline::Snapshot::invalidate(&project, &dir, id, "同一项目同时运行多个任务");
+            self.report(result);
+            return;
+        }
+        if let Some(agent) = self.agents.get(&i) {
+            self.pending_snapshots.insert(i, (id.to_owned(), agent.state.settled_count));
+        } else {
+            let result = timeline::Snapshot::invalidate(&project, &dir, id, "运行时连接未建立");
+            self.report(result);
+        }
+    }
+    pub fn invalidate_snapshot(&mut self, i: usize, reason: &str) {
+        if let Some((id, _)) = self.pending_snapshots.remove(&i) {
+            let result = timeline::Snapshot::invalidate(
+                &self.store.sessions[i].project, &home().join("snapshots"), &id, reason);
+            self.report(result);
+        }
+    }
+    fn finish_snapshot(&mut self, i: usize) {
+        if let Some((id, _)) = self.pending_snapshots.remove(&i) {
+            let project = self.store.sessions[i].project.clone();
+            let dir = home().join("snapshots");
+            if let Err(error) = timeline::Snapshot::finish(&project, &dir, &id) {
+                let _ = timeline::Snapshot::invalidate(&project, &dir, &id, "结束时无法校验文件快照");
+                self.report(Err(error));
+            }
+        }
+    }
+    fn toggle_terminal(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        if self.page != Chat {
+            return self.go(if self.page == Shell { Home } else { Shell }, w, cx);
+        }
+        if self.split {
+            self.split = false;
+        } else {
+            ensure!(self.project.is_dir(), "先打开项目");
+            if let Some(i) = self.terminals.iter().rposition(|t| t.project == self.project) {
+                self.term = i;
+            } else {
+                self.terminal("", w)?;
+            }
+            self.split = true;
+            self.page = Chat;
+            w.focus(&self.focus);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+    fn toggle_right(&mut self, cx: &mut C) {
+        self.store.layout.right_visible = !self.store.layout.right_visible;
+        if self.store.layout.right_visible {
+            if self.store.layout.right_changes { self.refresh_git(); } else { self.index(cx); }
+        }
+        self.dirty = true;
+    }
+    fn preview_file(&mut self, path: PathBuf) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        let root = self.project.clone();
+        self.right_preview = Some((path.clone(), "正在读取…".into()));
+        self.job(
+            move || {
+                let result = Document::open(&root, &path).map(|doc| {
+                    let max = doc.original.floor_char_boundary(doc.original.len().min(12000));
+                    let truncated = doc.original.len() > max;
+                    let mut text = doc.original[..max].to_owned();
+                    if truncated { text.push_str("\n… 请在文件页打开完整内容"); }
+                    text
+                }).unwrap_or_else(|error| format!("无法预览：{error:#}"));
+                Ok((generation, path, result))
+            },
+            |s, (generation, path, text)| {
+                if s.preview_generation == generation { s.right_preview = Some((path, text)); }
+            },
+        );
+    }
+    fn focus_field(&self, id: &str, w: &mut Window, cx: &mut C) {
+        if let Some(field) = self.fields.get(id) {
+            field.update(cx, |f, cx| f.focus(w, cx));
+        }
+    }
+    fn shortcut(&mut self, key: &Keystroke, w: &mut Window, cx: &mut C) -> bool {
+        // Let the terminal and text/IME widgets consume their own input first.
+        if key.key == "escape" && !key.modifiers.modified() {
+            let open = self.project_menu.is_some() || self.session_menu.is_some()
+                || self.show_picker || self.show_options;
+            if open {
+                self.project_menu = None;
+                self.session_menu = None;
+                self.confirm_delete = None;
+                self.show_picker = false;
+                self.show_options = false;
+            }
+            return open;
+        }
+        if !key.modifiers.secondary() || key.modifiers.alt { return false; }
+        if self.focus.is_focused(w) && key.key != "j" { return false; }
+        let result = match (key.key.as_str(), key.modifiers.shift) {
+            ("n", false) => self.create(w, cx),
+            ("o", false) => { self.choose(w, cx); Ok(()) }
+            ("k" | "f", false) if self.page != Files => {
+                self.page = History;
+                self.focus_field("search", w, cx);
+                Ok(())
+            }
+            ("p", false) | ("f", false) if self.project.is_dir() => {
+                self.content_search = false;
+                let r = self.go(Files, w, cx);
+                if r.is_ok() { self.focus_field("filter", w, cx); }
+                r
+            }
+            ("f", true) if self.project.is_dir() => {
+                self.content_search = true;
+                let r = self.go(Files, w, cx);
+                if r.is_ok() { self.focus_field("filter", w, cx); }
+                r
+            }
+            ("b", false) => { self.collapsed = !self.collapsed; self.dirty = true; Ok(()) }
+            ("j", false) => self.toggle_terminal(w, cx),
+            ("s", false) if self.doc.is_some() => self.save_document(cx),
+            ("," | "comma", false) => self.go(Settings, w, cx),
+            _ => return false,
+        };
+        self.report(result);
+        true
     }
 }
 impl Drop for Studio {
     fn drop(&mut self) {
-        if self.dirty {
-            self.save();
+        for i in self.pending_snapshots.keys().copied().collect::<Vec<_>>() {
+            self.invalidate_snapshot(i, "应用关闭，任务未确认结束");
         }
+        self.flush_save();
     }
 }
 fn main() {

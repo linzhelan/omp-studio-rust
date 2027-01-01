@@ -1,12 +1,12 @@
 use super::*;
 pub const BLUE: u32 = 0x2563eb;
 pub const INK: u32 = 0x182238;
-pub const DIM: u32 = 0x68758b;
-pub const LINE: u32 = 0xe2e7ef;
+pub const DIM: u32 = 0x64748b;
+pub const LINE: u32 = 0xe2e8f0;
 pub const TINT: u32 = 0xEAF1FF;
 pub const GRAY: u32 = 0xf6f8fb;
-pub const RED: u32 = 0xbe3441;
-pub const GREEN: u32 = 0x098365;
+pub const RED: u32 = 0xdc2626;
+pub const GREEN: u32 = 0x16a34a;
 pub fn row() -> Div {
     div().flex().items_center().gap_2()
 }
@@ -80,7 +80,7 @@ pub fn click(
         .id(SharedString::from(id.into()))
         .cursor_pointer()
         .rounded(px(8.))
-        .hover(|d| d.opacity(0.78))
+        .hover(|d| d.bg(rgb(TINT)))
         .on_click(cx.listener(move |s, _, w, cx| {
             s.status.clear();
             let r = f(s, w, cx);
@@ -110,7 +110,7 @@ pub fn btn(
         .child(label)
 }
 pub fn primary(b: Stateful<Div>) -> Stateful<Div> {
-    b.bg(rgb(BLUE)).text_color(white()).border_color(rgb(BLUE))
+    b.bg(rgb(BLUE)).text_color(white()).border_color(rgb(BLUE)).hover(|d| d.bg(rgb(0x1d4ed8)))
 }
 pub fn tab(
     cx: &C,
@@ -142,121 +142,143 @@ const NAV: [(Page, I, &str); 10] = [
     (Settings, I::Settings, "设置"),
 ];
 impl Studio {
-    fn sidebar(&self, cx: &C) -> Div {
+    fn nav_row(&self, p: Page, i: I, label: &str, cx: &C) -> Stateful<Div> {
+        let active = self.page == p;
+        click(cx, format!("nav-{label}"), move |s, w, cx| s.go(p, w, cx))
+            .px_2().h(px(34.)).gap_3().flex_shrink_0()
+            .text_color(rgb(if active { BLUE } else { INK }))
+            .when(active, |d| d.bg(rgb(TINT)).font_weight(FontWeight::SEMIBOLD))
+            .when(self.collapsed, |d| d.justify_center())
+            .child(icon(i))
+            .when(!self.collapsed, |d| d.child(label.to_owned()))
+    }
+    fn sidebar(&self, width: f32, cx: &C) -> Div {
         let small = self.collapsed;
-        let mut side = col()
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(GRAY))
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .w(px(if small { 67. } else { 214. }))
-            .px_3()
-            .py_5()
-            .gap_1()
-            .child(
-                row()
-                    .pl_1()
-                    .gap_3()
-                    .mb_5()
-                    .child(
-                        badge(I::SquareTerminal)
-                            .bg(rgb(BLUE))
-                            .text_color(white())
-                            .size(px(34.)),
-                    )
-                    .when(!small, |d| d.child(title("OMP Studio").text_size(px(18.)))),
-            )
-            .child(primary(
-                click(cx, "new", |s, w, cx| s.create(w, cx))
-                    .justify_center()
-                    .h_10()
-                    .mb_4()
-                    .child(icon(I::Plus))
-                    .when(!small, |d| d.child("新建对话")),
-            ));
-        for (n, (p, i, label)) in NAV.into_iter().enumerate() {
-            if n == 4 {
-                side = side.child(div().h(px(1.)).mx_2().my_3().bg(rgb(LINE)));
-            }
-            if n == 9 {
-                side = side.child(col().flex_1().min_h_0().overflow_hidden().when(
-                    !small,
-                    |mut d| {
-                        d = d.child(hint("最近对话").mx_3().mt_6().mb_2());
-                        for (j, session) in self
-                            .store
-                            .sessions
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .filter(|(_, s)| !s.archived && s.project == self.project)
-                            .take(5)
-                        {
-                            let color = match self.agents.get(&j) {
-                                Some(a) if a.state.busy => GREEN,
-                                Some(a) if a.state.unread => BLUE,
-                                _ => 0xc6cfde,
-                            };
-                            d = d.child(
-                                click(cx, format!("recent{j}"), move |s, w, cx| s.select(j, w, cx))
-                                    .h_8()
-                                    .flex_shrink_0()
-                                    .px_3()
-                                    .gap_3()
-                                    .child(div().size(px(6.)).bg(rgb(color)).rounded_full())
-                                    .child(text(&session.title).truncate().text_size(px(13.))),
-                            );
+        let mut side = col().h_full().flex_shrink_0().bg(rgb(GRAY))
+            .w(px(width)).px_2().py_4().gap_1()
+            .child(row().px_2().mb_4().gap_2()
+                .child(badge(I::SquareTerminal).bg(rgb(BLUE)).text_color(white()).size(px(34.)))
+                .when(!small, |d| d.child(title("OMP Studio").text_size(px(17.)))))
+            .child(primary(click(cx, "new-chat", |s,w,cx| s.create(w,cx))
+                .justify_center().h(px(38.)).mb_3().child(icon(I::Plus))
+                .when(!small, |d| d.child("新建对话"))));
+        for (p, i, label) in NAV.into_iter().take(3) {
+            side = side.child(self.nav_row(p,i,label,cx));
+        }
+        if !small {
+            let mut projects = scroll_list("project-navigation").gap_1();
+            for (n, project) in self.store.grouped_projects().into_iter().enumerate() {
+                let folded = self.store.folded_projects.contains(project);
+                let pinned = self.store.pinned_projects.contains(project);
+                let active = self.project == *project;
+                let p_fold = project.clone();
+                let p_visit = project.clone();
+                let p_menu = project.clone();
+                let p_context = project.clone();
+                let mut section = col().gap_1()
+                    .child(row().gap_0().id(SharedString::from(format!("project-group-{n}")))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |s,_,_,cx| {
+                            s.project_menu = Some(p_context.clone());
+                            s.session_menu = None;
+                            cx.notify();
+                        }))
+                        .child(click(cx, format!("group-fold-{n}"), move |s,_,_| {
+                            s.store.toggle_fold(&p_fold); Ok(())
+                        }).size(px(25.)).justify_center()
+                        .child(icon(if folded { I::ChevronRight } else { I::ChevronDown })))
+                        .child(click(cx, format!("group-open-{n}"), move |s,w,cx| s.visit(p_visit.clone(),w,cx))
+                            .flex_1().min_w_0().h_8().gap_1().px_1()
+                            .when(active, |d| d.text_color(rgb(BLUE)).font_weight(FontWeight::SEMIBOLD))
+                            .child(icon(I::FolderClosed))
+                            .child(text(name(project)).truncate().flex_1())
+                            .when(pinned, |d| d.child(icon(I::Star).text_color(rgb(BLUE))))
+                        )
+                        .child(click(cx, format!("group-menu-{n}"), move |s,_,_| {
+                            s.project_menu = if s.project_menu.as_ref() == Some(&p_menu) { None } else { Some(p_menu.clone()) };
+                            s.session_menu = None; Ok(())
+                        }).size(px(26.)).justify_center().child(icon(I::Ellipsis)).text_color(rgb(DIM))));
+                if self.project_menu.as_ref() == Some(project) {
+                    let p = project.clone(); let p2 = project.clone(); let p3 = project.clone();
+                    section = section.child(col().rounded(px(8.)).p_1().border_1().border_color(rgb(LINE)).bg(white()).gap_1()
+                        .child(click(cx, format!("project-pin-{n}"), move |s,_,_| {
+                            ensure!(s.save_enabled, "本地历史为只读");
+                            s.store.toggle_pin(&p); s.project_menu=None; Ok(())
+                        }).h_8().px_2().child(icon(I::Star)).child(if pinned {"取消置顶"} else {"置顶项目"}))
+                        .child(click(cx,format!("project-new-{n}"),move|s,w,cx| {
+                            s.visit(p2.clone(),w,cx)?; s.create(w,cx)
+                        }).h_8().px_2().child(icon(I::Plus)).child("新建项目对话"))
+                        .child(click(cx,format!("project-remove-{n}"),move|s,w,cx| s.remove_project(p3.clone(),w,cx))
+                            .h_8().px_2().child(icon(I::Close)).child("移出最近项目")));
+                }
+                if !folded {
+                    for j in self.store.session_order(Some(project), false) {
+                        let session = &self.store.sessions[j];
+                        let selected = self.session == Some(j) && self.page == Chat;
+                        let color = match self.agents.get(&j) {
+                            Some(a) if !a.state.requests.is_empty() => 0xf59e0b,
+                            Some(a) if a.state.busy => GREEN,
+                            Some(a) if a.state.unread => BLUE,
+                            _ => 0xcbd5e1,
+                        };
+                        section = section.child(row().gap_0().pl_3().id(SharedString::from(format!("session-row-{j}")))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |s,_,_,cx| {
+                                s.session_menu = Some(j); s.project_menu = None; s.confirm_delete = None; cx.notify();
+                            }))
+                            .when(selected, |d| d.bg(rgb(TINT)).rounded(px(8.)))
+                            .child(click(cx,format!("session-{j}"),move|s,w,cx|s.select(j,w,cx))
+                                .h_8().flex_1().min_w_0().px_2().gap_2()
+                                .when(selected, |d| d.text_color(rgb(BLUE)))
+                                .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(rgb(color)))
+                                .child(text(&session.title).text_size(px(13.)).truncate().flex_1())
+                                .when(session.favorite, |d| d.child(icon(I::Star).text_color(rgb(BLUE)))))
+                            .child(click(cx,format!("session-menu-{j}"),move|s,_,_| {
+                                s.session_menu = if s.session_menu == Some(j) { None } else { Some(j) };
+                                s.project_menu=None; s.confirm_delete=None; Ok(())
+                            }).size(px(25.)).justify_center().text_color(rgb(DIM)).child(icon(I::Ellipsis))));
+                        if self.session_menu == Some(j) {
+                            let mut menu = col().ml_3().p_1().gap_1().rounded(px(8.)).border_1().border_color(rgb(LINE)).bg(white())
+                                .child(click(cx,format!("favorite-{j}"),move|s,_,_|s.toggle_favorite(j))
+                                    .h_8().px_2().child(icon(I::Star)).child(if session.favorite {"取消收藏"} else {"收藏对话"}))
+                                .child(click(cx,format!("rename-{j}"), move |s,w,cx| {
+                                    s.select(j,w,cx)?; s.show_options=true; s.focus_field("title",w,cx); Ok(())
+                                }).h_8().px_2().child("重命名"))
+                                .child(click(cx,format!("archive-{j}"),move|s,_,_|s.archive_session(j))
+                                    .h_8().px_2().child("归档对话"));
+                            if self.confirm_delete == Some(j) {
+                                menu = menu.child(hint("仅删除 Studio 本地对话，无法撤销。").px_2())
+                                    .child(click(cx,format!("confirm-{j}"),move|s,w,cx|s.delete_session(j,w,cx))
+                                        .h_8().px_2().text_color(rgb(RED)).child("确认删除"));
+                            } else {
+                                menu = menu.child(click(cx,format!("delete-{j}"),move|s,_,_|{
+                                    s.confirm_delete=Some(j); Ok(())
+                                }).h_8().px_2().text_color(rgb(RED)).child("删除对话"));
+                            }
+                            section = section.child(menu);
                         }
-                        d
-                    },
-                ));
+                    }
+                }
+                projects = projects.child(section);
             }
-            let active = self.page == p;
-            side = side.child(
-                click(cx, label, move |s, w, cx| s.go(p, w, cx))
-                    .px_3()
-                    .h(px(38.))
-                    .gap_3()
-                    .text_color(rgb(if active { BLUE } else { 0x48556b }))
-                    .when(active, |d| {
-                        d.bg(rgb(0xe2edff)).font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .child(icon(i))
-                    .when(!small, |d| d.child(label)),
-            );
+            side = side.child(row().mt_3().px_2().child(hint("项目")).child(spacer())
+                .child(click(cx,"project-add",|s,w,cx|{s.choose(w,cx);Ok(())})
+                    .p_1().child(icon(I::Plus)).text_color(rgb(DIM))))
+                .child(projects);
+        } else { side = side.child(spacer()); }
+        side = side.child(div().h(px(1.)).mx_2().my_2().bg(rgb(LINE)));
+        for (p,i,label) in NAV.into_iter().skip(3) {
+            side = side.child(self.nav_row(p,i,label,cx));
         }
         side
     }
     fn dashboard(&self, cx: &C) -> Stateful<Div> {
         let open = self.project.is_dir();
         let hero = row()
-            .relative()
-            .h(px(172.))
-            .flex_shrink_0()
-            .border_1()
-            .border_color(rgb(0xdbe7fe))
-            .rounded(px(8.))
-            .overflow_hidden()
-            .bg(linear_gradient(
-                90.,
-                linear_color_stop(rgb(0xf7faff), 0.),
-                linear_color_stop(rgb(0xe9f1ff), 1.),
-            ))
+            .h(px(150.)).flex_shrink_0().border_1().border_color(rgb(LINE))
+            .rounded(px(8.)).bg(rgb(0xf8faff))
             .child(
-                img(ImageSource::Resource(Resource::Embedded(
-                    "studio.svg".into(),
-                )))
-                .absolute()
-                .right_0()
-                .w(px(338.))
-                .h(px(172.)),
-            )
-            .child(
-                col()
-                    .pl_7()
+                col().pl_5()
                     .gap_2()
-                    .max_w(relative(0.63))
+                    .w_full().pr_5()
                     .child(
                         title(if open {
                             name(&self.project)
@@ -354,13 +376,27 @@ impl Studio {
                     ),
             );
         }
-        for (i, p) in self.store.projects.iter().take(4).enumerate() {
+        for (i, p) in self.store.grouped_projects().into_iter().take(4).enumerate() {
             recent = recent.child(self.project_row(i, p, cx));
+        }
+        let mut sessions = card().child(row().child(title("最近对话")).child(spacer())
+            .child(jump(cx,"全部历史",I::Undo2,History)));
+        let all = self.store.session_order(None, false);
+        if all.is_empty() { sessions=sessions.child(hint("新建对话，开始你的第一个 AI 编程任务。")); }
+        for j in all.into_iter().take(5) {
+            let session=&self.store.sessions[j];
+            sessions=sessions.child(click(cx,format!("dashboard-session-{j}"),move|s,w,cx|s.select(j,w,cx))
+                .p_2().child(icon(I::Bot)).child(text(&session.title).flex_1().truncate())
+                .child(hint(name(&session.project)).max_w(px(140.)).truncate())
+                .child(hint(session.last_activity())));
         }
         scroll_list("dashboard")
             .gap_6()
             .child(hero)
             .child(quick)
+            .child(row().gap_4().child(card().flex_1().child(hint("运行中的对话")).child(title(self.agents.values().filter(|a|a.state.busy).count().to_string())))
+                .child(card().flex_1().child(hint("等待审批")).child(title(self.agents.values().filter(|a|!a.state.requests.is_empty()).count().to_string())))
+                .child(card().flex_1().child(hint("累计费用 · USD")).child(title(format!("${:.4}",self.store.sessions.iter().filter(|s| !s.deleted).map(|s|s.cost).sum::<f64>())))))
             .child(
                 row()
                     .map(|mut d| {
@@ -370,7 +406,7 @@ impl Studio {
                     .gap_5()
                     .child(recent)
                     .child(self.stats(true, cx)),
-            )
+            ).child(sessions)
     }
     pub fn project_row(&self, i: usize, p: &Path, cx: &C) -> Stateful<Div> {
         let path = p.to_owned();
@@ -396,7 +432,7 @@ impl Studio {
         let today = chrono::Local::now().date_naive();
         let mut count = 0;
         let mut cost = 0.;
-        for s in &self.store.sessions {
+        for s in self.store.sessions.iter().filter(|s| !s.deleted) {
             cost += s.cost;
             for m in &s.messages {
                 if let Some(date) = m
@@ -478,6 +514,147 @@ impl Studio {
         d
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeAxis { Left, Right, Bottom }
+struct EmptyDrag;
+impl Render for EmptyDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(1.))
+    }
+}
+fn resize_handle(axis: ResizeAxis, cx: &C) -> Stateful<Div> {
+    let id = match axis { ResizeAxis::Left => "resize-left", ResizeAxis::Right => "resize-right", ResizeAxis::Bottom => "resize-terminal" };
+    let handle = div().id(id).flex_shrink_0().bg(rgb(LINE)).hover(|d| d.bg(rgb(BLUE)));
+    let handle = match axis {
+        ResizeAxis::Bottom => handle.h(px(5.)).w_full().cursor(CursorStyle::ResizeUpDown),
+        _ => handle.w(px(5.)).h_full().cursor(CursorStyle::ResizeLeftRight),
+    };
+    handle.on_drag(axis, |_,_,_,cx| cx.new(|_| EmptyDrag))
+        .on_drag_move(cx.listener(move |s,e: &DragMoveEvent<ResizeAxis>,w,cx| {
+            if *e.drag(cx) != axis { return; }
+            let size = w.viewport_size();
+            match axis {
+                ResizeAxis::Left => s.store.layout.left_width = f32::from(e.event.position.x).clamp(190.,420.),
+                ResizeAxis::Right => s.store.layout.right_width = f32::from(size.width-e.event.position.x).clamp(230.,470.),
+                ResizeAxis::Bottom => s.store.layout.terminal_height = f32::from(size.height-e.event.position.y).clamp(150.,480.),
+            }
+            s.dirty=true; cx.notify();
+        }))
+}
+impl Studio {
+    fn preview_change(&mut self, path: String, status: String) {
+        self.preview_generation=self.preview_generation.wrapping_add(1);
+        let generation=self.preview_generation;
+        let project=self.project.clone();
+        let file=PathBuf::from(&path);
+        self.right_preview=Some((file.clone(),"正在读取差异…".into()));
+        self.job(move || {
+            let result=workspace::diff(&project,&path,&status)
+                .map(|p| if p.len()>22000 {
+                    format!("{}\\n… 请在 Git 页查看完整差异",&p[..p.floor_char_boundary(22000)])
+                } else {p})
+                .unwrap_or_else(|e| format!("无法读取差异：{e:#}"));
+            Ok((generation,file,result))
+        },|s,(generation,file,result)| {
+            if s.preview_generation==generation { s.right_preview=Some((file,result)); }
+        });
+    }
+    fn right_panel(&self, width: f32, cx: &C) -> Div {
+        let changes=self.store.layout.right_changes;
+        let mut panel=col().w(px(width)).h_full().flex_shrink_0().min_h_0().p_3().gap_2().bg(white())
+            .child(row().child(group()
+                .child(tab(cx,"文件",!changes,|s,_,cx|{
+                    s.store.layout.right_changes=false;
+                    s.preview_generation=s.preview_generation.wrapping_add(1);s.right_preview=None;
+                    s.index(cx); Ok(())
+                }))
+                .child(tab(cx,"变更",changes,|s,_,_|{
+                    s.store.layout.right_changes=true;
+                    s.preview_generation=s.preview_generation.wrapping_add(1);s.right_preview=None;
+                    s.refresh_git();Ok(())
+                }))).child(spacer())
+                .child(click(cx,"right-refresh",|s,_,cx|{
+                    if s.store.layout.right_changes {s.refresh_git();} else {s.index(cx);} Ok(())
+                }).p_1().text_color(rgb(DIM)).child(icon(I::Undo2)))
+                .child(click(cx,"right-close",|s,_,cx|{s.toggle_right(cx);Ok(())})
+                    .p_1().text_color(rgb(DIM)).child(icon(I::Close))));
+        let mut entries=scroll_list("right-entries").gap_1();
+        if changes {
+            panel=panel.child(row().child(hint(format!("工作区 · {} 个变更",self.repo.changes.len()))).child(spacer())
+                .child(click(cx,"right-full-git",|s,w,cx|s.go(Git,w,cx)).text_color(rgb(BLUE)).child(hint("Git 页"))));
+            if let Some(i)=self.session
+                && let Some(j)=self.store.sessions[i].messages.iter().rposition(|m|m.snapshot.is_some()) {
+                panel=panel.child(btn(cx,"本轮 AI 快照",I::Undo2,move|s,_,_|s.show_snapshot(i,j)));
+            }
+            if self.repo.changes.is_empty() { entries=entries.child(hint(if self.git_busy {"正在读取 Git…"} else {"暂无 Git 工作区变更"})); }
+            for (n,(status,path)) in self.repo.changes.iter().enumerate() {
+                let code=status.clone(); let p=path.clone();
+                entries=entries.child(click(cx,format!("right-change-{n}"),move|s,_,_|{s.preview_change(p.clone(),code.clone());Ok(())})
+                    .h_8().px_1().child(text(status).text_size(px(12.)).text_color(rgb(BLUE)).w(px(30.)))
+                    .child(text(path).text_size(px(12.)).truncate().flex_1()));
+            }
+        } else {
+            panel=panel.child(row().child(icon(I::FolderClosed))
+                .child(hint(if self.file_dir.as_os_str().is_empty() {name(&self.project)} else {self.file_dir.display().to_string()}).truncate().flex_1())
+                .when(!self.file_dir.as_os_str().is_empty(),|d|{
+                    let parent=self.file_dir.parent().unwrap_or(Path::new("")).to_owned();
+                    d.child(click(cx,"right-parent",move|s,w,cx|{
+                        s.enter_directory(parent.clone(),w,cx)?;s.page=Chat;s.right_preview=None;
+                        s.preview_generation=s.preview_generation.wrapping_add(1);Ok(())
+                    }).p_1().child(icon(I::ChevronUp)))
+                }));
+            if self.file_loading { entries=entries.child(hint("正在读取文件…")); }
+            if self.file_truncated { entries=entries.child(hint("仅展示部分结果；可在文件页搜索更多。")); }
+            if self.files.is_empty() && !self.file_loading { entries=entries.child(hint("此目录暂无可显示的文件")); }
+            for (n,path) in self.files.iter().enumerate() {
+                let folder=self.file_dirs.contains(path);
+                let p=path.clone();
+                entries=entries.child(click(cx,format!("right-file-{n}"),move|s,w,cx|{
+                    if folder {
+                        s.enter_directory(p.clone(),w,cx)?;s.page=Chat;s.right_preview=None;
+                        s.preview_generation=s.preview_generation.wrapping_add(1);
+                    } else {s.preview_file(p.clone());}
+                    Ok(())
+                }).h(px(30.)).px_1().child(icon(if folder {I::FolderClosed} else {I::File}))
+                    .child(text(name(path)).truncate().flex_1().text_size(px(13.))));
+            }
+            panel=panel.child(click(cx,"right-open-files",|s,w,cx|s.go(Files,w,cx))
+                .px_1().text_color(rgb(BLUE)).child("搜索 / 打开完整文件页").text_size(px(12.)));
+        }
+        panel=panel.child(entries);
+        if let Some((path,content))=&self.right_preview {
+            let p=path.clone();
+            panel=panel.child(col().h(relative(0.43)).min_h_0().border_t_1().border_color(rgb(LINE)).pt_2().gap_1()
+                .child(row().child(hint(name(path)).flex_1().truncate())
+                    .when(!changes,|d|d.child(click(cx,"open-preview",move|s,w,cx|s.open_file(&p,0,w,cx))
+                        .p_1().child(icon(I::ArrowRight))))
+                    .child(click(cx,"close-preview",|s,_,_|{
+                        s.right_preview=None;s.preview_generation=s.preview_generation.wrapping_add(1);Ok(())
+                    }).p_1().child(icon(I::Close))))
+                .child(col().id("right-preview").flex_1().min_h_0().overflow_scroll().bg(rgb(GRAY)).rounded(px(8.)).p_2()
+                    .child(mono(content).whitespace_nowrap().text_size(px(11.)))));
+        }
+        panel
+    }
+    fn bottom_panel(&self,height:f32,cx:&C)->Div {
+        let mut tabs=row().id("workbench-term-tabs").overflow_x_scroll().flex_1().gap_1();
+        for (i,t) in self.terminals.iter().enumerate().filter(|(_,t)|t.project==self.project) {
+            tabs=tabs.child(click(cx,format!("workbench-term-{i}"),move|s,w,_|{
+                s.term=i;w.focus(&s.focus);Ok(())
+            }).px_2().h(px(27.)).flex_shrink_0()
+                .when(self.term==i,|d|d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+                .child(icon(I::SquareTerminal)).child(hint(format!("{} {}",t.label,i+1))));
+        }
+        col().h(px(height)).flex_shrink_0().p_2().gap_1()
+            .child(row().child(title("终端").text_size(px(13.))).child(tabs)
+                .child(click(cx,"workbench-term-new",|s,w,_|{
+                    s.terminal("",w)?;s.page=Chat;s.split=true;Ok(())
+                }).p_1().child(icon(I::Plus)))
+                .child(click(cx,"workbench-term-close",|s,_,_|{s.split=false;Ok(())}).p_1().child(icon(I::Close))))
+            .when(self.terminals.get(self.term).is_some_and(|t|t.project==self.project),|d| d.child(self.terminal_view(cx)))
+            .when(!self.terminals.get(self.term).is_some_and(|t|t.project==self.project),|d|d.child(hint("点击 ＋ 启动项目终端")))
+    }
+}
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut C) -> impl IntoElement {
         let label = NAV
@@ -537,6 +714,14 @@ impl Render for Studio {
                     )))
                     .child(hint(&self.version)),
             );
+        let header = header
+            .when(self.page==Chat, |d|d
+                .child(click(cx,"header-right",|s,_,cx|{s.toggle_right(cx);Ok(())})
+                    .p_2().child(icon(I::PanelRight))
+                    .text_color(rgb(if self.store.layout.right_visible {BLUE} else {DIM})))
+                .child(click(cx,"header-terminal",|s,w,cx|s.toggle_terminal(w,cx))
+                    .p_2().child(icon(I::PanelBottom))
+                    .text_color(rgb(if self.split {BLUE} else {DIM}))));
         let body = match self.page {
             Home => self.dashboard(cx).into_any_element(),
             Chat => self.chat(w, cx).into_any_element(),
@@ -550,7 +735,7 @@ impl Render for Studio {
             Settings => self.settings(cx).into_any_element(),
             Usage => scroll_list("usage")
                 .child(self.stats(false, cx))
-                .children(self.store.sessions.iter().rev().map(|s| {
+                .children(self.store.sessions.iter().rev().filter(|s|!s.deleted).map(|s| {
                     row()
                         .p_3()
                         .child(text(&s.title).truncate())
@@ -559,7 +744,20 @@ impl Render for Studio {
                 }))
                 .into_any_element(),
         };
+        let viewport=w.viewport_size();
+        let vw=f32::from(viewport.width);
+        let vh=f32::from(viewport.height);
+        let left=if self.collapsed {64.} else {self.store.layout.left_width.min((vw-580.).max(190.))};
+        let show_right=self.page==Chat && self.project.is_dir() && self.store.layout.right_visible && vw-left>=760.;
+        let right=self.store.layout.right_width.min((vw-left-485.).max(230.));
+        let main_body=row().flex_1().min_h_0().min_w_0().gap_0()
+            .map(|mut d|{d.style().align_items=Some(AlignItems::Stretch);d})
+            .child(col().flex_1().min_w_0().min_h_0().px_5().py_4().child(body))
+            .when(show_right,|d|d.child(resize_handle(ResizeAxis::Right,cx)).child(self.right_panel(right,cx)));
         row()
+            .on_key_down(cx.listener(|s,e: &KeyDownEvent,w,cx|{
+                if s.shortcut(&e.keystroke,w,cx) {cx.stop_propagation();cx.notify();}
+            }))
             .gap_0()
             .size_full()
             .bg(white())
@@ -572,7 +770,8 @@ impl Render for Studio {
             })
             .text_size(px(14.))
             .text_color(rgb(INK))
-            .child(self.sidebar(cx))
+            .child(self.sidebar(left,cx))
+            .when(!self.collapsed,|d|d.child(resize_handle(ResizeAxis::Left,cx)))
             .child(
                 col()
                     .h_full()
@@ -597,7 +796,9 @@ impl Render for Studio {
                             .child(icon(I::Close)),
                         )
                     })
-                    .child(col().flex_1().min_h_0().px_7().py_6().child(body)),
+                    .child(main_body)
+                    .when(self.page==Chat && self.split,|d|d.child(resize_handle(ResizeAxis::Bottom,cx))
+                        .child(self.bottom_panel(self.store.layout.terminal_height.min((vh-360.).max(150.)),cx))),
             )
     }
 }
