@@ -28,6 +28,8 @@ pub struct LoginProvider {
 pub struct Account {
     pub id: u64,
     pub label: String,
+    /// Native stored provider may differ from the login alias.
+    pub stored_provider: String,
     pub oauth: bool,
 }
 #[derive(Clone, Debug)]
@@ -392,11 +394,18 @@ pub fn accounts(runtime: &str, provider: &str) -> Result<Vec<Account>> {
         runtime,
         json!({"type":"get_logout_accounts","providerId":provider}),
     )?;
+    parse_accounts(&d)
+}
+fn parse_accounts(d: &V) -> Result<Vec<Account>> {
     let rows = d["accounts"].as_array().context("OMP 账号列表格式不支持")?;
     Ok(rows
         .iter()
         .filter_map(|row| {
             let id = row["credentialId"].as_u64()?;
+            let stored_provider = row["provider"].as_str()?;
+            if !provider_id(stored_provider) {
+                return None;
+            }
             let oauth = match row["type"].as_str()? {
                 "oauth" => true,
                 "api_key" => false,
@@ -410,6 +419,7 @@ pub fn accounts(runtime: &str, provider: &str) -> Result<Vec<Account>> {
             Some(Account {
                 id,
                 label: name,
+                stored_provider: stored_provider.to_owned(),
                 oauth,
             })
         })
@@ -422,7 +432,10 @@ pub fn logout(runtime: &str, provider: &str, account: &Account) -> Result<bool> 
     ensure!(
         accounts(runtime, provider)?
             .iter()
-            .any(|a| a.id == account.id && a.oauth == account.oauth && a.label == account.label),
+            .any(|a| a.id == account.id
+                && a.oauth == account.oauth
+                && a.label == account.label
+                && a.stored_provider == account.stored_provider),
         "该账号已改变，请先刷新列表"
     );
     let data = request(
@@ -786,6 +799,19 @@ mod tests {
     fn msg(provider: &str, model: &str, stop: &str, content: V) -> V {
         json!({"type":"message_end","message":{"role":"assistant","provider":provider,"model":model,"stopReason":stop,"content":content}})
     }
+    #[test]
+    fn account_rows_distinguish_native_store_alias_and_do_not_show_api_key_labels() {
+        let rows=parse_accounts(&json!({"accounts":[
+            {"credentialId":1,"provider":"openai-codex","label":"example@invalid","type":"oauth"},
+            {"credentialId":2,"provider":"custom-alias","label":"DO_NOT_SHOW_TEST_SECRET","type":"api_key"},
+            {"credentialId":3,"provider":"bad;id","label":"bad","type":"oauth"}
+        ]})).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].stored_provider, "openai-codex");
+        assert_eq!(rows[1].stored_provider, "custom-alias");
+        assert_eq!(rows[1].label, "API Key #2");
+    }
+
     #[test]
     fn mcp_test_accepts_only_exact_scope_and_authoritative_tool_list() {
         let list = vec!["test | http | enabled | https://example.com/mcp [project]".into()];

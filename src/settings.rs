@@ -1,5 +1,7 @@
 //! GPUI management for native OMP configuration. Runtime commands remain authoritative
 //! for sign-in / OAuth / MCP diagnostics; the GUI does not invent desktop RPC extensions.
+#[path = "settings_login.rs"]
+mod login;
 #[path = "settings_native.rs"]
 mod native;
 #[path = "settings_probe.rs"]
@@ -194,6 +196,7 @@ pub struct Panel {
     active_probe: Option<ActiveProbe>,
     probe_result: Option<(String, String, bool)>,
     account_runtime: String,
+    account_binary: Option<PathBuf>,
     account_busy: bool,
     account_providers: Vec<probe::LoginProvider>,
     account_provider: Option<String>,
@@ -201,7 +204,9 @@ pub struct Panel {
     confirm_logout: Option<probe::Account>,
     account_status: String,
     auth_enable_pending: Option<(PathBuf, PathBuf)>,
-    auth_login_pending: Option<(String, PathBuf)>,
+    auth_login_pending: Option<login::Intent>,
+    auth_login_wait: Option<Arc<AtomicBool>>,
+    auth_login_unresolved: bool,
     runtime_restore_pending: Option<String>,
     pending_runtime_field: Option<String>,
 }
@@ -1353,12 +1358,38 @@ impl Studio {
         );
         Ok(())
     }
+    fn login_operation_ready(&self) -> Result<()> {
+        ensure!(
+            !self.settings_panel.account_busy
+                && self.settings_panel.auth_login_wait.is_none()
+                && !self.settings_panel.auth_login_unresolved
+                && self.settings_panel.active_probe.is_none()
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请先完成原账号操作；若已停止等待，须确认原登录窗口已结束"
+        );
+        Ok(())
+    }
+
+    fn require_account_binary(&self) -> Result<PathBuf> {
+        self.login_operation_ready()?;
+        let exact = rpc::resolve_binary(&self.store.runtime)?;
+        ensure!(
+            self.settings_panel.account_runtime == self.store.runtime
+                && self.settings_panel.account_binary.as_ref() == Some(&exact),
+            "OMP 运行时已改变，请重新读取登录服务商"
+        );
+        Ok(exact)
+    }
+
     fn load_account_providers(&mut self) -> Result<()> {
-        ensure!(!self.settings_panel.account_busy, "请等待当前账号操作");
-        let runtime = self.store.runtime.clone();
-        let expected = runtime.clone();
+        self.login_operation_ready()?;
+        let expected = self.store.runtime.clone();
+        let binary = rpc::resolve_binary(&expected)?;
+        let runtime = binary.to_str().context("运行时路径无法读取")?.to_owned();
         self.settings_panel.account_busy = true;
-        self.settings_panel.account_runtime = runtime.clone();
+        self.settings_panel.account_runtime = expected.clone();
+        self.settings_panel.account_binary = Some(binary.clone());
         self.settings_panel.account_provider = None;
         self.settings_panel.accounts.clear();
         self.settings_panel.confirm_logout = None;
@@ -1368,13 +1399,18 @@ impl Studio {
             move || Ok(probe::providers(&runtime)),
             move |s, result| {
                 s.settings_panel.account_busy = false;
-                if s.store.runtime != expected {
+                if s.store.runtime != expected
+                    || rpc::resolve_binary(&s.store.runtime).ok().as_ref() != Some(&binary)
+                {
+                    s.settings_panel.account_binary = None;
                     return;
                 }
                 match result {
                     Ok(rows) => {
-                        s.settings_panel.account_status =
-                            format!("已读取 {} 个登录服务商", rows.len());
+                        s.settings_panel.account_status = format!(
+                            "已读取 {} 个登录服务商；存在认证来源不等于已存储 OAuth 账号",
+                            rows.len()
+                        );
                         s.settings_panel.account_providers = rows;
                     }
                     Err(error) => s.settings_panel.account_status = format!("读取失败：{error}"),
@@ -1384,11 +1420,7 @@ impl Studio {
         Ok(())
     }
     fn load_provider_accounts(&mut self, provider: String) -> Result<()> {
-        ensure!(
-            !self.settings_panel.account_busy
-                && self.settings_panel.account_runtime == self.store.runtime,
-            "请等待账号操作或重新读取服务商"
-        );
+        let binary = self.require_account_binary()?;
         ensure!(
             self.settings_panel
                 .account_providers
@@ -1396,8 +1428,8 @@ impl Studio {
                 .any(|p| p.id == provider),
             "该服务商未在 OMP 列表中"
         );
-        let runtime = self.store.runtime.clone();
-        let expected = runtime.clone();
+        let runtime = binary.to_str().context("运行时路径无法读取")?.to_owned();
+        let expected = self.store.runtime.clone();
         let p = provider.clone();
         self.settings_panel.account_busy = true;
         self.settings_panel.account_provider = Some(provider);
@@ -1426,11 +1458,7 @@ impl Studio {
         Ok(())
     }
     fn confirm_account_logout(&mut self) -> Result<()> {
-        ensure!(
-            !self.settings_panel.account_busy
-                && self.settings_panel.account_runtime == self.store.runtime,
-            "账号目录已改变，请刷新"
-        );
+        let binary = self.require_account_binary()?;
         let account = self
             .settings_panel
             .confirm_logout
@@ -1445,11 +1473,14 @@ impl Studio {
             self.settings_panel
                 .accounts
                 .iter()
-                .any(|a| a.id == account.id && a.label == account.label),
+                .any(|a| a.id == account.id
+                    && a.label == account.label
+                    && a.oauth == account.oauth
+                    && a.stored_provider == account.stored_provider),
             "账号目录已改变，请刷新"
         );
-        let runtime = self.store.runtime.clone();
-        let expected = runtime.clone();
+        let runtime = binary.to_str().context("运行时路径无法读取")?.to_owned();
+        let expected = self.store.runtime.clone();
         self.settings_panel.account_busy = true;
         self.settings_panel.account_status = "正在退出指定账号；请勿重复操作".into();
         self.job(
@@ -1481,12 +1512,127 @@ impl Studio {
         );
         Ok(())
     }
+    fn request_official_login(&mut self, provider: Option<String>) -> Result<()> {
+        self.login_operation_ready()?;
+        if let Some(id) = provider.as_deref() {
+            self.require_account_binary()?;
+            ensure!(
+                self.settings_panel
+                    .account_providers
+                    .iter()
+                    .any(|p| p.id == id && p.available),
+                "请选择官方列表中仍可登录的提供商"
+            );
+        }
+        self.settings_panel.auth_login_pending = Some(login::Intent::new(
+            &self.store.runtime,
+            &self.project,
+            provider,
+        )?);
+        Ok(())
+    }
+
+    fn verified_login_intent(&self) -> Result<login::Intent> {
+        self.login_operation_ready()?;
+        let pending = self
+            .settings_panel
+            .auth_login_pending
+            .as_ref()
+            .context("请先确认官方登录")?;
+        pending.verify(&self.store.runtime, &self.project)?;
+        if let Some(id) = pending.provider.as_deref() {
+            let exact = self.require_account_binary()?;
+            ensure!(
+                exact == pending.binary
+                    && self
+                        .settings_panel
+                        .account_providers
+                        .iter()
+                        .any(|p| p.id == id && p.available),
+                "提供商列表或 Runtime 已改变，请重新查询"
+            );
+        }
+        Ok(pending.clone())
+    }
+
+    fn invalidate_after_login_handoff(&mut self) {
+        let p = &mut self.settings_panel;
+        p.account_runtime = self.store.runtime.clone();
+        p.account_binary = None;
+        p.account_providers.clear();
+        p.account_provider = None;
+        p.accounts.clear();
+        p.confirm_logout = None;
+        p.inventory = None;
+        p.probe_result = None;
+        p.attempted = false;
+    }
+
+    fn open_official_login(&mut self) -> Result<()> {
+        let intent = self.verified_login_intent()?;
+        ensure!(
+            login::can_launch(),
+            "未找到已支持的独立系统终端，请复制官方命令手动打开"
+        );
+        self.settings_panel.auth_login_pending = None;
+        self.invalidate_after_login_handoff();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.settings_panel.auth_login_wait = Some(stop.clone());
+        self.settings_panel.account_status = format!(
+            "正在启动独立 OMP 登录窗口：{}。请在系统终端/浏览器内完成；Studio 不接收账号密钥、授权码或终端输出。",
+            intent.label()
+        );
+        let setting = intent.setting.clone();
+        self.job(move || Ok(login::run(&intent,&stop)),move |s,result|{
+            let p=&mut s.settings_panel;
+            p.auth_login_wait=None;
+            if s.store.runtime!=setting {return;}
+            p.auth_login_unresolved=!cfg!(windows)||matches!(&result,Ok(login::Outcome::Unconfirmed)|Err(_));
+            p.account_status=match result {
+                Ok(login::Outcome::Exited(Some(0))) => "独立 OMP 登录进程或系统终端启动器已退出（退出码 0），不等于确认已登录。确认原窗口结束后请主动读取服务商，再查看实际储存的账号；运行中的聊天可能需要重新连接。".into(),
+                Ok(login::Outcome::Exited(Some(n))) => format!("独立登录进程或系统终端启动器已退出（退出码 {n}）；可能取消、失败或部分写入。请确认原窗口结束并刷新核对账号，勿重复操作。"),
+                Ok(login::Outcome::Exited(None)) => "独立登录进程或系统终端启动器已退出；无法确认退出码或登录结果。请确认原窗口结束并刷新账号。".into(),
+                Ok(login::Outcome::Unconfirmed) => "停止等待登录窗口（或等待超时），原窗口可能仍在运行。请在独立终端正常取消/关闭并核对服务商授权，然后确认窗口已经结束。".into(),
+                Err(e) => format!("无法完整确认官方登录窗口：{e}。如出现外部窗口先关闭，再核对账号；也可复制官方命令手动执行。"),
+            };
+        });
+        Ok(())
+    }
+
+    fn copy_official_login(&mut self, cx: &mut C) -> Result<()> {
+        let intent = self.verified_login_intent()?;
+        let command = intent.manual_command()?;
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        self.settings_panel.auth_login_pending = None;
+        self.invalidate_after_login_handoff();
+        self.settings_panel.auth_login_unresolved = true;
+        self.settings_panel.account_status="已复制不含密钥的官方登录命令。请在独立系统终端粘贴并运行、亲自完成/取消登录；不要粘贴到 Studio 对话。完成后确认窗口结束，再主动刷新账号。".into();
+        Ok(())
+    }
+
+    fn login_confirmation(&self, cx: &C) -> Div {
+        let Some(intent) = &self.settings_panel.auth_login_pending else {
+            return col();
+        };
+        card().child(title(format!("确认打开官方登录：{}？",intent.label())))
+            .child(hint("使用已核对的 OMP 可执行文件和提供商 ID，在独立系统终端中执行官方 login；OMP 可能自动打开授权浏览器、联网刷新模型或解析用户配置的凭据命令。仅由你完成授权，不要向 Studio 对话/表单粘贴密钥、验证码或重定向地址。"))
+            .child(hint("凭据由官方 OMP 或配置的凭据代理保存；即使启用加密偏好，官方 Runtime 仍可能回退到未加密存储。退出码 0 不是登录成功或加密证明；添加同一账号可能更新已有凭据。"))
+            .when(!login::can_launch(),|d|d.child(hint("此平台未发现已支持的独立系统终端，请复制官方命令并在自己的终端运行。")))
+            .child(settings_row()
+                .child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
+                .when(login::can_launch(),|d|d.child(action(cx,"official-login-confirm","确认打开独立登录窗口",|s,_,_|s.open_official_login())))
+                .child(action(cx,"official-login-copy","复制官方登录命令",|s,_,cx|s.copy_official_login(cx))))
+    }
+
     fn accounts_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let matching = state.account_runtime == self.store.runtime;
         let mut panel=card().child(section_title("已登录账号","点击后启动 OMP 官方 RPC，运行时可能联系模型提供商刷新目录或解析配置中的凭据命令；账号列表仅显示服务商和账号标识，不读取或显示密钥。退出可能撤销远端授权。"))
-            .child(settings_row().child(primary_btn(cx,"读取登录服务商",I::Redo2,|s,_,_|s.load_account_providers())).child(spacer())
-                .when(state.account_busy,|d| d.child(hint("处理中…"))))
+            .child(settings_row()
+                .when(state.auth_login_wait.is_none() && !state.auth_login_unresolved,|d|d.child(primary_btn(cx,"读取 / 刷新登录服务商",I::Redo2,|s,_,_|s.load_account_providers())))
+                .when(state.auth_login_wait.is_some(),|d|d.child(action(cx,"official-login-stop-wait","停止等待外部窗口",|s,_,_|{if let Some(wait)=&s.settings_panel.auth_login_wait{wait.store(true,Ordering::Release);}Ok(())})))
+                .when(state.auth_login_unresolved,|d|d.child(action(cx,"official-login-window-finished","我已完成或关闭外部登录窗口",|s,_,_|{s.settings_panel.auth_login_unresolved=false;s.settings_panel.account_status="请主动刷新登录服务商，核对实际账号状态；取消/关闭窗口不代表远端授权已撤销。".into();Ok(())})))
+                .child(spacer()).when(state.account_busy,|d| d.child(hint("处理中…"))))
             .when(matching && !state.account_status.is_empty(),|d|d.child(hint(&state.account_status)));
         if matching && state.account_providers.is_empty() && !state.account_busy {
             panel = panel.child(empty_state(
@@ -1502,6 +1648,7 @@ impl Studio {
         if matching {
             for provider in &state.account_providers {
                 let id = provider.id.clone();
+                let login_id = provider.id.clone();
                 let active = state.account_provider.as_deref() == Some(provider.id.as_str());
                 panel = panel.child(
                     settings_row()
@@ -1538,8 +1685,34 @@ impl Studio {
                                 "查看账号"
                             },
                             move |s, _, _| s.load_provider_accounts(id.clone()),
-                        )),
+                        ))
+                        .when(
+                            provider.available
+                                && !state.account_busy
+                                && state.auth_login_wait.is_none()
+                                && !state.auth_login_unresolved,
+                            |d| {
+                                d.child(action(
+                                    cx,
+                                    format!("login-provider-{}", provider.id),
+                                    if provider.authenticated {
+                                        "添加 / 重新登录"
+                                    } else {
+                                        "登录此服务商"
+                                    },
+                                    move |s, _, _| s.request_official_login(Some(login_id.clone())),
+                                ))
+                            },
+                        ),
                 );
+                if state
+                    .auth_login_pending
+                    .as_ref()
+                    .and_then(|p| p.provider.as_deref())
+                    == Some(provider.id.as_str())
+                {
+                    panel = panel.child(self.login_confirmation(cx));
+                }
                 if active {
                     let mut list = col().gap_2().pl_4();
                     for account in &state.accounts {
@@ -1553,9 +1726,10 @@ impl Studio {
                             settings_row()
                                 .child(col().flex_1().min_w(px(185.)).child(text(label)).child(
                                     hint(format!(
-                                        "凭据 #{} · {}",
+                                        "凭据 #{} · {} · {}",
                                         account.id,
-                                        if account.oauth { "OAuth" } else { "API Key" }
+                                        if account.oauth { "OAuth" } else { "API Key" },
+                                        account.stored_provider
                                     )),
                                 ))
                                 .child(action(
@@ -1602,7 +1776,7 @@ impl Studio {
                 }
             }
         }
-        panel.child(hint("账号由 OMP 自动选择与轮换。添加账号请走官方登录；Studio 设置表单不采集密钥。OMP RPC 不支持安全秘密输入。"))
+        panel.child(hint("账号由 OMP 自动选择与轮换，同一账号可能被更新。登录完成后请手动刷新实际账号。Studio 不提供秘密输入或凭据存储证明；登录只能通过独立官方窗口。"))
     }
     fn request_local_encryption_preference(&mut self) -> Result<()> {
         ensure!(!self.settings_panel.busy, "请等待当前配置操作");
@@ -1734,6 +1908,8 @@ impl Studio {
         let settings = &self.settings_panel;
         if settings.busy
             || settings.account_busy
+            || settings.auth_login_wait.is_some()
+            || settings.auth_login_unresolved
             || settings.active_probe.is_some()
             || settings.active_mcp.is_some()
             || settings.mcp_restart.is_some()
@@ -1766,6 +1942,10 @@ impl Studio {
         self.settings_panel.runtime_restore_pending = None;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
+        self.settings_panel.account_binary = None;
+        self.settings_panel.account_providers.clear();
+        self.settings_panel.account_provider = None;
+        self.settings_panel.accounts.clear();
         self.settings_panel.probe_result = None;
         self.settings_panel.probe_pending = None;
         self.settings_panel.confirm_logout = None;
@@ -1859,19 +2039,13 @@ impl Studio {
                 .children(self.runtime_change_blockers().into_iter().map(|reason|hint(reason))))))
             .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
                 .child(settings_row()
-                    .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,_,_|{s.settings_panel.auth_login_pending=Some((s.store.runtime.clone(),s.project.clone()));Ok(())}))
+                    .when(self.settings_panel.auth_login_wait.is_none()&&!self.settings_panel.auth_login_unresolved,|d|d.child(primary_btn(cx,"选择提供商 · 官方登录",I::Globe,|s,_,_|s.request_official_login(None))))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
                 .child(settings_row()
                     .child(btn(cx,"官方渠道检查（不安装）",I::Redo2,|s,w,cx|s.settings_terminal("OMP 官方更新检查",&["update","--check"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
-                .child(hint("官方登录支持 OAuth 和服务商实际支持的密钥输入。在 Windows 中，OMP 可使用 Windows 凭据管理器保护其加密主密钥。")))
-            .when(self.settings_panel.auth_login_pending.is_some(),|d|d.child(card().child(title("确认打开 OMP 官方登录？"))
-                .child(hint("这将启动 OMP 官方进程；运行时可能联系提供商或解析配置的凭据命令。Studio 不采集密钥。即使加密偏好开启，OMP 仍可能在系统凭据库不可用时回退到未加密存储。"))
-                .child(settings_row().child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
-                    .child(action(cx,"official-login-confirm","确认打开官方登录",|s,w,cx|{
-                        ensure!(s.settings_panel.auth_login_pending.take()==Some((s.store.runtime.clone(),s.project.clone())),"运行时或项目已改变，请重新确认");
-                        s.settings_terminal("OMP 登录",&["login"],w,cx)
-                    })))))
+                .child(hint("在下方账号列表可点选具体提供商，直接进入该服务商官方登录。请使用独立系统终端（而非 Studio 内置终端）完成原生账号授权；Studio 不收集密钥。")))
+            .when(self.settings_panel.auth_login_pending.as_ref().is_some_and(|i|i.provider.is_none()),|d|d.child(self.login_confirmation(cx)))
             .child(self.auth_security_card(cx))
             .child(self.accounts_settings(cx))
             .child(self.runtime_update_card(cx))
@@ -2138,7 +2312,8 @@ impl Studio {
             .child(choice(cx,"auth-none","无认证 / 本地",state.provider_auth==Auth::None,|s,_,_|{s.settings_panel.provider_auth=Auth::None;Ok(())}))
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
             .when(state.provider_auth==Auth::Env,|d|d.child(field(self,"provider_env","API Key 环境变量名（如 MY_PROVIDER_KEY，不填写密钥本身）")))
-            .child(hint("内置服务商请使用 Runtime 页面的 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 不采集密钥。环境变量不提供隔离：原生 shell、MCP 和扩展可能继承；仅对话模式中主动执行相关原生命令仍可能暴露变量。请只在完全可信配置中使用。"))
+            .child(settings_row().child(btn(cx,"登录内置服务商 / 管理账号",I::Globe,|s,_,_|{s.settings_panel.select_runtime();s.refresh_settings();Ok(())})))
+            .child(hint("内置服务商请使用独立 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 不采集密钥。环境变量不提供隔离：原生 shell、MCP 和扩展可能继承；仅对话模式中主动执行相关原生命令仍可能暴露变量。请只在完全可信配置中使用。"))
             .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
             .child(field(self,"provider_label","模型显示名（可选）"))
             .child(settings_row().child(field(self,"provider_context","上下文 Token").flex_1().min_w(px(140.)))
