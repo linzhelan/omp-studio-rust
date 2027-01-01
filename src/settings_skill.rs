@@ -420,6 +420,11 @@ pub fn clone_github(source: &str, temp: &Path, old_commit: Option<&str>) -> Resu
     .arg(&dst);
     command_output(cmd, Duration::from_secs(90))
         .context("无法下载 GitHub 技能仓库；只支持公开 HTTPS 仓库")?;
+    inspect_checkout(dst, source, old_commit)
+}
+/// Validate the checked-out Git object's ancestry and tree before obtaining
+/// working files. This does not expand the production HTTPS-only source policy.
+fn inspect_checkout(dst: PathBuf, source: String, old_commit: Option<&str>) -> Result<Checkout> {
     let mut cmd = secure_git(&dst);
     cmd.args(["rev-parse", "--verify", "HEAD"]);
     let commit = command_output(cmd, Duration::from_secs(8))?
@@ -653,8 +658,25 @@ pub fn prepare_skill_update(
     let disabled = skill_root(agent, project, scope, false, true)?;
     let temp = tempfile::tempdir_in(&disabled)?;
     let checkout = clone_github(&receipt.source, temp.path(), Some(&receipt.commit))?;
+    stage_checked_update(agent, project, row, receipt, temp, checkout)
+}
+fn stage_checked_update(
+    agent: &Path,
+    project: &Path,
+    row: &SkillRow,
+    receipt: SkillProvenance,
+    temp: tempfile::TempDir,
+    checkout: Checkout,
+) -> Result<PreparedSkillUpdate> {
+    let scope = row.native.context("非原生技能不能自动更新")?;
+    ensure!(
+        checkout.path == temp.path().join("checkout"),
+        "暂存 Git 路径无效"
+    );
+    ensure!(checkout.source == receipt.source, "更新来源不匹配");
     let staging = temp.path().join("skill");
     copy_skill(&checkout.path, &staging, &mut 0, &mut 0)?;
+    validate_native_skill(&staging.join("SKILL.md"), &row.name)?;
     let new_receipt = new_receipt(agent, project, scope, &row.name, &checkout, &staging)?;
     let preview = validate_skill_text(&staging.join("SKILL.md"))?;
     let manifest = manifest(&staging)?;
@@ -952,6 +974,108 @@ mod tests {
         row.provenance = Some(receipt);
         assert!(prepare_skill_restore(&agent, Path::new(""), &row).is_err());
         assert!(fs::read_to_string(&row.file).unwrap().ends_with("old"));
+    }
+    #[test]
+    fn local_git_commit_ancestry_stage_update_restore_without_network() {
+        fn git(repo: &Path, args: &[&str]) -> String {
+            let mut c = secure_git(repo);
+            c.args(args);
+            command_output(c, Duration::from_secs(15)).unwrap()
+        }
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        fs::create_dir(&agent).unwrap();
+        let active = skill_root(&agent, Path::new(""), Scope::User, true, true)
+            .unwrap()
+            .join("test");
+        let disabled = skill_root(&agent, Path::new(""), Scope::User, false, true).unwrap();
+        let temp = tempfile::tempdir_in(&disabled).unwrap();
+        let repo = temp.path().join("checkout");
+        make_skill(&repo, "local git old version");
+        git(&repo, &["init", "--template=", "-q"]);
+        git(&repo, &["add", "SKILL.md"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Studio Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "old",
+            ],
+        );
+        let source = "https://github.com/studio-fixture/local-git.git".to_owned();
+        let old = inspect_checkout(repo.clone(), source.clone(), None).unwrap();
+        copy_skill(&old.path, &active, &mut 0, &mut 0).unwrap();
+        let first = new_receipt(&agent, Path::new(""), Scope::User, "test", &old, &active).unwrap();
+        commit_initial_receipt(
+            &agent,
+            Path::new(""),
+            Scope::User,
+            "test",
+            Some(first.clone()),
+        )
+        .unwrap();
+        let row = scan_skills(&agent, Path::new(""), Scope::User, true)
+            .unwrap()
+            .remove(0);
+        make_skill(&repo, "local git new version");
+        git(&repo, &["add", "SKILL.md"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Studio Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "new",
+            ],
+        );
+        assert!(inspect_checkout(repo.clone(), source.clone(), Some(&"f".repeat(40))).is_err());
+        let checkout = inspect_checkout(repo, source, Some(&first.commit)).unwrap();
+        assert_ne!(checkout.commit, first.commit);
+        let second = checkout.commit.clone();
+        verified_current(&agent, Path::new(""), &row, &first).unwrap();
+        let stage =
+            stage_checked_update(&agent, Path::new(""), &row, first.clone(), temp, checkout)
+                .unwrap();
+        apply_skill_update(&agent, Path::new(""), stage).unwrap();
+        assert!(!active.exists());
+        let row = scan_skills(&agent, Path::new(""), Scope::User, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.provenance.as_ref().unwrap().commit, second);
+        assert!(
+            fs::read_to_string(&row.file)
+                .unwrap()
+                .ends_with("local git new version")
+        );
+        let restore = prepare_skill_restore(&agent, Path::new(""), &row).unwrap();
+        apply_skill_update(&agent, Path::new(""), restore).unwrap();
+        let row = scan_skills(&agent, Path::new(""), Scope::User, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.provenance.as_ref().unwrap().commit, first.commit);
+        assert!(
+            fs::read_to_string(&row.file)
+                .unwrap()
+                .ends_with("local git old version")
+        );
+        assert!(!row.enabled);
+        let backup = PathBuf::from(row.provenance.unwrap().backup.unwrap());
+        assert!(
+            fs::read_to_string(backup.join("skill/SKILL.md"))
+                .unwrap()
+                .ends_with("local git new version")
+        );
     }
     #[test]
     fn locally_modified_or_unknown_skill_refuses_update_before_network() {

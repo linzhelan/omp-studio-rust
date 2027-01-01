@@ -182,6 +182,7 @@ pub struct Panel {
     mcp_transfer: Option<(bool, Scope, String)>,
     preview: Option<SkillPreview>,
     skill_editing: bool,
+    skill_context_epoch: u64,
     confirm_skill: Option<PathBuf>,
     skill_update_pending: Option<SkillRow>,
     skill_restore_pending: Option<SkillRow>,
@@ -414,14 +415,19 @@ impl Studio {
         self.settings_panel.catalog_confirm = false;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
-        if !self.project.is_dir() {
+        if !self.project.is_dir() && self.settings_panel.scope != Scope::User {
             self.settings_panel.scope = Scope::User;
             self.settings_panel.editing_mcp = None;
+            self.clear_skill_context();
         }
-        if self.settings_panel.loaded_project != self.project {
-            self.settings_panel.skill_update_pending = None;
-            self.settings_panel.skill_restore_pending = None;
-            self.discard_skill_stage();
+        if self.settings_panel.loaded_project != self.project
+            || self
+                .settings_panel
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| inv.runtime != self.store.runtime)
+        {
+            self.clear_skill_context();
         }
         self.settings_panel.busy = true;
         self.settings_panel.attempted = true;
@@ -701,15 +707,80 @@ impl Studio {
             move |agent, project| native::save_mcp(agent, project, edit),
         )
     }
-    fn open_skill_preview(&mut self, row: SkillRow) -> Result<()> {
+    fn clear_skill_context(&mut self) {
+        let panel = &mut self.settings_panel;
+        panel.skill_context_epoch = panel.skill_context_epoch.wrapping_add(1);
+        panel.preview = None;
+        panel.skill_editing = false;
+        panel.confirm_skill = None;
+        panel.skill_update_pending = None;
+        panel.skill_restore_pending = None;
+        self.discard_skill_stage();
+    }
+    fn change_settings_scope(&mut self, scope: Scope, cx: &C) -> Result<()> {
+        if self.settings_panel.scope == scope {
+            return Ok(());
+        }
+        if self.settings_panel.skill_editing
+            && self
+                .settings_panel
+                .preview
+                .as_ref()
+                .is_some_and(|p| self.val("skill_body", cx) != p.original)
+        {
+            anyhow::bail!("技能内容尚未保存；请先保存或明确放弃修改再切换范围");
+        }
+        self.settings_panel.scope = scope;
+        self.settings_panel.editing_mcp = None;
+        self.settings_panel.confirm_mcp = None;
+        self.clear_skill_context();
+        Ok(())
+    }
+    fn open_skill_preview(&mut self, row: SkillRow, cx: &C) -> Result<()> {
         ensure!(!self.settings_panel.busy, "请等待当前操作完成");
-        self.settings_panel.busy = true;
+        ensure!(
+            !self.settings_panel.skill_editing
+                || self
+                    .settings_panel
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| self.val("skill_body", cx) == p.original),
+            "技能内容尚未保存；请先保存或放弃修改"
+        );
+        let scope = self.settings_panel.scope;
+        ensure!(row.native == Some(scope), "技能范围已经改变，请重新选择");
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新原生技能目录")?;
+        ensure!(
+            inv.project == self.project && inv.runtime == self.store.runtime,
+            "项目或 Runtime 已改变，请刷新"
+        );
+        let agent = inv.agent.clone();
         let p = self.project.clone();
+        let project = p.clone();
+        let runtime = self.store.runtime.clone();
+        let epoch = self.settings_panel.skill_context_epoch;
+        self.settings_panel.busy = true;
         self.job(
-            move || Ok(native::skill_preview(row)),
+            move || {
+                Ok((|| {
+                    ensure!(
+                        native::agent_dir(&project)? == agent,
+                        "OMP 配置目录已改变，请刷新"
+                    );
+                    native::skill_preview(&agent, &project, row)
+                })())
+            },
             move |s, result| {
                 s.settings_panel.busy = false;
-                if s.project != p {
+                if s.project != p
+                    || s.store.runtime != runtime
+                    || s.settings_panel.scope != scope
+                    || s.settings_panel.skill_context_epoch != epoch
+                {
                     return;
                 }
                 match result {
@@ -726,27 +797,15 @@ impl Studio {
     fn setting_scope(&self, cx: &C) -> Div {
         let scope = self.settings_panel.scope;
         group()
-            .child(tab(cx, "全局", scope == Scope::User, |s, _, _| {
-                s.settings_panel.scope = Scope::User;
-                s.settings_panel.editing_mcp = None;
-                s.settings_panel.skill_update_pending = None;
-                s.settings_panel.skill_restore_pending = None;
-                s.discard_skill_stage();
-                Ok(())
+            .child(tab(cx, "全局", scope == Scope::User, |s, _, cx| {
+                s.change_settings_scope(Scope::User, cx)
             }))
             .when(self.project.is_dir(), |d| {
                 d.child(tab(
                     cx,
                     "当前项目",
                     scope == Scope::Project,
-                    |s, _, _| {
-                        s.settings_panel.scope = Scope::Project;
-                        s.settings_panel.editing_mcp = None;
-                        s.settings_panel.skill_update_pending = None;
-                        s.settings_panel.skill_restore_pending = None;
-                        s.discard_skill_stage();
-                        Ok(())
-                    },
+                    |s, _, cx| s.change_settings_scope(Scope::Project, cx),
                 ))
             })
     }
@@ -2345,6 +2404,7 @@ impl Studio {
         let runtime = self.store.runtime.clone();
         let expected_project = project.clone();
         let expected_scope = self.settings_panel.scope;
+        let expected_epoch = self.settings_panel.skill_context_epoch;
         self.settings_panel.busy = true;
         self.discard_skill_stage();
         self.job(
@@ -2368,6 +2428,7 @@ impl Studio {
                 if s.project != expected_project
                     || s.store.runtime != runtime
                     || s.settings_panel.scope != expected_scope
+                    || s.settings_panel.skill_context_epoch != expected_epoch
                 {
                     if let Ok(stage) = result {
                         std::thread::spawn(move || drop(stage));
@@ -2416,7 +2477,7 @@ impl Studio {
             let q = self.val("skill_search", cx).to_lowercase();
             let rows = inv.skills.iter().filter(|r| {
                 r.native.is_none_or(|s| s == state.scope)
-                    && format!("{} {}", r.name, r.description)
+                    && format!("{} {} {}", r.name, r.command_name, r.description)
                         .to_lowercase()
                         .contains(&q)
             });
@@ -2439,6 +2500,25 @@ impl Studio {
                                 .flex_1()
                                 .min_w(px(185.))
                                 .child(text(&r.name).truncate())
+                                .when(r.command_name != r.name, |d| {
+                                    d.child(
+                                        hint(format!("原生技能名：{}", r.command_name)).truncate(),
+                                    )
+                                })
+                                .when_some(r.validation_error.as_ref(), |d, e| {
+                                    d.child(
+                                        text(e).text_color(rgb(RED)).text_size(px(12.)).truncate(),
+                                    )
+                                })
+                                .when(
+                                    r.validation_error.is_none() && !r.frontmatter_enabled,
+                                    |d| {
+                                        d.child(
+                                            hint("SKILL.md enabled: false；原生 OMP 不会发现")
+                                                .truncate(),
+                                        )
+                                    },
+                                )
                                 .child(
                                     hint(format!(
                                         "{} · {} · {}",
@@ -2524,7 +2604,7 @@ impl Studio {
                             cx,
                             format!("skill-preview-{i}"),
                             "预览",
-                            move |s, _, _| s.open_skill_preview(preview.clone()),
+                            move |s, _, cx| s.open_skill_preview(preview.clone(), cx),
                         ))
                         .when(r.native.is_some(), |d| {
                             d.child(action(
@@ -2589,6 +2669,7 @@ impl Studio {
                 "安装 Skills",
                 "安装前检查 SKILL.md 和附带脚本。只复制文件，不执行任何脚本，默认安装到关闭目录。",
             ))
+            .child(pill(format!("安装目标：{}",state.scope.label())))
             .child(field(
                 self,
                 "skill_path",
@@ -2712,19 +2793,36 @@ impl Studio {
             );
             result = result.child(review);
         }
-        if let Some(preview) = &state.preview {
+        if let Some(preview) = state.preview.as_ref().filter(|p| {
+            p.row.native == Some(state.scope)
+                && state
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|i| i.project == self.project && i.runtime == self.store.runtime)
+        }) {
             let original = preview.original.clone();
             let skill = preview.row.clone();
             let mut detail = card()
                 .child(title(format!("{} / SKILL.md", skill.name)))
+                .child(pill(format!("范围：{}", skill.source)))
                 .child(hint(skill.file.display().to_string()))
                 .child(
                     settings_row()
-                        .child(btn(cx, "关闭预览", I::Close, |s, _, _| {
-                            s.settings_panel.preview = None;
-                            s.settings_panel.skill_editing = false;
-                            Ok(())
-                        }))
+                        .child(btn(
+                            cx,
+                            if state.skill_editing && self.val("skill_body", cx) != preview.original
+                            {
+                                "放弃修改并关闭"
+                            } else {
+                                "关闭预览"
+                            },
+                            I::Close,
+                            |s, _, _| {
+                                s.settings_panel.preview = None;
+                                s.settings_panel.skill_editing = false;
+                                Ok(())
+                            },
+                        ))
                         .when(skill.native.is_some(), |d| {
                             d.child(btn(cx, "编辑", I::File, move |s, w, cx| {
                                 s.set("skill_body", original.clone(), w, cx);
@@ -2740,6 +2838,10 @@ impl Studio {
                     I::Check,
                     |s, _, cx| {
                         let preview = s.settings_panel.preview.clone().context("预览已关闭")?;
+                        ensure!(
+                            preview.row.native == Some(s.settings_panel.scope),
+                            "技能范围已经改变，请重新预览"
+                        );
                         let content = s.val("skill_body", cx);
                         s.settings_work("技能内容已保存", move |a, p| {
                             native::save_skill(a, p, preview, content)
