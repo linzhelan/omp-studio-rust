@@ -55,6 +55,12 @@
 | MCP | 与实际 OMP 全局/项目配置兼容、编辑、启停配置、CLI 查询 | 真实服务连接、日志与进程控制实机 |
 | Skills | 全局/项目列表、详情、安全安装本地/GitHub、启用禁用、编辑与卸载 | 真实插件更新和管理、实际技能调用回归 |
 | Windows | 完整 CI 门禁、原生图标/版本、GPUI PerMonitorV2 DPI manifest、便携 ZIP、WiX MSI、SHA256 与发布工作流 | 第一轮 CI 在测试链接时发现重复 manifest；应用仅嵌图标/版本已修复，需 CI 重跑及安装实测 |
-| 性能及稳定 | Git/快照运行在后台；任务前后的项目 IO 互斥；更严格的快照恢复安全边界 | 巨型仓库/长聊天压测、SQLite 或多实例锁、自动更新仍未完成 |
+| 性能及稳定 | Git/快照运行在后台；任务前后的项目 IO 互斥；更严格的快照恢复安全边界 | 巨型仓库/长聊天压测、SQLite（当前已有多实例文件锁）及自动更新仍需完善 |
 
 已实测：Linux 官方 OMP 19.9.2（经固定 SHA256 校验），使用孤立用户配置和本地测试模型，执行真实 RPC 握手、流式回复、文件读取和写入、明确拒绝命令（确认未执行）、同一 UUID 恢复及退出。复现：`python3 scripts/rpc-smoke.py /path/to/omp`。这是官方 runtime + 测试模型端到端，不等同于商业服务商实测。Linux `cargo check --all-targets --locked --offline` 在第一轮集成后通过；其余完整门禁正在验证。
+
+### 2027-01-02 Linux 集成测试
+
+- `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline` 全部成功（Clippy 有建议警告）。
+- `cargo test --locked --offline`：33 通过、0 失败、1 个需要外部 Runtime 的测试默认忽略。随后启动独立的真实 OMP 19.9.2 和本地测试模型，单独执行 `rpc::tests::local_omp --ignored`：1 通过。
+- 原生桌面 Linux 链接/实机、Windows release 构建和安装尚未最终验收。
