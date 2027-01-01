@@ -180,6 +180,9 @@ pub struct Panel {
     active_mcp: Option<ActiveProbe>,
     mcp_result: Option<(String, String, Vec<String>, bool)>,
     mcp_transfer: Option<(bool, Scope, String)>,
+    mcp_restart_pending: Option<(usize, String)>,
+    mcp_restart: Option<McpRestart>,
+    mcp_restart_status: String,
     preview: Option<SkillPreview>,
     skill_editing: bool,
     confirm_skill: Option<PathBuf>,
@@ -198,6 +201,15 @@ pub struct Panel {
     account_status: String,
     auth_enable_pending: Option<(PathBuf, PathBuf)>,
     auth_login_pending: Option<(String, PathBuf)>,
+}
+struct McpRestart {
+    index: usize,
+    id: String,
+    project: PathBuf,
+    runtime: String,
+    started: Instant,
+    reopen: bool,
+    timeout_reported: bool,
 }
 struct ActiveProbe {
     key: String,
@@ -485,8 +497,10 @@ impl Studio {
         work: impl FnOnce(&Path, &Path) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         ensure!(
-            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
-            "请等待当前配置或 MCP 测试操作完成"
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待当前配置、MCP 测试或会话重开操作完成"
         );
         let inv = self
             .settings_panel
@@ -1625,9 +1639,9 @@ impl Studio {
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(settings_row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
-                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
+                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none() && s.settings_panel.mcp_restart.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.dirty=true;s.save();s.detect();
-                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
+                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_restart_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -2058,9 +2072,19 @@ impl Studio {
         });
         Ok(())
     }
-    fn mcp_official_terminal(&mut self, target: &McpRow, w: &mut Window, cx: &mut C) -> Result<()> {
+    fn mcp_official_terminal(
+        &mut self,
+        target: &McpRow,
+        lifecycle: bool,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
         ensure!(
-            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none()
+                && self.settings_panel.active_probe.is_none()
+                && !self.settings_panel.account_busy,
             "请等待 MCP 诊断"
         );
         let inv = self
@@ -2083,9 +2107,17 @@ impl Studio {
                 && !target.name.starts_with('-'),
             "无效的 MCP 服务名"
         );
-        // No MCP auto-start. User enters the exact official command manually.
+        // Diagnostics remain headless/no-tools. The separately confirmed TUI
+        // lifecycle entry permits startup of this named service only; it is
+        // not the current RPC process and does not send a prompt.
+        if lifecycle {
+            ensure!(
+                native::agent_dir(&self.project)? == inv.agent,
+                "OMP 配置目录已改变，请刷新"
+            );
+            native::verify_mcp_test(&inv.agent, &self.project, target)?;
+        }
         let mut args = vec![
-            "--no-tools",
             "--no-session",
             "--no-extensions",
             "--no-skills",
@@ -2095,14 +2127,23 @@ impl Studio {
             "--only-mcp",
             target.name.as_str(),
         ];
+        if !lifecycle {
+            args.push("--no-tools");
+        }
         if target.scope == Scope::User {
             args.push("--untrusted-project");
         }
-        self.settings_terminal("OMP MCP 单服务诊断", &args, w, cx)?;
-        self.info(format!(
-            "先输入 /mcp list 核对范围与目标，再输入 /mcp test {}。此终端不会自动启动 MCP。",
-            target.name
-        ));
+        self.settings_terminal(
+            if lifecycle {
+                "OMP TUI 单服务管理"
+            } else {
+                "OMP MCP 单服务诊断"
+            },
+            &args,
+            w,
+            cx,
+        )?;
+        self.info(if lifecycle {format!("独立 TUI：先用 /mcp list 核对来源和状态，再按需执行 /mcp reconnect {} 或 /mcp reload。共享 daemon 可能影响其他会话。",target.name)}else{format!("先输入 /mcp list 核对范围，再输入 /mcp test {}。此终端不会自动启动 MCP。",target.name)});
         Ok(())
     }
     fn mcp_transfer_confirm(&mut self, cx: &C) -> Result<()> {
@@ -2131,6 +2172,247 @@ impl Studio {
             },
         )
     }
+    fn begin_mcp_session_restart(&mut self, cx: &mut C) -> Result<()> {
+        ensure!(
+            self.settings_panel.mcp_restart.is_none()
+                && !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.active_probe.is_none()
+                && !self.settings_panel.account_busy,
+            "请等待当前 MCP / 模型 / 账号 / 配置操作"
+        );
+        let (i, id) = self
+            .settings_panel
+            .mcp_restart_pending
+            .take()
+            .context("请先确认会话重开")?;
+        ensure!(self.session == Some(i), "当前会话已改变，请重新选择");
+        let session = self.store.sessions.get(i).context("会话不存在")?;
+        ensure!(
+            self.save_enabled
+                && !session.deleted
+                && !session.archived
+                && !session.readonly
+                && session.id == id
+                && session.project == self.project,
+            "只能重开当前项目的工具模式会话"
+        );
+        ensure!(
+            session.scheduled.is_none()
+                && !self.pending_snapshots.contains_key(&i)
+                && !self.finishing_snapshots.contains_key(&i)
+                && !self.project_io_busy(&self.project)
+                && !self.git_busy,
+            "请等待定时发送、快照或项目操作完成"
+        );
+        let project = self.project.clone();
+        let runtime = self.store.runtime.clone();
+        let agent = self
+            .agents
+            .get(&i)
+            .context("当前会话尚未启动 OMP；不会自动启动")?;
+        ensure!(
+            agent.state.session_id == id && agent.can_graceful_restart(),
+            "当前 OMP 未确认完全空闲；请先刷新会话能力并结束任务、请求和队列"
+        );
+        self.keep_draft(cx);
+        ensure!(!self.save(), "历史保存失败，未关闭会话");
+        self.agents
+            .get_mut(&i)
+            .context("会话已断开")?
+            .begin_graceful_restart()?;
+        self.settings_panel.mcp_restart = Some(McpRestart {
+            index: i,
+            id,
+            project,
+            runtime,
+            started: Instant::now(),
+            reopen: true,
+            timeout_reported: false,
+        });
+        self.settings_panel.mcp_restart_status =
+            "已请求 OMP 通过 stdin EOF 正常退出；等待实际进程结束，不强制终止。".into();
+        Ok(())
+    }
+    /// Called instead of the ordinary Agent poll for one intentionally closing
+    /// session. Never drop a still-running process or start a replacement early.
+    pub(crate) fn poll_mcp_restart(&mut self, i: usize) -> Option<bool> {
+        let task = self.settings_panel.mcp_restart.as_ref()?;
+        if task.index != i {
+            return None;
+        }
+        let result = {
+            let agents = &mut self.agents;
+            let sessions = &mut self.store.sessions;
+            let budget = &mut self.media_budget;
+            agents
+                .get_mut(&i)
+                .map(|a| a.poll_graceful_restart(&mut sessions[i], budget))
+        };
+        match result {
+            Some(Ok((_, Some((safe, status))))) => {
+                let task = self.settings_panel.mcp_restart.take().unwrap();
+                // Child has been reaped. Dropping this Agent no longer sends
+                // a kill. It is safe to release its cached media accounting.
+                self.drop_agent(i);
+                self.dirty = true;
+                let still_selected = self.session == Some(i)
+                    && self.project == task.project
+                    && self.store.runtime == task.runtime
+                    && self.store.sessions.get(i).is_some_and(|s| {
+                        !s.deleted
+                            && !s.archived
+                            && !s.readonly
+                            && s.id == task.id
+                            && s.project == task.project
+                            && s.scheduled.is_none()
+                    });
+                if safe
+                    && task.reopen
+                    && still_selected
+                    && self.save_enabled
+                    && !self.project_io_busy(&task.project)
+                    && !self.pending_snapshots.contains_key(&i)
+                    && !self.finishing_snapshots.contains_key(&i)
+                {
+                    let reopened = self.agent(i).is_ok();
+                    self.settings_panel.mcp_restart_status=if reopened{"原 OMP 已正常退出，已请求重开同一会话 ID；等待运行时初始化。MCP 服务在线状态仍须独立验证。"}else{"原 OMP 已正常退出，但新 Runtime 启动失败；历史未删除，可检查运行时后重试。"}.into();
+                } else if safe {
+                    self.settings_panel.mcp_restart_status="原 OMP 已正常退出；已取消重开或配置/选择已变化。下一次主动运行会话时才重新启动。".into();
+                } else {
+                    self.settings_panel.mcp_restart_status = format!(
+                        "原 OMP 进程已结束（{status}），但未确认安全完整退出，未自动重开。请检查会话历史后手动继续。"
+                    );
+                }
+                Some(true)
+            }
+            Some(Ok((changed, None))) => {
+                self.dirty |= changed; // any final RPC messages remain in the local transcript
+                let task = self.settings_panel.mcp_restart.as_mut().unwrap();
+                if !task.timeout_reported && task.started.elapsed() > Duration::from_secs(15) {
+                    task.timeout_reported = true;
+                    self.settings_panel.mcp_restart_status="OMP 尚未正常退出；仍在等待，不强制终止，也不会提前打开第二个 Runtime。可取消自动重开。若退出 Studio，将按应用退出策略清理其子进程。".into();
+                    return Some(true);
+                }
+                Some(changed)
+            }
+            Some(Err(_)) => {
+                let msg = "暂时无法确认 OMP 进程状态；保留原进程引用，不强制终止或重开。";
+                let changed = self.settings_panel.mcp_restart_status != msg;
+                self.settings_panel.mcp_restart_status = msg.into();
+                Some(changed)
+            }
+            None => {
+                self.settings_panel.mcp_restart = None;
+                self.settings_panel.mcp_restart_status =
+                    "原会话连接已不存在；未自动启动 Runtime。".into();
+                Some(true)
+            }
+        }
+    }
+    fn mcp_session_card(&self, cx: &C) -> Div {
+        let state = &self.settings_panel;
+        let mut d=card().child(section_title("当前会话 MCP 能力","仅显示已运行的 RPC 会话提供的实际能力证据，不自动启动 Runtime 或连接 MCP 服务。"))
+            .child(hint("OMP 19.9.2 RPC 的 /mcp list 仅列配置；/mcp reload 仅刷新命令元数据；/mcp reconnect 只支持官方 TUI。RPC 没有可靠的逐服务在线状态、进程 PID、日志或启停接口。"));
+        if let Some(task) = &state.mcp_restart {
+            d=d.child(card().child(text(format!("正在等待会话 {} 正常退出…",task.id)))
+                .child(hint(&state.mcp_restart_status))
+                .child(action(cx,"mcp-restart-cancel-reopen",if task.reopen{"取消自动重开（仍等待原进程退出）"}else{"已取消自动重开"},|s,_,_|{
+                    if let Some(t)=&mut s.settings_panel.mcp_restart{t.reopen=false;}
+                    s.settings_panel.mcp_restart_status="已取消自动重开；stdin 已关闭，不能恢复原连接，仍安全等待进程退出。".into();Ok(())
+                })));
+        } else if !state.mcp_restart_status.is_empty() {
+            d = d.child(hint(&state.mcp_restart_status));
+        }
+        let Some(i) = self.session else {
+            return d.child(hint("请先在侧栏选择会话。此页不会创建或启动会话。"));
+        };
+        let Some(session) = self.store.sessions.get(i) else {
+            return d.child(hint("当前会话已不存在。"));
+        };
+        d = d.child(text(format!(
+            "{} · {}",
+            session.title,
+            if session.readonly {
+                "只对话模式，不加载 MCP"
+            } else {
+                "工具模式"
+            }
+        )));
+        let Some(agent) = self.agents.get(&i) else {
+            return d.child(hint(
+                "当前没有运行中的 OMP；下次主动发送任务时才启动并应用配置。",
+            ));
+        };
+        if !agent.state.ready || agent.state.session_id != session.id {
+            return d.child(hint(
+                "运行时尚未就绪或会话身份未确认，不显示当前 MCP 能力。",
+            ));
+        }
+        d = d.child(
+            settings_row()
+                .child(action(
+                    cx,
+                    "mcp-inventory-refresh",
+                    if agent.mcp_inventory_pending() {
+                        "读取能力中…"
+                    } else {
+                        "刷新会话能力（只读）"
+                    },
+                    move |s, _, _| {
+                        ensure!(
+                            s.session == Some(i) && s.settings_panel.mcp_restart.is_none(),
+                            "请选择当前运行中的会话"
+                        );
+                        s.agents
+                            .get_mut(&i)
+                            .context("会话未启动")?
+                            .refresh_mcp_inventory()
+                    },
+                ))
+                .when(!session.readonly && state.mcp_restart.is_none(), |r| {
+                    r.child(action(
+                        cx,
+                        "mcp-session-restart",
+                        "应用配置：重开整会话 Runtime",
+                        move |s, _, _| {
+                            ensure!(s.session == Some(i), "当前会话已改变");
+                            let id = s.store.sessions[i].id.clone();
+                            s.settings_panel.mcp_restart_pending = Some((i, id));
+                            Ok(())
+                        },
+                    ))
+                }),
+        );
+        if agent.state.mcp_tools_observed {
+            d=d.child(text(format!("顶层 MCP 工具名 · {}",agent.state.mcp_top_level_tools.len())))
+                .child(hint("只列 get_state.dumpTools 中符合 OMP MCP 命名的顶层工具。默认挂载到 bash/eval 的 MCP 工具不在此字段，空列表不代表未连接。"));
+            for name in agent.state.mcp_top_level_tools.iter().take(100) {
+                d = d.child(hint(format!("• {name}")));
+            }
+        } else {
+            d = d.child(hint("尚未收到顶层工具清单，连接状态未知。"));
+        }
+        if agent.state.mcp_commands_observed {
+            let prompts = agent.state.mcp_prompt_names();
+            d=d.child(text(format!("已注册 MCP prompt 指令 · {}",prompts.len())))
+                .child(hint("来自当前 RPC get_available_commands / available_commands_update 的 mcp_prompt 类型。它说明运行时注册了指令，不保证服务器此刻在线；仅显示安全格式名称。"));
+            for prompt in prompts.iter().take(100) {
+                d = d.child(hint(format!("• /{prompt}")));
+            }
+        } else {
+            d = d.child(hint("尚未收到运行时 MCP prompt 指令目录。"));
+        }
+        d=d.child(hint("运行时能力未暴露项目/全局来源映射；下方原生配置和独立单服务测试是不同的证据，不能混用。"));
+        if state.mcp_restart_pending.as_ref() == Some(&(i, session.id.clone())) {
+            d=d.child(card().child(title("确认重开整个 OMP 会话 Runtime？"))
+                .child(hint("仅当 OMP 明确已稳定空闲、无队列/请求/审批/快照时才关闭 stdin，等原进程正常退出，再以同一会话 ID 启动。不会强制结束旧进程，不会执行模型提示。"))
+                .child(hint("新 Runtime 可能启动多个已启用的 MCP 服务、联系远端、解析凭据命令及模型目录；共享 MCP daemon 的连接可能影响其他会话。不是单服务重连，也不是在线状态证明。"))
+                .child(settings_row().child(action(cx,"mcp-session-restart-cancel","取消",|s,_,_|{s.settings_panel.mcp_restart_pending=None;Ok(())}))
+                    .child(action(cx,"mcp-session-restart-confirm","确认正常重开整会话",|s,_,cx|s.begin_mcp_session_restart(cx)))));
+        }
+        d
+    }
     fn mcp_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let mut servers=card().child(section_title("MCP 服务","原生配置状态包含全局覆盖；实时连接需对单个服务进行独立测试。"))
@@ -2141,11 +2423,14 @@ impl Studio {
             .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。"));
         if let Some(pending) = &state.mcp_test_pending {
             let fallback = pending.clone();
+            let lifecycle = pending.clone();
             servers=servers.child(card().child(text(format!("确认连接 {} · {}？",pending.scope.label(),pending.name)))
                 .child(hint(format!("目标：{}。诊断可能运行此服务外部程序或联系远端，并启动 OMP（其模型目录初始化可能联系其他提供商或解析配置中的凭据命令）。请确认信任服务和运行时配置。",pending.target)))
                 .child(settings_row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
                     .child(action(cx,"mcp-test-confirm","确认连接与列出工具",|s,_,_|s.start_mcp_test()))
-                    .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,w,cx)}))));
+                    .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,false,w,cx)}))
+                    .child(action(cx,"mcp-tui-lifecycle","确认打开独立 TUI 服务管理",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&lifecycle,true,w,cx)})))
+                .child(hint("独立 TUI 服务管理可能在启动时连接所选服务；可手动使用 /mcp list、/mcp reconnect、/mcp reload。它不是当前 RPC 会话，共享 daemon 可能影响其他会话。")));
         }
         if let Some(active) = &state.active_mcp {
             servers = servers.child(
@@ -2311,7 +2596,12 @@ impl Studio {
                 .child(settings_row().child(action(cx,"mcp-transfer-cancel","取消",|s,_,_|{s.settings_panel.mcp_transfer=None;Ok(())}))
                     .child(action(cx,"mcp-transfer-confirm",if *import{"确认导入关闭状态"}else{"确认导出模板"},|s,_,cx|s.mcp_transfer_confirm(cx)))));
         }
-        col().gap_4().child(servers).child(form).child(transfer)
+        col()
+            .gap_4()
+            .child(self.mcp_session_card(cx))
+            .child(servers)
+            .child(form)
+            .child(transfer)
     }
     fn discard_skill_stage(&mut self) {
         if let Some(stage) = self.settings_panel.skill_update_ready.take() {

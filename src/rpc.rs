@@ -200,6 +200,7 @@ pub struct Agent {
     waiting: VecDeque<V>,
     stdout_closed: bool,
     child_exit: Option<(String, Instant)>,
+    graceful_fault: bool,
     issued: HashSet<String>,
     pub state: Live,
 }
@@ -245,6 +246,9 @@ pub struct Live {
     pub state_data: V,
     pub context_breakdown: V,
     pub commands: Vec<V>,
+    pub mcp_tools_observed: bool,
+    pub mcp_top_level_tools: Vec<String>,
+    pub mcp_commands_observed: bool,
     pub worker_messages: HashMap<String, Vec<V>>,
     pub active_tools: Vec<V>,
     pub settled_count: u64,
@@ -278,6 +282,11 @@ impl Drop for Agent {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.output.take();
+        // An explicitly graceful close already reaped the process. Never send
+        // a termination request to an exited child.
+        if self.child.try_wait().ok().flatten().is_some() {
+            return;
+        }
         // If idle, let EOF allow the runtime to persist its session. Never wait on a
         // blocked writer or unattended approval. Upstream session leases fence a restart.
         let deadline = Instant::now() + Duration::from_millis(200);
@@ -443,6 +452,7 @@ impl Agent {
             waiting: VecDeque::new(),
             stdout_closed: false,
             child_exit: None,
+            graceful_fault: false,
             issued: HashSet::new(),
             state: Live {
                 last_status: "正在启动 OMP".into(),
@@ -717,6 +727,117 @@ impl Agent {
             budget.account(image);
         }
         self.poll_with_budget(s, &mut budget)
+    }
+    /// Refresh only existing session metadata; never launches a Runtime or
+    /// issues a prompt, tool call, slash command, or credential command.
+    pub fn refresh_mcp_inventory(&mut self) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Running
+                && self.state.ready
+                && !self.stdout_closed
+                && !self.stopping.load(Ordering::Acquire),
+            "当前 OMP 会话尚未就绪"
+        );
+        self.refresh("get_state")?;
+        self.refresh("get_available_commands")?;
+        Ok(())
+    }
+    pub fn mcp_inventory_pending(&self) -> bool {
+        self.state
+            .pending
+            .values()
+            .any(|v| matches!(v.command.as_str(), "get_state" | "get_available_commands"))
+    }
+    pub fn can_graceful_restart(&self) -> bool {
+        self.phase == Phase::Running
+            && self.state.ready
+            && !self.stdout_closed
+            && !self.stopping.load(Ordering::Acquire)
+            && self.state.state_data["isSettled"] == true
+            && self.state.state_data["hasPendingAsyncWork"] == false
+            && self.state.state_data["isStreaming"] == false
+            && self.state.state_data["isCompacting"] == false
+            && !self.state.busy
+            && !self.state.runtime_active
+            && self.state.pending.is_empty()
+            && self.state.prompts.is_empty()
+            && self.state.pending_prompts == 0
+            && self.waiting.is_empty()
+            && self.state.requests.is_empty()
+            && self.state.queued_count == 0
+            && self.state.active_tools.is_empty()
+            && self.state.partial_images.is_empty()
+            && self.state.partial.is_empty()
+            && self.state.thinking.is_empty()
+            && !self.state.workers.iter().any(workers::running)
+    }
+    /// Once stdin is closed it cannot be restored. The UI must wait for OS
+    /// process exit and must not drop this Agent or start another session early.
+    pub fn begin_graceful_restart(&mut self) -> Result<()> {
+        ensure!(
+            self.can_graceful_restart(),
+            "OMP 未明确处于空闲稳定状态，或仍有待处理请求"
+        );
+        self.stopping.store(true, Ordering::Release);
+        self.output.take();
+        self.graceful_fault = false;
+        self.state.ready = false;
+        self.state.busy = true;
+        self.state.last_status = "正在等待 OMP 正常关闭".into();
+        Ok(())
+    }
+    /// Poll a closing Runtime without writing to stdin. Never kill it or
+    /// automatically approve late UI requests. Return only after actual OS
+    /// exit and drain of final stdout (or bounded drain after process exit).
+    pub fn poll_graceful_restart(
+        &mut self,
+        s: &mut Session,
+        budget: &mut Budget,
+    ) -> Result<(bool, Option<(bool, String)>)> {
+        let mut changed = false;
+        for _ in 0..256 {
+            match self.rx.try_recv() {
+                Ok(Incoming::Frame(v)) => {
+                    // Preserve complete final session events. Deliberately ignore
+                    // automatic refresh requests: RPC stdin is already closed.
+                    let _ = self.state.apply_with_budget(s, v, budget);
+                    changed = true;
+                }
+                Ok(Incoming::Stderr(_)) => {} // Don't expose raw shutdown logs here.
+                Ok(Incoming::Failed(_)) => {
+                    self.graceful_fault = true;
+                }
+                Ok(Incoming::Closed) | Err(TryRecvError::Disconnected) => {
+                    self.stdout_closed = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        self.state.ready = false;
+        self.state.busy = true;
+        if let Some(status) = self.child.try_wait()? {
+            if self.child_exit.is_none() {
+                self.child_exit = Some((status.to_string(), Instant::now()));
+            }
+            if self.stdout_closed
+                || self
+                    .child_exit
+                    .as_ref()
+                    .is_some_and(|(_, since)| since.elapsed() > Duration::from_secs(3))
+            {
+                let safe = status.success()
+                    && self.stdout_closed
+                    && !self.graceful_fault
+                    && !self.state.runtime_active
+                    && self.state.requests.is_empty()
+                    && self.state.prompts.is_empty()
+                    && self.state.queued_count == 0
+                    && self.state.active_tools.is_empty();
+                return Ok((true, Some((safe, status.to_string()))));
+            }
+        }
+        Ok((changed, None))
     }
     pub fn poll_with_budget(&mut self, s: &mut Session, budget: &mut Budget) -> Result<bool> {
         let mut changed = false;
@@ -1145,7 +1266,48 @@ fn redact(v: &V) -> V {
     }
 }
 
+/// MCP labels only; don't retain tool schemas, examples, descriptions, arguments,
+/// server secrets or arbitrary control characters from runtime metadata.
+fn safe_mcp_label(v: &V) -> Option<String> {
+    let s = v.as_str()?;
+    if s.is_empty()
+        || s.len() > 160
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+fn mcp_top_level_names(tools: &V) -> Vec<String> {
+    let mut names: Vec<_> = tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let n = safe_mcp_label(&v["name"])?;
+            (n.starts_with("mcp__") || n.starts_with("mcp-")).then_some(n)
+        })
+        .take(500)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
 impl Live {
+    pub fn mcp_prompt_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|v| v["source"] == "mcp_prompt")
+            .filter_map(|v| safe_mcp_label(&v["name"]))
+            .take(500)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
     fn log(&mut self, message: String) {
         if self.diagnostics.len() >= 30 {
             self.diagnostics.pop_front();
@@ -1310,6 +1472,8 @@ impl Live {
             self.follow_up_messages = strings(&d["queuedMessages"]["followUp"]);
         }
         self.worker_parent_state(d);
+        self.mcp_tools_observed = d["dumpTools"].is_array();
+        self.mcp_top_level_tools = mcp_top_level_names(&d["dumpTools"]);
         self.state_data = d.clone();
         if let Some(o) = self.state_data.as_object_mut() {
             o.remove("systemPrompt");
@@ -1502,7 +1666,10 @@ impl Live {
                         "get_available_thinking_levels" => {
                             self.thinking_levels = strings(&d["levels"])
                         }
-                        "get_available_commands" => self.commands = values(&d["commands"]),
+                        "get_available_commands" => {
+                            self.mcp_commands_observed = d["commands"].is_array();
+                            self.commands = values(&d["commands"]);
+                        }
                         "set_subagent_subscription" => {
                             self.hub.subscription = Some(d["level"] == "events");
                             refresh = Some(json!({"type":"get_subagents"}));
@@ -1807,7 +1974,10 @@ impl Live {
                 }
                 _ => {}
             },
-            "available_commands_update" => self.commands = values(&v["commands"]),
+            "available_commands_update" => {
+                self.mcp_commands_observed = v["commands"].is_array();
+                self.commands = values(&v["commands"]);
+            }
             "config_update" | "model_changed" => {
                 let selected = model(&v["model"]);
                 if !selected.is_empty() {
@@ -1936,6 +2106,35 @@ mod tests {
     }
     fn completed(l: &mut Live, s: &mut Session, id: &str, settled: bool) {
         l.apply(s, json!({"type":"prompt_result","id":id,"agentInvoked":true,"status":"completed","sessionSettled":settled}));
+    }
+    #[test]
+    fn mcp_inventory_retains_only_safe_rpc_labels() {
+        let mut l = Live::default();
+        let mut s = session();
+        let data = json!({"sessionId":s.id,"isSettled":true,"systemPrompt":"not retained","dumpTools":[
+            {"name":"mcp__fixture_echo","description":"not retained","parameters":{"fake":"not retained"}},
+            {"name":"bash"},{"name":"mcp__bad\nlabel"},{"name":"mcp-fixture"}
+        ]});
+        l.apply_state(&mut s, &data);
+        assert!(l.mcp_tools_observed);
+        assert_eq!(
+            l.mcp_top_level_tools,
+            vec!["mcp-fixture", "mcp__fixture_echo"]
+        );
+        assert!(l.state_data.get("dumpTools").is_none());
+        assert!(l.state_data.get("systemPrompt").is_none());
+        l.apply(
+            &mut s,
+            json!({"type":"available_commands_update","commands":[
+                {"source":"mcp_prompt","name":"fixture:hello"},{"source":"builtin","name":"mcp"},
+                {"source":"mcp_prompt","name":"bad\nlabel"}
+            ]}),
+        );
+        assert!(l.mcp_commands_observed);
+        assert_eq!(l.mcp_prompt_names(), vec!["fixture:hello"]);
+        let id = s.id.clone();
+        l.apply_state(&mut s, &json!({"sessionId":id,"isSettled":true}));
+        assert!(!l.mcp_tools_observed && l.mcp_top_level_tools.is_empty());
     }
     #[test]
     fn native_image_events_are_inline_and_final_message_is_authoritative() {
@@ -2185,5 +2384,80 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("No response: {}", session.export())
+    }
+    #[test]
+    #[ignore = "requires verified local OMP v19.9.2, isolated fixture profile/project and loopback keyless model"]
+    fn local_omp_mcp_inventory_and_graceful_restart() {
+        let runtime = std::env::var("OMP_STUDIO_MCP_TEST_RUNTIME").expect("verified runtime path");
+        let project = PathBuf::from(
+            std::env::var_os("OMP_STUDIO_MCP_TEST_PROJECT").expect("fixture project"),
+        );
+        let mut session = Session {
+            project,
+            id: uuid::Uuid::new_v4().to_string(),
+            readonly: false,
+            model: "studio/test".into(),
+            ..Default::default()
+        };
+        let mut budget = Budget::default();
+        let mut agent = Agent::start(&runtime, &session).unwrap();
+        let mut found = false;
+        for tick in 0..400 {
+            agent.poll_with_budget(&mut session, &mut budget).unwrap();
+            if agent.state.ready && tick % 10 == 0 {
+                agent.refresh_mcp_inventory().unwrap();
+            }
+            if agent.can_graceful_restart()
+                && agent.state.mcp_tools_observed
+                && agent.state.mcp_commands_observed
+                && agent
+                    .state
+                    .mcp_top_level_tools
+                    .iter()
+                    .any(|n| n.starts_with("mcp__fixture") && n.contains("echo"))
+                && agent
+                    .state
+                    .mcp_prompt_names()
+                    .iter()
+                    .any(|n| n.starts_with("fixture:"))
+            {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            found,
+            "native MCP tool/prompt metadata missing: {:?} {:?}",
+            agent.state.mcp_top_level_tools,
+            agent.state.mcp_prompt_names()
+        );
+        let native_id = agent.state.session_id.clone();
+        agent.begin_graceful_restart().unwrap();
+        let mut exited = false;
+        for _ in 0..300 {
+            if let Some((safe, status)) = agent
+                .poll_graceful_restart(&mut session, &mut budget)
+                .unwrap()
+                .1
+            {
+                assert!(safe, "graceful exit not verified: {status}");
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(exited, "OMP did not exit gracefully");
+        drop(agent);
+        let mut next = Agent::start(&runtime, &session).unwrap();
+        for _ in 0..300 {
+            next.poll_with_budget(&mut session, &mut budget).unwrap();
+            if next.state.ready {
+                assert_eq!(next.state.session_id, native_id);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("same native session did not initialize");
     }
 }
