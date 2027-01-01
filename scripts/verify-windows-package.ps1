@@ -1,0 +1,72 @@
+# Run only on a disposable Windows runner. This deliberately exercises the real
+# per-user MSI install/uninstall, never a user's existing OMP Studio installation.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
+    throw 'Package smoke test requires a disposable Windows GitHub Actions runner.'
+}
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+$files = @('omp-studio.exe', 'omp.exe', 'LICENSE', 'LICENSE-OMP', 'README.md')
+$zip = (Resolve-Path 'release/OMP-Studio-Windows-x64.zip').Path
+$msi = (Resolve-Path 'release/OMP-Studio-Windows-x64.msi').Path
+$install = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OMP Studio Rust'
+$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'OMP Studio Rust'
+$registry = 'HKCU:\Software\OMP Studio Rust'
+foreach ($path in @($install, $startMenu, $registry)) {
+    if (Test-Path -LiteralPath $path) { throw "Refusing to modify an existing installation: $path" }
+}
+$temp = Join-Path ([IO.Path]::GetTempPath()) ("omp-package-" + [Guid]::NewGuid())
+New-Item -ItemType Directory -Path $temp | Out-Null
+$installed = $false
+
+function Assert-Payload([string]$Directory) {
+    foreach ($file in $files) {
+        $expected = (Get-FileHash -LiteralPath (Join-Path $root "dist/$file") -Algorithm SHA256).Hash
+        $actual = (Get-FileHash -LiteralPath (Join-Path $Directory $file) -Algorithm SHA256).Hash
+        if ($actual -ne $expected) { throw "Payload mismatch: $file" }
+    }
+}
+function Invoke-Msi([string]$Verb, [string]$LogName) {
+    $log = Join-Path $temp $LogName
+    $arguments = @($Verb, ('"' + $msi + '"'), '/qn', '/norestart', '/L*v', ('"' + $log + '"'))
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+        throw "Windows Installer $Verb failed: $($process.ExitCode)"
+    }
+}
+try {
+    $expanded = Join-Path $temp 'portable'
+    Expand-Archive -LiteralPath $zip -DestinationPath $expanded
+    $actual = @(Get-ChildItem -LiteralPath $expanded -File -Recurse)
+    if ($actual.Count -ne $files.Count) { throw 'Unexpected ZIP payload count' }
+    Assert-Payload $expanded
+    Write-Host 'Portable ZIP: all five files match the built and verified payload.'
+
+    Invoke-Msi '/i' 'install.log'
+    $installed = $true
+    Assert-Payload $install
+    # WiX names the link using its Name attribute, not the Id.
+    $shortcut = Join-Path $startMenu 'OMP Studio Rust.lnk'
+    if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw 'Start menu shortcut missing' }
+    $info = (Get-Item -LiteralPath (Join-Path $install 'omp-studio.exe')).VersionInfo
+    $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+    if ($info.ProductVersion -ne $version) { throw "Unexpected application version: $($info.ProductVersion)" }
+    # No AI credentials, projects, or model enumeration. Runtime was verified in package.ps1.
+    Write-Host 'MSI: real per-user install, payload, version information and Start menu verified.'
+} finally {
+    try {
+        if ($installed) {
+            Invoke-Msi '/x' 'uninstall.log'
+            foreach ($file in $files) {
+                if (Test-Path -LiteralPath (Join-Path $install $file)) { throw "Uninstall left $file" }
+            }
+            if (Test-Path -LiteralPath (Join-Path $startMenu 'OMP Studio Rust.lnk')) {
+                throw 'Uninstall left Start menu shortcut'
+            }
+            Write-Host 'MSI uninstall removed the installed payload and shortcut.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $temp -Recurse -Force
+    }
+}
