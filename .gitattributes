@@ -1,3 +1,5 @@
 # Experimental patch hash depends on exact LF bytes on all hosts.
 experiments/omp-v19.9.2-vault-safety/** text eol=lf
 .github/workflows/experimental-vault-windows.yml text eol=lf
+experiments/omp-v19.9.2-vault-bootstrap/** text eol=lf
+.github/workflows/experimental-vault-bootstrap-windows.yml text eol=lf

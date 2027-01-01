@@ -1,0 +1,1181 @@
+diff --git a/packages/ai/src/auth-broker/discover.ts b/packages/ai/src/auth-broker/discover.ts
+index fa3df6b..b4b4854 100644
+--- a/packages/ai/src/auth-broker/discover.ts
++++ b/packages/ai/src/auth-broker/discover.ts
+@@ -665,6 +665,32 @@ export function openLocalAuthCredentialStore(agentDir: string = getAgentDir()):
+ 	return openLocalStore(agentDir, authSettingsReader({ agentDir }));
+ }
+ 
++/**
++ * Explicit strict import is local only. Inspect unresolved configuration and
++ * do not execute !command, read a broker token file, or contact any broker.
++ * An explicitly disabled encryption preference would let a later ordinary
++ * runtime unseal credentials, so refuse that configuration as well.
++ */
++export async function assertRequiredEncryptionLocal(agentDir: string = getAgentDir()): Promise<void> {
++	try {
++		const settings = await readConfigYaml(agentDir);
++		const env = $env.OMP_AUTH_ENCRYPT;
++		if (
++			process.env.OMP_AUTH_BROKER_URL ||
++			process.env.OMP_AUTH_BROKER_TOKEN ||
++			settings.url ||
++			settings.token ||
++			(env ? !parseFlag(env) : settings.encrypt === false)
++		) {
++			throw new Error("Incompatible credential policy");
++		}
++	} catch {
++		throw new Error(
++			"Strict encrypted import requires a readable local configuration without a broker or disabled encryption.",
++		);
++	}
++}
++
+ async function openLocalStore(agentDir: string, readConfig: ReadAuthSettings): Promise<SqliteAuthCredentialStore> {
+ 	const env = $env.OMP_AUTH_ENCRYPT;
+ 	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
+diff --git a/packages/ai/src/auth/credential-cipher.ts b/packages/ai/src/auth/credential-cipher.ts
+index f416140..29307cd 100644
+--- a/packages/ai/src/auth/credential-cipher.ts
++++ b/packages/ai/src/auth/credential-cipher.ts
+@@ -158,6 +158,48 @@ export async function loadCredentialCipher(options: { create?: boolean } = {}):
+ 	}
+ }
+ 
++/**
++ * Parse a fresh vault read for the strict write path. Never accepts malformed
++ * or noncanonical master bytes, and never logs the source exception or value.
++ * The injected reader is a test seam; the production caller below cannot
++ * accept a caller-supplied vault, cached cipher, or environment master key.
++ */
++export async function requiredCipherFromVaultRead(reader: () => Promise<string | null>): Promise<CredentialCipher> {
++	let timer: ReturnType<typeof setTimeout> | undefined;
++	try {
++		const raw = await Promise.race([
++			reader(),
++			new Promise<never>((_, reject) => {
++				timer = setTimeout(() => reject(new Error("Vault read timed out")), 5_000);
++			}),
++		]);
++		if (typeof raw !== "string") throw new Error("Missing master key");
++		const key = Buffer.from(raw, "base64");
++		try {
++			if (key.length !== KEY_BYTES || key.toString("base64") !== raw) {
++				throw new Error("Malformed master key");
++			}
++			return new CredentialCipher(key);
++		} finally {
++			key.fill(0);
++		}
++	} catch {
++		// Vault exceptions may contain sensitive diagnostics. The strict path
++		// never forwards them, never creates a key, and never falls back.
++		throw new Error("Existing OS-vault master key could not be verified");
++	} finally {
++		if (timer !== undefined) clearTimeout(timer);
++	}
++}
++
++/** Fresh, read-only OS-vault lookup for explicitly required encryption. */
++export async function loadRequiredCredentialCipher(): Promise<CredentialCipher> {
++	if (TEST_PROCESS || !vaultTrusted()) {
++		throw new Error("Existing OS-vault master key could not be verified");
++	}
++	return requiredCipherFromVaultRead(() => Bun.secrets.get(VAULT_ENTRY));
++}
++
+ /**
+  * Store a fresh master key in the vault unless another process stored one first;
+  * the stored key, base64, or `null` when the creation lock cannot be taken.
+diff --git a/packages/ai/src/auth/required-encrypted-import.ts b/packages/ai/src/auth/required-encrypted-import.ts
+new file mode 100644
+index 0000000..3db7fdd
+--- /dev/null
++++ b/packages/ai/src/auth/required-encrypted-import.ts
+@@ -0,0 +1,431 @@
++/**
++ * Strict, opt-in, one-API-key local import for the existing v9 credential store.
++ * No normal store opener, migration, recovery/salvage, generic account merge,
++ * named-secret writes, vault creation/rekey, or plaintext SQL binding.
++ */
++import { Database } from "bun:sqlite";
++import * as fs from "node:fs/promises";
++import * as path from "node:path";
++import { ensureSqliteLockShim, getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils";
++import { loadRequiredCredentialCipher, type CredentialCipher } from "./credential-cipher";
++import { SqliteAuthCredentialStore } from "./sqlite-credential-store";
++
++const AUTH_SCHEMA_VERSION = 9;
++const MASTER_CHECK = "omp-required-encryption-v1";
++const SAFE_ERRORS = {
++	fresh: "A verified fresh, empty, non-redirected selected profile is required; existing data will not be initialized or migrated.",
++	bootstrap:
++		"Encrypted-profile initialization failed; no existing database or vault key was overwritten. Check the fresh profile path before retrying.",
++	input: "Expected one literal API key and a valid provider identifier.",
++	vault: "Existing OS-vault master key unavailable or changed; encrypted import refused.",
++	schema:
++		"An existing initialized OMP v9 credential database is required. No creation, migration or recovery was attempted.",
++	plaintext: "Existing unsealed credentials are present. No migration or encrypted import was attempted.",
++	ambiguous: "Existing API-key records are disabled, ambiguous or unreadable. No replacement was attempted.",
++	write: "Encrypted import failed. No plaintext fallback was used; verify database state before retrying.",
++} as const;
++
++export class RequiredEncryptedImportError extends Error {
++	constructor(readonly code: keyof typeof SAFE_ERRORS) {
++		super(SAFE_ERRORS[code]);
++		this.name = "RequiredEncryptedImportError";
++	}
++}
++
++export function assertLiteralApiKey(provider: unknown, key: unknown): asserts key is string {
++	if (
++		typeof provider !== "string" ||
++		!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(provider) ||
++		typeof key !== "string" ||
++		key.length < 8 ||
++		Buffer.byteLength(key, "utf8") > 8192 ||
++		key !== key.trim() ||
++		key.startsWith("!") ||
++		/[\u0000-\u001f\u007f]/.test(key) ||
++		provider.includes(key)
++	) {
++		throw new RequiredEncryptedImportError("input");
++	}
++}
++
++function failSchema(): never {
++	throw new RequiredEncryptedImportError("schema");
++}
++
++// Compare the pinned schema's known trigger bodies, not merely names.
++// Refuse unexpected credential/revision triggers rather than let a different
++// local schema mutate unrelated accounts. No DDL is issued by this import.
++function validateSchema(db: Database): number {
++	const schema = db.query<{ version: number }, []>("SELECT version FROM auth_schema_version WHERE id = 1").get();
++	if (schema?.version !== AUTH_SCHEMA_VERSION) failSchema();
++	for (const name of ["auth_credentials", "auth_change_revision", "auth_schema_version"]) {
++		const object = db.query<{ type: string }, [string]>("SELECT type FROM sqlite_schema WHERE name = ?").get(name);
++		if (object?.type !== "table") failSchema();
++	}
++	const columns = new Set(
++		db
++			.query<{ name: string }, []>("PRAGMA table_info(auth_credentials)")
++			.all()
++			.map(row => row.name),
++	);
++	for (const name of [
++		"id",
++		"provider",
++		"credential_type",
++		"data",
++		"salt",
++		"disabled_cause",
++		"identity_key",
++		"created_at",
++		"updated_at",
++	]) {
++		if (!columns.has(name)) failSchema();
++	}
++	const triggers = db
++		.query<{ name: string; sql: string }, []>(
++			"SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('auth_credentials', 'auth_change_revision')",
++		)
++		.all();
++	const normalize = (sql: string) =>
++		sql
++			.toLowerCase()
++			.replace(/\bif not exists\s+/g, "")
++			.replace(/\s+/g, " ")
++			.trim()
++			.replace(/;$/, "");
++	if (triggers.length !== 3) failSchema();
++	for (const event of ["insert", "update", "delete"]) {
++		const name = `auth_change_revision_auth_credentials_${event}`;
++		const trigger = triggers.find(row => row.name === name);
++		const expected = `create trigger ${name} after ${event} on auth_credentials begin update auth_change_revision set revision = revision + 1 where id = 1; end`;
++		if (!trigger || normalize(trigger.sql) !== expected) failSchema();
++	}
++	const revision = db.query<{ revision: number }, []>("SELECT revision FROM auth_change_revision WHERE id = 1").get();
++	if (!revision || !Number.isSafeInteger(revision.revision)) failSchema();
++	return revision.revision;
++}
++
++interface ApiKeyRow {
++	id: number;
++	data: string;
++	salt: string | null;
++	disabled_cause: string | null;
++}
++
++/** Read the real existing vault twice; there is no key creation or fallback. */
++async function freshRequiredCipher(): Promise<CredentialCipher> {
++	try {
++		const first = await loadRequiredCredentialCipher();
++		const challenge = first.seal(MASTER_CHECK);
++		const second = await loadRequiredCredentialCipher();
++		if (second.open(challenge) !== MASTER_CHECK) throw new Error("Master key changed");
++		return second;
++	} catch {
++		throw new RequiredEncryptedImportError("vault");
++	}
++}
++
++/**
++ * Explicit encrypted write in one immediate transaction. The real vault is
++ * read before the database is opened, twice: a fresh challenge confirms the
++ * key returned by the second read is the same, without exposing either key.
++ * A caller cannot pass a cipher or turn off required encryption.
++ *
++ * This proves the new SQL write is sealed, not that a future ordinary OMP
++ * process will never unseal it or that a same-user process cannot use it.
++ */
++export async function importApiKeyRequireEncryption(dbPath: string, provider: string, key: string): Promise<void> {
++	assertLiteralApiKey(provider, key);
++	const cipher = await freshRequiredCipher();
++	let db: Database | undefined;
++	try {
++		// Existing physical store only. SQLite may perform normal WAL
++		// bookkeeping, but this path never initializes or salvages a database.
++		const stat = await fs.lstat(dbPath).catch(() => failSchema());
++		if (
++			!stat.isFile() ||
++			stat.isSymbolicLink() ||
++			stat.nlink !== 1 ||
++			(process.platform !== "win32" && (stat.mode & 0o077) !== 0)
++		) {
++			failSchema();
++		}
++		const shim = ensureSqliteLockShim();
++		if (process.platform === "linux" && !shim) failSchema();
++		db = new Database(dbPath, { readwrite: true, create: false, strict: true });
++		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
++		db.run("PRAGMA trusted_schema = OFF");
++		const connection = db;
++		const plaintext = JSON.stringify({ key });
++		// The only credential-bearing SQL parameters below are authenticated
++		// ciphertext and a salt. In-memory round-trip before any write.
++		const sealed = cipher.seal(plaintext);
++		if (!sealed.salt || !sealed.data || cipher.open(sealed) !== plaintext) {
++			throw new RequiredEncryptedImportError("vault");
++		}
++		connection
++			.transaction(() => {
++				const beforeRevision = validateSchema(connection);
++				// Metadata-only inspection: never load other accounts' plaintext.
++				if (
++					connection
++						.query(
++							"SELECT 1 FROM auth_credentials WHERE salt IS NULL OR typeof(salt) != 'text' OR salt = '' LIMIT 1",
++						)
++						.get() !== null
++				) {
++					throw new RequiredEncryptedImportError("plaintext");
++				}
++				// Preserve unrelated providers and OAuth rows, and do not purge
++				// disabled history. Only one existing active sealed API key may
++				// be replaced; missing key is an insertion.
++				const old = connection
++					.query<ApiKeyRow, [string]>(
++						"SELECT id, data, salt, disabled_cause FROM auth_credentials WHERE provider = ? AND credential_type = 'api_key'",
++					)
++					.all(provider);
++				if (old.length > 1 || (old.length === 1 && (old[0].disabled_cause !== null || !old[0].salt))) {
++					throw new RequiredEncryptedImportError("ambiguous");
++				}
++				let id: number;
++				if (old.length === 1) {
++					const existing = old[0];
++					try {
++						const previous = JSON.parse(cipher.open({ data: existing.data, salt: existing.salt! })) as {
++							key?: unknown;
++						};
++						if (typeof previous.key !== "string") throw new Error("Unrecognized API key row");
++					} catch {
++						throw new RequiredEncryptedImportError("ambiguous");
++					}
++					id = existing.id;
++					const update = connection
++						.query(
++							"UPDATE auth_credentials SET data = ?, salt = ?, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ? AND provider = ? AND credential_type = 'api_key' AND disabled_cause IS NULL",
++						)
++						.run(sealed.data, sealed.salt, id, provider);
++					if (update.changes !== 1) throw new RequiredEncryptedImportError("write");
++				} else {
++					const row = connection
++						.query<{ id: number }, [string, string, string]>(
++							"INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key) VALUES (?, 'api_key', ?, ?, NULL) RETURNING id",
++						)
++						.get(provider, sealed.data, sealed.salt);
++					if (!row || !Number.isSafeInteger(row.id)) throw new RequiredEncryptedImportError("write");
++					id = row.id;
++				}
++				const row = connection
++					.query<ApiKeyRow, [number, string]>(
++						"SELECT id, data, salt, disabled_cause FROM auth_credentials WHERE id = ? AND provider = ? AND credential_type = 'api_key'",
++					)
++					.get(id, provider);
++				if (
++					!row ||
++					row.disabled_cause !== null ||
++					row.salt !== sealed.salt ||
++					row.data !== sealed.data ||
++					cipher.open({ data: row.data, salt: sealed.salt }) !== plaintext ||
++					validateSchema(connection) !== beforeRevision + 1
++				) {
++					throw new RequiredEncryptedImportError("write");
++				}
++			})
++			.immediate();
++	} catch (error) {
++		if (error instanceof RequiredEncryptedImportError) throw error;
++		// Never include a raw exception, parameter, JSON input, provider,
++		// SQLite path, or cause in diagnostics for this path.
++		throw new RequiredEncryptedImportError("write");
++	} finally {
++		try {
++			db?.close();
++		} catch {
++			throw new RequiredEncryptedImportError("write");
++		}
++	}
++}
++
++interface DirectoryIdentity {
++	dev: number;
++	ino: number;
++	birthtimeMs: number;
++}
++type FreshDirectory = { full: string; parent: string; identity?: DirectoryIdentity };
++const directoryIdentity = (stat: DirectoryIdentity): DirectoryIdentity => ({
++	dev: stat.dev,
++	ino: stat.ino,
++	birthtimeMs: stat.birthtimeMs,
++});
++const sameIdentity = (a: DirectoryIdentity | undefined, b: DirectoryIdentity | undefined): boolean =>
++	a === undefined || b === undefined ? a === b : a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
++
++function comparable(input: string): string {
++	const resolved = path.resolve(input);
++	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
++}
++async function lstatMaybe(file: string) {
++	try {
++		return await fs.lstat(file);
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
++		throw error;
++	}
++}
++
++/** Agent folder only, no legacy settings/migration data/DB sidecars/redirected XDG path. */
++async function freshDirectory(agentDir: string, dbPath: string): Promise<FreshDirectory> {
++	if (!path.isAbsolute(agentDir) || !path.isAbsolute(dbPath)) throw new RequiredEncryptedImportError("fresh");
++	const full = path.resolve(agentDir);
++	const parent = path.dirname(full);
++	if (parent === full || comparable(dbPath) !== comparable(path.join(full, "agent.db")))
++		throw new RequiredEncryptedImportError("fresh");
++	try {
++		// Require an existing real, canonical parent. Do not recursively
++		// create or resolve an ambiguous ancestral profile/config path.
++		const parentStat = await fs.lstat(parent);
++		if (
++			!parentStat.isDirectory() ||
++			parentStat.isSymbolicLink() ||
++			comparable(await fs.realpath(parent)) !== comparable(parent)
++		)
++			throw new RequiredEncryptedImportError("fresh");
++		const stat = await lstatMaybe(full);
++		if (!stat) return { full, parent };
++		if (
++			!stat.isDirectory() ||
++			stat.isSymbolicLink() ||
++			comparable(await fs.realpath(full)) !== comparable(full) ||
++			(process.platform !== "win32" && (stat.mode & 0o077) !== 0) ||
++			(await fs.readdir(full)).length !== 0
++		)
++			throw new RequiredEncryptedImportError("fresh");
++		return { full, parent, identity: directoryIdentity(stat) };
++	} catch {
++		throw new RequiredEncryptedImportError("fresh");
++	}
++}
++
++async function removeOwnedEmptyDirectory(directory: string, identity: DirectoryIdentity): Promise<void> {
++	try {
++		const stat = await fs.lstat(directory);
++		if (stat.isDirectory() && !stat.isSymbolicLink() && sameIdentity(directoryIdentity(stat), identity)) {
++			// rmdir is nonrecursive; never remove another process's files.
++			await fs.rmdir(directory);
++		}
++	} catch {
++		/* A nonempty or changed directory belongs to its current owner. */
++	}
++}
++
++/**
++ * Initialize a *fresh dedicated local profile's database* using a verified
++ * EXISTING master key only. No global vault creation, deletion or mutation:
++ * the upstream shared slot has no atomic create-if-absent/rollback protocol.
++ *
++ * Build an independently reserved private empty DB, initialize the official
++ * v9 schema on that DB only, close/checkpoint it, and publish the SQLite
++ * file with an atomic no-clobber hard link. Refuse aliases, nonempty/legacy
++ * directories, redirected DB paths and concurrent destination creation.
++ */
++export async function bootstrapFreshEncryptedDatabase(agentDir: string, dbPath: string): Promise<void> {
++	const initial = await freshDirectory(agentDir, dbPath);
++	const cipher = await freshRequiredCipher();
++	let staging: string | undefined;
++	let stagingIdentity: DirectoryIdentity | undefined;
++	let createdDirectory: DirectoryIdentity | undefined;
++	let published = false;
++	try {
++		const checked = await freshDirectory(agentDir, dbPath);
++		if (!sameIdentity(checked.identity, initial.identity)) throw new RequiredEncryptedImportError("fresh");
++		if (process.platform === "linux" && !ensureSqliteLockShim()) failSchema();
++		staging = await fs.mkdtemp(path.join(initial.parent, ".omp-strict-bootstrap-"));
++		stagingIdentity = directoryIdentity(await fs.lstat(staging));
++		const stagedDb = path.join(staging, "agent.db");
++		const reserved = await fs.open(stagedDb, "wx", 0o600);
++		await reserved.close();
++		const db = new Database(stagedDb, { readwrite: true, create: false, strict: true });
++		let store: SqliteAuthCredentialStore | undefined;
++		try {
++			if (db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get() !== null) failSchema();
++			// Constructor on a newly reserved empty DB only: none of the
++			// ordinary open() salvage or legacy migration paths can run.
++			store = new SqliteAuthCredentialStore(db, { cipher, encrypt: true });
++			if (validateSchema(db) !== 0 || db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() !== null)
++				failSchema();
++		} finally {
++			if (store) store.close();
++			else db.close();
++		}
++		// Publish a complete standalone database, never its WAL sidecars.
++		const check = new Database(stagedDb, { readwrite: true, create: false, strict: true });
++		try {
++			if (
++				validateSchema(check) !== 0 ||
++				check.query("SELECT 1 FROM auth_credentials LIMIT 1").get() !== null ||
++				check.query<{ quick_check: string }, []>("PRAGMA quick_check(1)").get()?.quick_check !== "ok"
++			)
++				failSchema();
++			const checkpoint = check.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
++			if (checkpoint?.busy !== 0) failSchema();
++			if (check.query<{ journal_mode: string }, []>("PRAGMA journal_mode=DELETE").get()?.journal_mode !== "delete")
++				failSchema();
++		} finally {
++			check.close();
++		}
++		for (const suffix of ["-wal", "-shm", "-journal"]) if (await lstatMaybe(stagedDb + suffix)) failSchema();
++		const file = await fs.open(stagedDb, "r+");
++		try {
++			await file.sync();
++		} finally {
++			await file.close();
++		}
++
++		// A keyring prompt/rekey may have taken place during initialization.
++		// No DB has appeared at the selected profile while awaiting it.
++		try {
++			const fresh = await loadRequiredCredentialCipher();
++			if (fresh.open(cipher.seal(MASTER_CHECK)) !== MASTER_CHECK) throw new Error("Master key changed");
++		} catch {
++			throw new RequiredEncryptedImportError("vault");
++		}
++		const beforePublish = await freshDirectory(agentDir, dbPath);
++		if (!sameIdentity(beforePublish.identity, initial.identity)) throw new RequiredEncryptedImportError("fresh");
++		if (!beforePublish.identity) {
++			// Exclusive mkdir. If another process got here first, do not
++			// adopt its directory, write anything or remove it.
++			await fs.mkdir(initial.full, { mode: 0o700 });
++			createdDirectory = directoryIdentity(await fs.lstat(initial.full));
++		}
++		const ready = await freshDirectory(agentDir, dbPath);
++		if (!sameIdentity(ready.identity, createdDirectory ?? initial.identity))
++			throw new RequiredEncryptedImportError("fresh");
++		const stagedStat = await fs.lstat(stagedDb);
++		// link is atomic and EEXIST on a preexisting destination (including
++		// symlink or concurrent SQLite creation). Never rename over a DB.
++		await fs.link(stagedDb, dbPath);
++		published = true;
++		await fs.unlink(stagedDb);
++		const finalStat = await fs.lstat(dbPath);
++		if (
++			!finalStat.isFile() ||
++			finalStat.isSymbolicLink() ||
++			finalStat.nlink !== 1 ||
++			!sameIdentity(directoryIdentity(stagedStat), directoryIdentity(finalStat))
++		)
++			throw new RequiredEncryptedImportError("bootstrap");
++	} catch (error) {
++		if (error instanceof RequiredEncryptedImportError) throw error;
++		throw new RequiredEncryptedImportError("bootstrap");
++	} finally {
++		if (staging && stagingIdentity) {
++			try {
++				const stat = await fs.lstat(staging);
++				if (stat.isDirectory() && !stat.isSymbolicLink() && sameIdentity(directoryIdentity(stat), stagingIdentity))
++					await fs.rm(staging, { recursive: true, force: true });
++			} catch {
++				/* leave ambiguous staging alone; never remove other data */
++			}
++		}
++		if (createdDirectory && !published) await removeOwnedEmptyDirectory(initial.full, createdDirectory);
++	}
++}
+diff --git a/packages/ai/test/required-encrypted-bootstrap.test.ts b/packages/ai/test/required-encrypted-bootstrap.test.ts
+new file mode 100644
+index 0000000..962a986
+--- /dev/null
++++ b/packages/ai/test/required-encrypted-bootstrap.test.ts
+@@ -0,0 +1,116 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
++import { Database } from "bun:sqlite";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
++import {
++	bootstrapFreshEncryptedDatabase,
++	importApiKeyRequireEncryption,
++} from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
++import { ensureSqliteLockShim } from "@oh-my-pi/pi-utils";
++
++const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(91));
++const changedCipher = new vault.CredentialCipher(new Uint8Array(32).fill(92));
++const KEY = "fake-bootstrap-import-key-1c78";
++describe("fresh encrypted-ready database bootstrap", () => {
++	let parent: string;
++	let profile: string;
++	let dbPath: string;
++	beforeEach(() => {
++		ensureSqliteLockShim();
++		parent = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fresh-bootstrap-fake-"));
++		profile = path.join(parent, "fresh");
++		dbPath = path.join(profile, "agent.db");
++	});
++	afterEach(() => {
++		vi.restoreAllMocks();
++		fs.rmSync(parent, { recursive: true, force: true });
++	});
++	function assertEmptyV9() {
++		using db = new Database(dbPath, { readonly: true });
++		expect(db.query("SELECT version FROM auth_schema_version WHERE id=1").get()).toEqual({ version: 9 });
++		expect(db.query("SELECT count(*) AS count FROM auth_credentials").get()).toEqual({ count: 0 });
++		expect(db.query("PRAGMA quick_check(1)").get()).toEqual({ quick_check: "ok" });
++	}
++	it("no-vault failure creates no directory or database and never writes vault", async () => {
++		const write = vi
++			.spyOn(vault, "storeCredentialMasterKey")
++			.mockRejectedValue(new Error("test cannot write real key"));
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("unavailable or changed");
++		expect(write).not.toHaveBeenCalled();
++		expect(fs.readdirSync(parent)).toEqual([]);
++	});
++	it("fresh profile publishes empty initialized v9 with existing key, then strict import works", async () => {
++		const write = vi.spyOn(vault, "storeCredentialMasterKey").mockRejectedValue(new Error("unexpected vault write"));
++		const read = vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await bootstrapFreshEncryptedDatabase(profile, dbPath);
++		expect(read.mock.calls).toHaveLength(3);
++		expect(write).not.toHaveBeenCalled();
++		expect(fs.readdirSync(parent)).toEqual(["fresh"]);
++		expect(fs.readdirSync(profile)).toEqual(["agent.db"]);
++		const stat = fs.lstatSync(dbPath);
++		expect(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1).toBe(true);
++		if (process.platform !== "win32") expect(stat.mode & 0o077).toBe(0);
++		assertEmptyV9();
++		await importApiKeyRequireEncryption(dbPath, "fake-provider", KEY);
++		using db = new Database(dbPath, { readonly: true });
++		const row = db.query<{ data: string; salt: string }, []>("SELECT data,salt FROM auth_credentials").get();
++		expect(!!row && JSON.parse(cipher.open(row)).key === KEY).toBe(true);
++		for (const file of fs.readdirSync(profile).filter(name => name.startsWith("agent.db")))
++			expect(fs.readFileSync(path.join(profile, file)).includes(Buffer.from(KEY))).toBe(false);
++	});
++	it("existing truly empty dedicated directory is accepted, existing data and redirected path rejected without vault read", async () => {
++		fs.mkdirSync(profile, { mode: 0o700 });
++		const mock = vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		const marker = path.join(profile, "auth.json");
++		fs.writeFileSync(marker, "fake-legacy-do-not-read-or-migrate");
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("fresh");
++		expect(mock).not.toHaveBeenCalled();
++		expect(fs.readFileSync(marker, "utf8")).toBe("fake-legacy-do-not-read-or-migrate");
++		fs.unlinkSync(marker);
++		await expect(bootstrapFreshEncryptedDatabase(profile, path.join(parent, "redirected.db"))).rejects.toThrow(
++			"fresh",
++		);
++		expect(mock).not.toHaveBeenCalled();
++		await bootstrapFreshEncryptedDatabase(profile, dbPath);
++		assertEmptyV9();
++		const before = fs.readFileSync(dbPath);
++		const calls = mock.mock.calls.length;
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("fresh");
++		expect(mock.mock.calls).toHaveLength(calls);
++		expect(fs.readFileSync(dbPath).equals(before)).toBe(true);
++	});
++	it("changed vault during staging leaves no DB or new directory", async () => {
++		vi.spyOn(vault, "loadRequiredCredentialCipher")
++			.mockResolvedValueOnce(cipher)
++			.mockResolvedValueOnce(cipher)
++			.mockResolvedValueOnce(changedCipher);
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("unavailable or changed");
++		expect(fs.readdirSync(parent)).toEqual([]);
++	});
++	it("concurrent destination creator is preserved and no staging files survive", async () => {
++		const original = "fake-concurrent-existing-db-bytes";
++		vi.spyOn(vault, "loadRequiredCredentialCipher")
++			.mockResolvedValueOnce(cipher)
++			.mockResolvedValueOnce(cipher)
++			.mockImplementationOnce(async () => {
++				fs.mkdirSync(profile, { mode: 0o700 });
++				fs.writeFileSync(dbPath, original);
++				return cipher;
++			});
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("fresh");
++		expect(fs.readFileSync(dbPath, "utf8")).toBe(original);
++		expect(fs.readdirSync(parent)).toEqual(["fresh"]);
++	});
++	it("linked profile is rejected before any vault lookup", async () => {
++		const target = path.join(parent, "outside");
++		fs.mkdirSync(target, { mode: 0o700 });
++		fs.writeFileSync(path.join(target, "auth.json"), "fake-unrelated");
++		fs.symlinkSync(target, profile, process.platform === "win32" ? "junction" : "dir");
++		const mock = vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await expect(bootstrapFreshEncryptedDatabase(profile, dbPath)).rejects.toThrow("fresh");
++		expect(mock).not.toHaveBeenCalled();
++		expect(fs.readFileSync(path.join(target, "auth.json"), "utf8")).toBe("fake-unrelated");
++	});
++});
+diff --git a/packages/ai/test/required-encrypted-import.test.ts b/packages/ai/test/required-encrypted-import.test.ts
+new file mode 100644
+index 0000000..2fee643
+--- /dev/null
++++ b/packages/ai/test/required-encrypted-import.test.ts
+@@ -0,0 +1,213 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
++import { Database } from "bun:sqlite";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
++import { importApiKeyRequireEncryption } from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
++import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
++import { ensureSqliteLockShim } from "@oh-my-pi/pi-utils";
++
++const NEW_KEY = "not-a-real-api-key-strict-marker-8ce51";
++const OLD_KEY = "not-a-real-old-key-39091";
++const OTHER_KEY = "not-a-real-other-key-61a3";
++const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(37));
++const otherCipher = new vault.CredentialCipher(new Uint8Array(32).fill(38));
++
++describe("required encryption local API key import", () => {
++	let directory: string;
++	let dbPath: string;
++	beforeEach(() => {
++		ensureSqliteLockShim();
++		directory = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fake-required-encryption-"));
++		dbPath = path.join(directory, "agent.db");
++	});
++	afterEach(() => {
++		vi.restoreAllMocks();
++		fs.rmSync(directory, { recursive: true, force: true });
++	});
++	function initialize() {
++		const store = new SqliteAuthCredentialStore(new Database(dbPath), { cipher, encrypt: true });
++		if (process.platform !== "win32") fs.chmodSync(dbPath, 0o600);
++		return store;
++	}
++	function rawRows() {
++		using db = new Database(dbPath, { readonly: true });
++		return db
++			.query<
++				{
++					id: number;
++					provider: string;
++					credential_type: string;
++					data: string;
++					salt: string | null;
++					disabled_cause: string | null;
++					identity_key: string | null;
++					created_at: number;
++					updated_at: number;
++				},
++				[]
++			>("SELECT * FROM auth_credentials ORDER BY id")
++			.all();
++	}
++	function assertAbsentFromFiles(marker: string) {
++		for (const name of fs.readdirSync(directory)) {
++			const file = path.join(directory, name);
++			if (!fs.lstatSync(file).isFile()) continue;
++			expect(fs.readFileSync(file).includes(Buffer.from(marker))).toBe(false);
++		}
++	}
++	it("test process cannot reach real OS vault and refusal leaves no database", async () => {
++		// The production fresh loader refuses test processes, even if the
++		// legacy loader happens to have a cached cipher.
++		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow(
++			"Existing OS-vault master key unavailable",
++		);
++		expect(fs.readdirSync(directory)).toEqual([]);
++	});
++	it("strict fresh-read helper refuses missing, malformed and failing vault without echo", async () => {
++		for (const reader of [
++			async () => null,
++			async () => NEW_KEY,
++			async () => `${Buffer.from(new Uint8Array(32).fill(1)).toString("base64")} \n`,
++			async () => {
++				throw new Error(NEW_KEY);
++			},
++		]) {
++			try {
++				await vault.requiredCipherFromVaultRead(reader);
++				throw new Error("unexpectedly accepted");
++			} catch (error) {
++				expect(String(error)).toContain("could not be verified");
++				expect(String(error)).not.toContain(NEW_KEY);
++			}
++		}
++		const fakeMaster = Buffer.from(new Uint8Array(32).fill(22)).toString("base64");
++		const loaded = await vault.requiredCipherFromVaultRead(async () => fakeMaster);
++		expect(loaded.open(loaded.seal(NEW_KEY))).toBe(NEW_KEY);
++	});
++	it("vault unavailable on existing DB preserves bytes and unrelated rows", async () => {
++		const store = initialize();
++		await store.saveApiKey("other-provider", OTHER_KEY);
++		store.close();
++		const rows = rawRows();
++		const before = fs.readFileSync(dbPath);
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockRejectedValue(new Error(NEW_KEY));
++		try {
++			await importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY);
++			throw new Error("unexpectedly accepted");
++		} catch (error) {
++			expect(String(error)).toContain("unavailable or changed");
++			expect(String(error)).not.toContain(NEW_KEY);
++		}
++		expect(rawRows()).toEqual(rows);
++		expect(fs.readFileSync(dbPath).equals(before)).toBe(true);
++		assertAbsentFromFiles(NEW_KEY);
++	});
++	it("master key changes between fresh reads are rejected before DB open", async () => {
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValueOnce(cipher).mockResolvedValueOnce(otherCipher);
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow(
++			"unavailable or changed",
++		);
++		expect(fs.readdirSync(directory)).toEqual([]);
++	});
++	it("successful strict insert and sealed replacement leave other raw rows intact and no plaintext in DB or WAL", async () => {
++		const store = initialize();
++		await store.saveApiKey("other-provider", OTHER_KEY);
++		await store.upsertAuthCredential("fake-provider", {
++			type: "oauth",
++			access: "fake-oauth-access",
++			refresh: "fake-oauth-refresh",
++			expires: 1900000000000,
++			accountId: "fake-account",
++		});
++		store.close();
++		// Keep another connection alive so SQLite really retains its WAL.
++		using peer = new Database(dbPath);
++		peer.run("PRAGMA journal_mode = WAL");
++		peer.run("BEGIN");
++		peer.query("SELECT count(*) FROM auth_credentials").get();
++		const unrelatedBefore = rawRows();
++		const mock = vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await importApiKeyRequireEncryption(dbPath, "fake-provider", OLD_KEY);
++		expect(mock.mock.calls).toHaveLength(2);
++		const first = rawRows().find(row => row.provider === "fake-provider" && row.credential_type === "api_key")!;
++		expect(first.salt).toBeTruthy();
++		expect(first.data).not.toContain(OLD_KEY);
++		expect(JSON.parse(cipher.open({ data: first.data, salt: first.salt! }))).toEqual({ key: OLD_KEY });
++		await importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY);
++		const after = rawRows();
++		const row = after.find(r => r.provider === "fake-provider" && r.credential_type === "api_key")!;
++		expect(row.id).toBe(first.id);
++		expect(row.salt).not.toBe(first.salt);
++		expect(JSON.parse(cipher.open({ data: row.data, salt: row.salt! }))).toEqual({ key: NEW_KEY });
++		expect(after.filter(r => !(r.provider === "fake-provider" && r.credential_type === "api_key"))).toEqual(
++			unrelatedBefore,
++		);
++		expect(after).toHaveLength(3);
++		expect(fs.existsSync(`${dbPath}-wal`)).toBe(true);
++		assertAbsentFromFiles(NEW_KEY);
++		assertAbsentFromFiles(OLD_KEY);
++		peer.run("ROLLBACK");
++	});
++	it("mock vault success does not create a missing DB or migrate old schema", async () => {
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow();
++		expect(fs.existsSync(dbPath)).toBe(false);
++		const store = initialize();
++		await store.saveApiKey("other-provider", OTHER_KEY);
++		store.close();
++		using db = new Database(dbPath);
++		db.run("UPDATE auth_schema_version SET version = 8");
++		const before = rawRows();
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow("v9");
++		expect(db.query("SELECT version FROM auth_schema_version WHERE id=1").get()).toEqual({ version: 8 });
++		expect(rawRows()).toEqual(before);
++		assertAbsentFromFiles(NEW_KEY);
++	});
++	it("unsealed accounts and inaccessible target accounts are not migrated", async () => {
++		const store = initialize();
++		await store.saveApiKey("fake-provider", OLD_KEY);
++		store.close();
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(otherCipher);
++		const original = rawRows();
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow("unreadable");
++		expect(rawRows()).toEqual(original);
++		using db = new Database(dbPath);
++		db.run("UPDATE auth_credentials SET salt = NULL, data = ? WHERE provider = ?", [
++			JSON.stringify({ key: OTHER_KEY }),
++			"fake-provider",
++		]);
++		const unsealed = rawRows();
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow("unsealed");
++		expect(rawRows()).toEqual(unsealed);
++		assertAbsentFromFiles(NEW_KEY);
++	});
++	it("disabled target key is not revived or purged", async () => {
++		const store = initialize();
++		await store.saveApiKey("fake-provider", OLD_KEY);
++		store.close();
++		using db = new Database(dbPath);
++		db.run("UPDATE auth_credentials SET disabled_cause = 'fixture disabled' WHERE provider = 'fake-provider'");
++		const original = rawRows();
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow("disabled");
++		expect(rawRows()).toEqual(original);
++		assertAbsentFromFiles(NEW_KEY);
++	});
++	it("unexpected credential trigger rejects before SQL credential write", async () => {
++		const store = initialize();
++		await store.saveApiKey("other-provider", OTHER_KEY);
++		store.close();
++		using db = new Database(dbPath);
++		db.run(
++			"CREATE TRIGGER custom_mutation AFTER INSERT ON auth_credentials BEGIN DELETE FROM auth_credentials WHERE provider = 'other-provider'; END;",
++		);
++		const before = rawRows();
++		vi.spyOn(vault, "loadRequiredCredentialCipher").mockResolvedValue(cipher);
++		await expect(importApiKeyRequireEncryption(dbPath, "fake-provider", NEW_KEY)).rejects.toThrow("v9");
++		expect(rawRows()).toEqual(before);
++		assertAbsentFromFiles(NEW_KEY);
++	});
++});
+diff --git a/packages/coding-agent/src/commands/auth.ts b/packages/coding-agent/src/commands/auth.ts
+index acb2b42..60a8b0c 100644
+--- a/packages/coding-agent/src/commands/auth.ts
++++ b/packages/coding-agent/src/commands/auth.ts
+@@ -21,10 +21,17 @@ import {
+ 	SqliteAuthCredentialStore,
+ } from "@oh-my-pi/pi-ai";
+ import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
++import { assertRequiredEncryptionLocal } from "@oh-my-pi/pi-ai/auth-broker/discover";
++import {
++	assertLiteralApiKey,
++	bootstrapFreshEncryptedDatabase,
++	importApiKeyRequireEncryption,
++	RequiredEncryptedImportError,
++} from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
+ import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+-import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
++import { getAgentDbPath, getAgentDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+ import chalk from "@oh-my-pi/pi-utils/chalk";
+-import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
++import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
+ import { authHelp as commandHelp } from "../cli/command-help";
+ import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
+ 
+@@ -214,14 +221,73 @@ async function runKey(value: string | undefined): Promise<void> {
+ 	}
+ }
+ 
++/** Strict import only: a bounded document with exactly one literal API key. */
++export function parseRequiredApiKeyImport(text: string): { provider: string; key: string } {
++	try {
++		const value: unknown = JSON.parse(text);
++		if (
++			!isRecord(value) ||
++			value.version !== AUTH_EXPORT_VERSION ||
++			Object.keys(value).length !== 2 ||
++			!Array.isArray(value.credentials) ||
++			value.credentials.length !== 1
++		) {
++			throw new RequiredEncryptedImportError("input");
++		}
++		const entry: unknown = value.credentials[0];
++		if (
++			!isRecord(entry) ||
++			Object.keys(entry).length !== 2 ||
++			!isRecord(entry.credential) ||
++			Object.keys(entry.credential).length !== 2 ||
++			entry.credential.type !== "api_key"
++		) {
++			throw new RequiredEncryptedImportError("input");
++		}
++		assertLiteralApiKey(entry.provider, entry.credential.key);
++		return { provider: entry.provider as string, key: entry.credential.key };
++	} catch {
++		// JSON.parse's error may quote part of the actual secret.
++		throw new RequiredEncryptedImportError("input");
++	}
++}
++
++async function runRequiredApiKeyImport(): Promise<void> {
++	try {
++		await assertRequiredEncryptionLocal();
++		const max = 16_384;
++		const chunks: Uint8Array[] = [];
++		let size = 0;
++		for await (const chunk of Bun.stdin.stream()) {
++			size += chunk.byteLength;
++			if (size > max) throw new RequiredEncryptedImportError("input");
++			chunks.push(chunk);
++		}
++		let text: string;
++		try {
++			text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
++		} catch {
++			throw new RequiredEncryptedImportError("input");
++		}
++		const { provider, key } = parseRequiredApiKeyImport(text);
++		await importApiKeyRequireEncryption(getAgentDbPath(), provider, key);
++		process.stderr.write("Encrypted API key imported; no credential migration was performed.\n");
++	} catch (error) {
++		process.stderr.write(
++			`error: ${error instanceof RequiredEncryptedImportError ? error.message : "Strict encrypted import refused."}\n`,
++		);
++		process.exitCode = 1;
++	}
++}
++
+ export default class Auth extends Command {
+ 	static description = commandHelp.description;
+ 
+ 	static args = {
+ 		action: Args.string({
+-			description: "export, import, or key",
++			description: "export, import, key, or explicitly encrypted bootstrap",
+ 			required: true,
+-			options: ["export", "import", "key"],
++			options: ["export", "import", "key", "bootstrap"],
+ 		}),
+ 		file: Args.string({
+ 			description:
+@@ -230,6 +296,13 @@ export default class Auth extends Command {
+ 		}),
+ 	};
+ 
++	static flags = {
++		"require-encryption": Flags.boolean({
++			description:
++				"Strict local API-key import from stdin or fresh database bootstrap; no migration or plaintext fallback",
++		}),
++	};
++
+ 	static examples = [
+ 		"# Write every stored credential to a file (keep it secret)\n  omp auth export > credentials.json",
+ 		"# Merge them into this machine's credential store\n  omp auth import credentials.json",
+@@ -239,8 +312,41 @@ export default class Auth extends Command {
+ 	];
+ 
+ 	async run(): Promise<void> {
+-		const { args, argv } = await this.parse(Auth);
++		const { args, argv, flags } = await this.parse(Auth);
+ 		const action = args.action;
++		if (action === "bootstrap") {
++			if (!flags["require-encryption"] || args.file !== undefined || argv.length !== 1) {
++				process.stderr.write(
++					"error: use omp auth bootstrap --require-encryption for a fresh local profile (existing verified vault key required).\n",
++				);
++				process.exitCode = 1;
++				return;
++			}
++			try {
++				await assertRequiredEncryptionLocal();
++				await bootstrapFreshEncryptedDatabase(getAgentDir(), getAgentDbPath());
++				process.stderr.write(
++					"Fresh empty encrypted-ready credential database initialized; no vault key was changed.\n",
++				);
++			} catch (error) {
++				process.stderr.write(
++					`error: ${error instanceof RequiredEncryptedImportError ? error.message : "Strict profile initialization refused."}\n`,
++				);
++				process.exitCode = 1;
++			}
++			return;
++		}
++		if (flags["require-encryption"]) {
++			if (action !== "import" || args.file !== "-" || argv.length > 2) {
++				process.stderr.write(
++					"error: strict mode requires omp auth import --require-encryption - (one local API key via stdin).\n",
++				);
++				process.exitCode = 1;
++				return;
++			}
++			await runRequiredApiKeyImport();
++			return;
++		}
+ 		if (action === "export" && argv.length > 1) {
+ 			throw new CliUsageError(`Unexpected argument "${argv[1]}". Usage: omp auth export`);
+ 		}
+diff --git a/packages/coding-agent/test/auth-required-encrypted-import.test.ts b/packages/coding-agent/test/auth-required-encrypted-import.test.ts
+new file mode 100644
+index 0000000..5762f60
+--- /dev/null
++++ b/packages/coding-agent/test/auth-required-encrypted-import.test.ts
+@@ -0,0 +1,150 @@
++import { expect, it } from "bun:test";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { Database } from "bun:sqlite";
++import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
++import { assertRequiredEncryptionLocal } from "@oh-my-pi/pi-ai/auth-broker/discover";
++import { parseRequiredApiKeyImport } from "@oh-my-pi/pi-coding-agent/commands/auth";
++
++const KEY = "not-a-real-command-api-key-5a62fb";
++const document = JSON.stringify({
++	version: 1,
++	credentials: [{ provider: "fake-provider", credential: { type: "api_key", key: KEY } }],
++});
++it("strict document accepts a single literal and refuses OAuth, commands and malformed secret input", () => {
++	expect(parseRequiredApiKeyImport(document)).toEqual({ provider: "fake-provider", key: KEY });
++	for (const value of [
++		`{"bad":"${KEY}`,
++		JSON.stringify({
++			version: 1,
++			credentials: [{ provider: "fake-provider", credential: { type: "oauth", access: KEY } }],
++		}),
++		JSON.stringify({ version: 1, credentials: [{ provider: KEY, credential: { type: "api_key", key: KEY } }] }),
++		JSON.stringify({
++			version: 1,
++			credentials: [{ provider: "fake", credential: { type: "api_key", key: "!touch fake-file" } }],
++		}),
++		JSON.stringify({
++			version: 1,
++			credentials: [{ provider: "fake", credential: { type: "api_key", key: KEY, source: "login" } }],
++		}),
++	]) {
++		try {
++			parseRequiredApiKeyImport(value);
++			throw new Error("unexpectedly accepted");
++		} catch (error) {
++			expect(String(error)).toContain("Expected one literal");
++			expect(String(error)).not.toContain(KEY);
++		}
++	}
++});
++it("strict configuration rejects raw broker commands without execution or token file access", async () => {
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fake-strict-policy-"));
++	try {
++		const marker = path.join(dir, "command-executed");
++		fs.writeFileSync(
++			path.join(dir, "config.yml"),
++			`auth:\n  broker:\n    url: "!touch ${marker}"\n    token: "${KEY}"\n`,
++		);
++		await expect(assertRequiredEncryptionLocal(dir)).rejects.toThrow("without a broker");
++		expect(fs.existsSync(marker)).toBe(false);
++	} finally {
++		fs.rmSync(dir, { recursive: true, force: true });
++	}
++});
++it("actual auth command in a fresh test process refuses no-vault stdin with no plaintext, no output echo and no other changes", async () => {
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fake-strict-cli-"));
++	try {
++		const agent = path.join(dir, "agent");
++		fs.mkdirSync(agent);
++		const dbPath = path.join(agent, "agent.db");
++		const store = new SqliteAuthCredentialStore(new Database(dbPath));
++		if (process.platform !== "win32") fs.chmodSync(dbPath, 0o600);
++		await store.saveApiKey("other-provider", "fake-existing-unrelated-key");
++		store.close();
++		const before = fs.readFileSync(dbPath);
++		// Execute the same Command subclass and argument parser as omp's
++		// registered auth subcommand. TEST_PROCESS is enforced in child.
++		const code = `import Auth from "@oh-my-pi/pi-coding-agent/commands/auth"; await new Auth(["import","--require-encryption","-"],{bin:"omp",version:"19.9.2",commands:new Map()}).run();`;
++		const child = Bun.spawn({
++			cmd: [process.execPath, "--no-env-file", "-e", code],
++			cwd: path.resolve(import.meta.dir, "../../.."),
++			env: {
++				PATH: process.env.PATH ?? "",
++				HOME: dir,
++				USERPROFILE: dir,
++				TMPDIR: dir,
++				TEMP: dir,
++				TMP: dir,
++				XDG_CONFIG_HOME: dir,
++				XDG_DATA_HOME: dir,
++				XDG_CACHE_HOME: dir,
++				PI_CODING_AGENT_DIR: agent,
++				NODE_ENV: "test",
++				BUN_ENV: "test",
++				CI: "1",
++			},
++			stdin: new TextEncoder().encode(document),
++			stdout: "pipe",
++			stderr: "pipe",
++		});
++		const [codeNumber, stdout, stderr] = await Promise.all([
++			child.exited,
++			new Response(child.stdout).text(),
++			new Response(child.stderr).text(),
++		]);
++		expect(codeNumber).toBe(1);
++		expect(stderr).toContain("Existing OS-vault master key unavailable");
++		expect(stdout).not.toContain(KEY);
++		expect(stderr).not.toContain(KEY);
++		expect(fs.readFileSync(dbPath).equals(before)).toBe(true);
++		for (const file of fs.readdirSync(agent)) {
++			const target = path.join(agent, file);
++			if (fs.lstatSync(target).isFile()) expect(fs.readFileSync(target).includes(Buffer.from(KEY))).toBe(false);
++		}
++	} finally {
++		fs.rmSync(dir, { recursive: true, force: true });
++	}
++});
++
++it("actual explicit bootstrap CLI with no verified existing vault key creates no fresh profile or DB", async () => {
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-fake-bootstrap-cli-"));
++	try {
++		const agent = path.join(dir, "fresh-profile");
++		const code = `import Auth from "@oh-my-pi/pi-coding-agent/commands/auth"; await new Auth(["bootstrap","--require-encryption"],{bin:"omp",version:"19.9.2",commands:new Map()}).run();`;
++		const child = Bun.spawn({
++			cmd: [process.execPath, "--no-env-file", "-e", code],
++			cwd: path.resolve(import.meta.dir, "../../.."),
++			env: {
++				PATH: process.env.PATH ?? "",
++				HOME: dir,
++				USERPROFILE: dir,
++				TMPDIR: dir,
++				TEMP: dir,
++				TMP: dir,
++				XDG_CONFIG_HOME: dir,
++				XDG_DATA_HOME: dir,
++				XDG_CACHE_HOME: dir,
++				PI_CODING_AGENT_DIR: agent,
++				NODE_ENV: "test",
++				BUN_ENV: "test",
++				CI: "1",
++			},
++			stdin: "ignore",
++			stdout: "pipe",
++			stderr: "pipe",
++		});
++		const [exit, stdout, stderr] = await Promise.all([
++			child.exited,
++			new Response(child.stdout).text(),
++			new Response(child.stderr).text(),
++		]);
++		expect(exit).toBe(1);
++		expect(stderr).toContain("Existing OS-vault master key unavailable");
++		expect(stdout).not.toContain("initialized");
++		expect(fs.existsSync(agent)).toBe(false);
++	} finally {
++		fs.rmSync(dir, { recursive: true, force: true });
++	}
++});
