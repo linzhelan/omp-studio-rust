@@ -583,11 +583,15 @@ impl Studio {
         }
         if let Some(record) = &settings.last_result {
             let current = settings.current_result(&watch_build()).is_some();
-            let color = match record.outcome.kind {
-                OutcomeKind::Newer => BLUE,
-                OutcomeKind::Same => GREEN,
-                OutcomeKind::Failed => RED,
-                _ => DIM,
+            let color = if !current {
+                DIM
+            } else {
+                match record.outcome.kind {
+                    OutcomeKind::Newer => BLUE,
+                    OutcomeKind::Same => GREEN,
+                    OutcomeKind::Failed => RED,
+                    _ => DIM,
+                }
             };
             let mut result = col()
                 .gap_2()
@@ -596,9 +600,13 @@ impl Studio {
                 .border_color(rgb(LINE))
                 .p_3()
                 .child(
-                    text(record.outcome.kind.label())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(color)),
+                    text(if current {
+                        record.outcome.kind.label()
+                    } else {
+                        "历史检测结果（已失效）"
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color)),
                 )
                 .child(hint(format!(
                     "{} · {}",
@@ -606,9 +614,10 @@ impl Studio {
                     record.attempt.channel.label()
                 )));
             if !current {
-                result = result.child(hint(
-                    "此记录对应另一检测渠道或本机构建，不作为当前升级判断。",
-                ));
+                result = result.child(hint(format!(
+                    "上次结果：{}。此记录对应另一检测渠道或本机构建，不作为当前升级判断。",
+                    record.outcome.kind.label(),
+                )));
             }
             if let Some(tag) = record.outcome.tag.as_ref() {
                 result = result.child(text(tag).text_size(px(13.)));

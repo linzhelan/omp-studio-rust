@@ -69,7 +69,7 @@ impl OutcomeKind {
             Self::Newer => "发现可确认的较新发布",
             Self::Same => "本机与已检查发布一致",
             Self::Older => "本机版本较新或已包含该发布",
-            Self::Different => "发布不同，无法确认升级关系",
+            Self::Different => "无法确认发布与本机的升级关系",
             Self::Unavailable => "未发现可比较的公开发行",
             Self::Failed => "版本检测失败",
             Self::Cancelled => "版本检测已取消",
