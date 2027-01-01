@@ -313,6 +313,11 @@ pub fn restore(images: &mut Vec<InlineImage>, budget: &mut Budget) -> usize {
 // small immutable sanitized bodies, so unchanged visible messages don't
 // reparse the Markdown AST on every update. This never resolves an image URL.
 pub fn safe_markdown(source: &str) -> String {
+    // The same GFM parser requires literal ![ or < for image/HTML nodes.
+    // Most replies contain neither: avoid a second full parse on caret redraws.
+    if !source.contains("![") && !source.contains('<') {
+        return source.to_owned();
+    }
     const CACHE_BYTES: usize = 2 * 1024 * 1024;
     const CACHE_ITEMS: usize = 128;
     const CACHE_INPUT: usize = 32 * 1024;

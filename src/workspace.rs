@@ -15,7 +15,7 @@ const HIT_LIMIT: usize = 150;
 const SCAN_LIMIT: usize = 100_000;
 const SEARCH_BYTE_BUDGET: u64 = 128 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct FileList {
     pub paths: Vec<PathBuf>,
     pub directories: HashSet<PathBuf>,

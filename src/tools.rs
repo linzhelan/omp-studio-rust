@@ -23,7 +23,7 @@ impl Studio {
             return;
         }
         let project = self.project.clone();
-        self.job(
+        self.job_if_changed(
             move || {
                 let results = requests
                     .into_iter()
@@ -40,13 +40,16 @@ impl Studio {
             },
             |s, (project, results)| {
                 if s.project != project {
-                    return;
+                    return false;
                 }
+                let mut changed = false;
                 for (request, result) in results {
-                    s.file_tree.complete(request, result);
+                    changed |= s.file_tree.complete(request, result);
                 }
-                s.file_dir = s.file_tree.closest_open(&s.file_dir);
-                s.advance_tree_reveal();
+                let selected = s.file_tree.closest_open(&s.file_dir);
+                changed |= selected != s.file_dir;
+                s.file_dir = selected;
+                changed | s.advance_tree_reveal()
             },
         );
     }
@@ -138,16 +141,20 @@ impl Studio {
         self.file_reveal = Some(path);
         self.advance_tree_reveal();
     }
-    fn advance_tree_reveal(&mut self) {
+    fn advance_tree_reveal(&mut self) -> bool {
         let Some(target) = self.file_reveal.clone() else {
-            return;
+            return false;
         };
         match self.file_tree.reveal(&target) {
-            file_tree::Reveal::Request(request) => self.read_tree_requests(vec![request]),
-            file_tree::Reveal::Waiting => {}
+            file_tree::Reveal::Request(request) => {
+                self.read_tree_requests(vec![request]);
+                true
+            }
+            file_tree::Reveal::Waiting => false,
             file_tree::Reveal::Done(path) => {
                 self.file_reveal = None;
                 self.file_dir = path;
+                true
             }
         }
     }
@@ -862,7 +869,7 @@ impl Studio {
         self.workspace_watch_generation = self.workspace_watch_generation.wrapping_add(1);
         let generation = self.workspace_watch_generation;
         self.workspace_watch_busy = true;
-        self.job(
+        self.job_if_changed(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     watchers
@@ -875,12 +882,13 @@ impl Studio {
             },
             |s, (project, generation, result)| {
                 if s.project != project || s.workspace_watch_generation != generation {
-                    return;
+                    return false;
                 }
                 s.workspace_watch_busy = false;
                 let Ok(states) = result else {
-                    return;
+                    return false;
                 };
+                let mut changed = false;
                 for state in states {
                     let current = if s.doc.as_ref().is_some_and(|doc| doc.path == state.path) {
                         s.doc_watch.as_mut()
@@ -890,9 +898,11 @@ impl Studio {
                     if let Some(current) = current
                         && current.revision == state.revision
                     {
+                        changed |= current.state != state.state;
                         *current = state;
                     }
                 }
+                changed
             },
         );
     }

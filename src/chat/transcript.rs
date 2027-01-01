@@ -4,6 +4,8 @@ use std::ops::Range;
 
 pub const PAGE_SIZE: usize = 40;
 pub const PREVIEW_BYTES: usize = 24 * 1024;
+// Also cap layout work for newline-heavy Markdown, not only its UTF-8 bytes.
+const PREVIEW_LINES: usize = 96;
 const FOLLOW_DISTANCE: f32 = 48.;
 const POSITION_EPSILON: f32 = 1.;
 
@@ -30,6 +32,7 @@ pub struct Pager {
     fixed: Option<Range<usize>>,
     rendered: Option<Range<usize>>,
     position: Option<Position>,
+    last_correction: Option<Position>,
     follow: bool,
 }
 impl Default for Pager {
@@ -38,6 +41,7 @@ impl Default for Pager {
             fixed: None,
             rendered: None,
             position: None,
+            last_correction: None,
             follow: true,
         }
     }
@@ -67,6 +71,23 @@ impl Pager {
             false
         };
         self.follow
+    }
+    /// One correction per distinct layout position. A request which has not
+    /// been applied yet must not keep invalidating an idle window. A changed
+    /// layout (e.g. a streamed block or decoded image) is still followed.
+    pub fn take_follow_correction(&mut self, position: Position) -> bool {
+        if !self.should_follow(position) || position.at_bottom() {
+            self.last_correction = None;
+            return false;
+        }
+        if self
+            .last_correction
+            .is_some_and(|previous| position.same(previous))
+        {
+            return false;
+        }
+        self.last_correction = Some(position);
+        true
     }
     pub fn range(&mut self, total: usize, position: Position) -> Range<usize> {
         let follow = self.should_follow(position);
@@ -188,24 +209,31 @@ impl SearchIndex {
     }
 }
 
+pub fn needs_preview(text: &str) -> bool {
+    preview(text, false).1 || live_preview(text, false).1
+}
 pub fn preview(text: &str, full: bool) -> (&str, bool) {
-    if full || text.len() <= PREVIEW_BYTES {
-        (text, false)
-    } else {
-        (&text[..text.floor_char_boundary(PREVIEW_BYTES)], true)
+    if full {
+        return (text, false);
     }
+    let byte_end = text.floor_char_boundary(text.len().min(PREVIEW_BYTES));
+    let end = text[..byte_end]
+        .match_indices('\n')
+        .nth(PREVIEW_LINES - 1)
+        .map_or(byte_end, |(i, _)| i + 1);
+    (&text[..end], end < text.len())
 }
 pub fn live_preview(text: &str, full: bool) -> (&str, bool) {
-    if full || text.len() <= PREVIEW_BYTES {
-        (text, false)
-    } else {
-        (
-            &text[text.ceil_char_boundary(text.len() - PREVIEW_BYTES)..],
-            true,
-        )
+    if full {
+        return (text, false);
     }
+    let byte_start = text.ceil_char_boundary(text.len().saturating_sub(PREVIEW_BYTES));
+    let start = text[byte_start..]
+        .rmatch_indices('\n')
+        .nth(PREVIEW_LINES - 1)
+        .map_or(byte_start, |(i, _)| byte_start + i + 1);
+    (&text[start..], start > 0)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +356,52 @@ mod tests {
         assert_eq!(widened, total + 1);
     }
 
+    #[test]
+    fn newline_heavy_short_bytes_get_bounded_head_and_live_tail() {
+        let source = (0..240).map(|i| format!("第{i}行🚀\n")).collect::<String>();
+        assert!(source.len() < PREVIEW_BYTES);
+        assert!(needs_preview(&source));
+        let (head, truncated) = preview(&source, false);
+        assert!(truncated && head.lines().count() <= PREVIEW_LINES && source.starts_with(head));
+        let (tail, truncated) = live_preview(&source, false);
+        assert!(truncated && tail.lines().count() <= PREVIEW_LINES && source.ends_with(tail));
+        assert!(tail.contains("第239行🚀"));
+        assert_eq!(preview(&source, true), (&source[..], false));
+        assert_eq!(live_preview(&source, true), (&source[..], false));
+    }
+    #[test]
+    fn correction_never_repeats_for_identical_unapplied_position() {
+        let mut pager = Pager::default();
+        pager.range(100, bottom());
+        let grown = Position {
+            offset: 500.,
+            maximum: 900.,
+        };
+        assert!(pager.take_follow_correction(grown));
+        for _ in 0..20 {
+            assert!(!pager.take_follow_correction(grown));
+        }
+        assert!(pager.take_follow_correction(Position {
+            offset: 500.,
+            maximum: 1200.
+        }));
+        assert!(!pager.take_follow_correction(Position {
+            offset: 100.,
+            maximum: 1200.
+        }));
+        assert!(!pager.take_follow_correction(Position {
+            offset: 100.,
+            maximum: 1400.
+        }));
+        assert!(!pager.take_follow_correction(Position {
+            offset: 1400.,
+            maximum: 1400.
+        }));
+        assert!(pager.take_follow_correction(Position {
+            offset: 1400.,
+            maximum: 1600.
+        }));
+    }
     #[test]
     fn previews_preserve_unicode_and_full_original() {
         let source = "你好🚀".repeat(PREVIEW_BYTES);
