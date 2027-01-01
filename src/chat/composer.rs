@@ -149,6 +149,7 @@ impl Studio {
         self.chat_panel = Some(ChatPanel::References);
         self.show_picker = false;
         self.reference_search.reset();
+        self.reference_search.inline_token = Some((id.to_owned(), expected.clone()));
         self.set("attached", query.clone(), w, cx);
         self.schedule_reference_search(cx);
         self.focus_field("attached", w, cx);
@@ -271,15 +272,16 @@ impl Studio {
         w: &mut Window,
         cx: &mut C,
     ) -> Result<bool> {
+        let Some((id, token)) = self.reference_search.inline_token.clone() else {
+            return Ok(false);
+        };
+        let i = self.session.context("当前会话已改变")?;
+        self.composer_session(i, &id)?;
         let field = self.fields["prompt"].clone();
-        if let Some(token) =
-            current(&field, cx).filter(|c| matches!(c.trigger, Trigger::Mention { .. }))
-        {
-            replace(&field, &token, &reference.token, w, cx)?;
-            self.keep_draft(cx);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        // If the draft or caret moved while the async search was open, do not
+        // silently replace whichever @ token happens to be at the new caret.
+        replace(&field, &token, &reference.token, w, cx)?;
+        self.keep_draft(cx);
+        Ok(true)
     }
 }

@@ -223,7 +223,10 @@ pub(crate) fn agent_token(id: &str) -> Option<String> {
     // Native all/peers are reserved; numeric hosts may address another PID.
     if id.is_empty()
         || id.len() > 128
-        || matches!(id, "." | ".." | "all" | "peers")
+        || matches!(
+            id.to_ascii_lowercase().as_str(),
+            "." | ".." | "all" | "peers"
+        )
         || id.bytes().all(|b| b.is_ascii_digit())
         || !id
             .bytes()

@@ -32,6 +32,7 @@ pub struct ReferenceSearch {
     loading: bool,
     result: references::SearchResult,
     error: String,
+    inline_token: Option<(String, completion::Context)>,
 }
 impl ReferenceSearch {
     fn reset(&mut self) {
@@ -41,6 +42,7 @@ impl ReferenceSearch {
         self.loading = false;
         self.result = references::SearchResult::default();
         self.error.clear();
+        self.inline_token = None;
         // A previous worker may still be running; its generation is invalidated.
     }
 }
