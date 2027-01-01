@@ -4,6 +4,10 @@
 
 ![原生 GPUI 工作台实机截图（Linux 测试桌面）](docs/workbench.png)
 
+## 首个 Windows 预览安全提示
+
+OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。当前首个预览的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥，待默认仅本地读取的修复版发布。请勿将不可信项目、服务或凭据配置交给工具权限会话。新版修复将明确区分本地配置与主动联网查询。
+
 ## Windows 快速开始
 
 1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
