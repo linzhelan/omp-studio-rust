@@ -2184,7 +2184,7 @@ impl Studio {
         let (i, id) = self
             .settings_panel
             .mcp_restart_pending
-            .take()
+            .clone()
             .context("请先确认会话重开")?;
         ensure!(self.session == Some(i), "当前会话已改变，请重新选择");
         let session = self.store.sessions.get(i).context("会话不存在")?;
@@ -2216,11 +2216,18 @@ impl Studio {
             "当前 OMP 未确认完全空闲；请先刷新会话能力并结束任务、请求和队列"
         );
         self.keep_draft(cx);
+        // save() only reports a completed asynchronous write's failure. Do
+        // not treat a queued write as durable, and do not block the UI thread.
         ensure!(!self.save(), "历史保存失败，未关闭会话");
+        ensure!(
+            self.save_thread.is_none() && !self.dirty,
+            "正在保存历史与草稿；保存完成后请再次确认重开，原会话仍然运行"
+        );
         self.agents
             .get_mut(&i)
             .context("会话已断开")?
             .begin_graceful_restart()?;
+        self.settings_panel.mcp_restart_pending = None;
         self.settings_panel.mcp_restart = Some(McpRestart {
             index: i,
             id,
