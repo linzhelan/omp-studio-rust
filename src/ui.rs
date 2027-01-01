@@ -1175,7 +1175,7 @@ impl Studio {
                 row()
                     .child(
                         group()
-                            .child(tab(cx, "文件", !changes, |s, _, cx| {
+                            .child(tab(cx, "文件", !changes, |s, _, _| {
                                 s.store.layout.right_changes = false;
                                 s.preview_generation = s.preview_generation.wrapping_add(1);
                                 s.right_preview = None;
@@ -1192,7 +1192,7 @@ impl Studio {
                     )
                     .child(spacer())
                     .child(
-                        click(cx, "right-refresh", |s, _, cx| {
+                        click(cx, "right-refresh", |s, _, _| {
                             if s.store.layout.right_changes {
                                 s.refresh_git();
                             } else {

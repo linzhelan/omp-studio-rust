@@ -548,7 +548,9 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_PATCH, prepare, sensitive_path, validate_patch, validate_raw, verify};
+    use crate::{rpc, settings};
+    use std::{path::Path, process::Stdio, sync::atomic::AtomicBool};
     fn git(root: &Path, args: &[&str]) {
         let status = rpc::command("git")
             .current_dir(root)

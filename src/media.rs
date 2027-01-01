@@ -558,8 +558,14 @@ pub fn strip<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Budget, DecodeState, InlineImage, MAX_MESSAGE_IMAGES, collect, collect_reusing, restore,
+        safe_markdown,
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::Value;
     use serde_json::json;
+    use std::{io::Cursor, sync::Arc, time::Duration};
     fn png_block() -> Value {
         let mut png = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(9, 7)
