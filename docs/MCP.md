@@ -57,10 +57,14 @@ MCP 页面将“当前会话能力”“原生配置”和“独立连接测试�
 
 1. 从会话菜单主动点击「连接 OMP（准备分支）」建立运行时连接，不发送模型提示。进入设置中的 MCP 页面。初始顶层工具为 0，显式点击「刷新会话能力（只读）」后真实显示 `mcp__fixture_echo` 和 `/fixture:hello`。刷新没有增加 MCP 服务启动次数。
 2. 点击「应用配置：重开整会话 Runtime」，阅读明确提示并点击确认。旧 OMP PID 88 已退出且不再存在，随后新 PID 227 以同一 UUID `36b7631c-ebe3-40db-96d4-982d608fcd54` 启动。界面显示原进程已正常退出，并再次取得工具与 prompt 元数据。
-3. 持久化 Studio 会话保留相同 UUID、草稿 `Draft stays intact` 与 0 Token 使用；本地 fixture 的意外方法/工具调用标记未出现。MCP 服务启动计数仍为 3，因此这里只验证 **整个 OMP 会话重开**，不声称底层单服务物理重启或共享 daemon 状态。实际 pinned OMP idle `get_state` 验证 `isSettled=true`、`hasPendingAsyncWork=false`、`isStreaming=false`、`isCompacting=false`；更新后的 Rust Agent 重开测试也通过。这份 GUI 验收对应严格空闲 guard 的综合 debug 构建，后续异步保存等待 guard 与 Windows 实机仍需要另行复测。
+3. 持久化 Studio 会话保留相同 UUID、草稿 `Draft stays intact` 与 0 Token 使用；本地 fixture 的意外方法/工具调用标记未出现。MCP 服务启动计数仍为 3，因此这里只验证 **整个 OMP 会话重开**，不声称底层单服务物理重启或共享 daemon 状态。实际 pinned OMP idle `get_state` 验证 `isSettled=true`、`hasPendingAsyncWork=false`、`isStreaming=false`、`isCompacting=false`；更新后的 Rust Agent 重开测试也通过。这份 GUI 验收对应严格空闲 guard 的综合 debug 构建，Windows 实机仍需要另行复测。
 
 ![真实 MCP 能力刷新](screenshots/phase5-mcp-inventory.png)
 
 ![整会话重开确认](screenshots/phase5-mcp-confirm.png)
 
 ![同一会话重开后的真实能力](screenshots/phase5-mcp-reopened.png)
+
+### 最终 0.1.3 保存保护正常流程复测
+
+使用最终综合 debug 二进制（SHA-256 `eb68c35b5e6966ded350030e244de4c69aab33f8741c9f69c286112aae719076`）及新隔离测试目录，打开重开确认卡后返回会话，将草稿由 `Before save guard` 实际键入替换为 `Edited draft must persist before restart`。以 5 ms 间隔检查持久化文件及旧进程，确认 3.339 秒时文件已含新草稿，旧 OMP PID 98 仍在运行。返回 MCP 页面再确认重开，旧 PID 98 消失，新 PID 247 使用同一会话 UUID `04b1a0fc-75ca-4a2b-95cd-5ac6d14d81a8`；持久化草稿正确、0 Token、未触发意外工具或服务方法。此次验证了新增保存保护的正常流程及实际先保存后重开顺序，但未命中异步保存尚未完成的瞬态提示，不声称已覆盖该竞态分支。
