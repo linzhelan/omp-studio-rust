@@ -81,6 +81,12 @@ try {
         }
         if ($windowObserved) {
             Write-Host 'WINDOW_SMOKE: native Windows application window observed.'
+            try {
+                . (Join-Path $PSScriptRoot 'windows-ui-smoke.ps1')
+                Invoke-StudioWindowLayoutSmoke $gui (Join-Path $root 'windows-ui-smoke')
+            } catch {
+                Write-Warning "WINDOW_LAYOUT: hosted native resize incomplete: $($_.Exception.Message)"
+            }
             if ($gui.CloseMainWindow() -and $gui.WaitForExit(10000) -and $gui.ExitCode -eq 0) {
                 Write-Host 'WINDOW_SMOKE: native window closed normally.'
             } else {

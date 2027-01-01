@@ -63,6 +63,12 @@ jobs:
       - name: Verify ZIP contents and MSI install/uninstall
         shell: pwsh
         run: ./scripts/verify-windows-package.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OMP-Studio-Windows-UI-smoke
+          path: windows-ui-smoke/
+          if-no-files-found: ignore
       - name: Verify real upgrade from pinned previous preview
         if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
         shell: pwsh
