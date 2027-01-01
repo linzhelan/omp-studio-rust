@@ -122,8 +122,12 @@ pub struct McpRow {
 }
 #[derive(Clone, Debug)]
 pub struct SkillRow {
+    /// Folder identity used for moves, receipts and backups (not the native command name).
     pub name: String,
+    pub command_name: String,
     pub description: String,
+    pub frontmatter_enabled: bool,
+    pub validation_error: Option<String>,
     pub file: PathBuf,
     pub source: String,
     pub native: Option<Scope>,
@@ -1224,6 +1228,62 @@ fn skill_dir(row: &SkillRow, agent: &Path, project: &Path) -> Result<PathBuf> {
     ensure!(dir.is_dir(), "技能目录已不存在");
     Ok(dir.to_path_buf())
 }
+/// Native OMP v19.9.2 discovery reads YAML frontmatter; missing description
+/// skips a native skill, and its actual name may differ from the folder name.
+/// Keep directory identity separate from discovery metadata and never evaluate
+/// any instructions or scripts while parsing these bounded local files.
+struct SkillMetadata {
+    command_name: String,
+    description: String,
+    enabled: bool,
+}
+fn skill_metadata(content: &str, folder: &str) -> Result<SkillMetadata> {
+    let mut lines = content.trim_start_matches('\u{feff}').lines();
+    ensure!(
+        lines.next().is_some_and(|line| line.trim() == "---"),
+        "原生技能缺少 YAML frontmatter"
+    );
+    let mut yaml = String::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    ensure!(closed, "SKILL.md frontmatter 未闭合");
+    let front: V = serde_yaml::from_str(&yaml).context("SKILL.md frontmatter 格式错误")?;
+    ensure!(front.is_object(), "SKILL.md frontmatter 必须为对象");
+    let command_name = front
+        .get("name")
+        .and_then(V::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(folder);
+    ensure!(
+        !command_name.contains(['/', '\\']) && !command_name.chars().any(char::is_control),
+        "原生技能名包含非法路径分隔符或控制字符"
+    );
+    let description = front
+        .get("description")
+        .and_then(V::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .context("原生 OMP 技能需要非空 description")?;
+    Ok(SkillMetadata {
+        command_name: command_name.to_owned(),
+        description: description.chars().take(350).collect(),
+        enabled: front["enabled"] != false,
+    })
+}
+fn validate_native_skill(file: &Path, folder: &str) -> Result<SkillMetadata> {
+    skill_update::safe_metadata(file, false)?;
+    let content = String::from_utf8(bytes(file, MAX_CONFIG)?.context("SKILL.md 不存在")?)
+        .context("SKILL.md 不是 UTF-8")?;
+    skill_metadata(&content, folder)
+}
 fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Result<Vec<SkillRow>> {
     let root = skill_root(agent, project, scope, enabled, false)?;
     if !root.is_dir() {
@@ -1245,17 +1305,25 @@ fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Res
             continue;
         }
         if let Ok(Some(content)) = bytes(&file, MAX_CONFIG) {
-            let description = String::from_utf8_lossy(&content)
-                .lines()
-                .find_map(|line| line.trim_start().strip_prefix("description:"))
-                .map(str::trim)
-                .unwrap_or_default()
-                .chars()
-                .take(350)
-                .collect();
+            let metadata = String::from_utf8(content)
+                .context("SKILL.md 不是 UTF-8")
+                .and_then(|text| skill_metadata(&text, &name));
+            let (command_name, description, frontmatter_enabled, validation_error) = match metadata
+            {
+                Ok(meta) => (meta.command_name, meta.description, meta.enabled, None),
+                Err(error) => (
+                    name.clone(),
+                    String::new(),
+                    false,
+                    Some(format!("{error:#}")),
+                ),
+            };
             rows.push(SkillRow {
                 name: name.clone(),
+                command_name,
                 description,
+                frontmatter_enabled,
+                validation_error,
                 file,
                 source: scope.label().into(),
                 native: Some(scope),
@@ -1347,6 +1415,7 @@ pub fn install_skill(
     let _ = bytes(&source_path.join("SKILL.md"), MAX_CONFIG)?.context("目录根缺少 SKILL.md")?;
     let staging = temp.path().join("skill");
     copy_skill(&source_path, &staging, &mut 0, &mut 0)?;
+    validate_native_skill(&staging.join("SKILL.md"), name)?;
     let receipt = if let Some(checkout) = github {
         Some(skill_update::new_receipt(
             agent, project, scope, name, &checkout, &staging,
@@ -1375,6 +1444,13 @@ pub fn install_skill(
 }
 pub fn toggle_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
     let source = skill_dir(row, agent, project)?;
+    if !row.enabled {
+        let metadata = validate_native_skill(&source.join("SKILL.md"), &row.name)?;
+        ensure!(
+            metadata.enabled,
+            "SKILL.md frontmatter 已设置 enabled: false，请编辑确认后再启用目录"
+        );
+    }
     let root = skill_root(
         agent,
         project,
@@ -1399,7 +1475,8 @@ pub fn uninstall_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<(
     )?;
     Ok(())
 }
-pub fn skill_preview(row: SkillRow) -> Result<SkillPreview> {
+pub fn skill_preview(agent: &Path, project: &Path, row: SkillRow) -> Result<SkillPreview> {
+    skill_dir(&row, agent, project)?;
     skill_update::safe_metadata(&row.file, false)?;
     let original = String::from_utf8(bytes(&row.file, MAX_CONFIG)?.context("技能文件已不存在")?)
         .context("技能文件不是 UTF-8")?;
@@ -1421,6 +1498,7 @@ pub fn save_skill(
         bytes(&preview.row.file, MAX_CONFIG)?.as_deref() == Some(preview.original.as_bytes()),
         "技能文件已被其他程序修改，请重新预览"
     );
+    skill_metadata(&content, &preview.row.name)?;
     data::atomic(&preview.row.file, content.as_bytes())
 }
 
@@ -1656,6 +1734,63 @@ mod tests {
         assert!(!mcp_rows(&agent, &project, Scope::Project).unwrap()[0].enabled);
     }
     #[test]
+    fn native_skill_metadata_follows_directory_alias_and_description_requirements() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let src = d.path().join("source");
+        fs::create_dir(&src).unwrap();
+        let file = src.join("SKILL.md");
+        fs::write(&file,"---\nname: actual-command\ndescription: >\n  folded description\n  more text\n---\nBody\n").unwrap();
+        install_skill(
+            &agent,
+            Path::new(""),
+            Scope::User,
+            src.to_str().unwrap(),
+            "installed-folder",
+        )
+        .unwrap();
+        let mut rows = scan_skills(&agent, Path::new(""), Scope::User, false).unwrap();
+        let row = rows.remove(0);
+        assert_eq!(row.name, "installed-folder");
+        assert_eq!(row.command_name, "actual-command");
+        assert!(row.description.contains("folded description more text"));
+        let preview = skill_preview(&agent, Path::new(""), row.clone()).unwrap();
+        assert!(
+            save_skill(
+                &agent,
+                Path::new(""),
+                preview.clone(),
+                "invalid without description".into()
+            )
+            .is_err()
+        );
+        save_skill(
+            &agent,
+            Path::new(""),
+            preview,
+            "---\ndescription: valid\nenabled: false\n---\nBody\n".into(),
+        )
+        .unwrap();
+        let row = scan_skills(&agent, Path::new(""), Scope::User, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.command_name, "installed-folder");
+        assert!(!row.frontmatter_enabled);
+        assert!(toggle_skill(&agent, Path::new(""), &row).is_err());
+        fs::write(&file, "---\nname: missing-description\n---\nBody\n").unwrap();
+        assert!(
+            install_skill(
+                &agent,
+                Path::new(""),
+                Scope::User,
+                src.to_str().unwrap(),
+                "invalid-skill"
+            )
+            .is_err()
+        );
+        assert!(!agent.join(".studio-disabled-skills/invalid-skill").exists());
+    }
+    #[test]
     fn local_skills_install_disabled_toggle_restore() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("source");
@@ -1701,7 +1836,7 @@ mod tests {
         let row = scan_skills(&agent, Path::new(""), Scope::User, true)
             .unwrap()
             .remove(0);
-        let preview = skill_preview(row.clone()).unwrap();
+        let preview = skill_preview(&agent, Path::new(""), row.clone()).unwrap();
         fs::write(&row.file, "external edit").unwrap();
         assert!(save_skill(&agent, Path::new(""), preview, "new".into()).is_err());
         uninstall_skill(&agent, Path::new(""), &row).unwrap();

@@ -1,7 +1,9 @@
-//! Deliberately user-initiated checks and data-only downloads.
+//! Optional metadata-only Studio release detection, plus explicitly user-initiated
+//! release verification and data-only downloads.
 use super::*;
 #[path = "update_release.rs"]
 mod release;
+use crate::update_watch::{self, Attempt, BuildIdentity, Channel, Outcome, OutcomeKind};
 use release::{Asset, Release, Target};
 use std::sync::{
     Arc,
@@ -49,9 +51,26 @@ impl Drop for RevealTask {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+struct WatchTask {
+    attempt: Attempt,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for WatchTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+#[derive(Default)]
+struct WatchController {
+    /// A durable attempt reservation is saved before any HTTP starts.
+    queued: Option<Attempt>,
+    active: Option<WatchTask>,
+    closing: bool,
+}
 #[derive(Default)]
 pub(super) struct Panel {
     channel: Target,
+    watch: WatchController,
     studio: CheckState,
     runtime: CheckState,
     download: Option<DownloadTask>,
@@ -72,6 +91,15 @@ impl Panel {
             }
         }
         false
+    }
+    fn watch_busy(&self) -> bool {
+        self.watch.queued.is_some() || self.watch.active.is_some()
+    }
+    fn release_busy(&self) -> bool {
+        matches!(self.studio, CheckState::Checking(_))
+            || matches!(self.runtime, CheckState::Checking(_))
+            || self.download.is_some()
+            || self.reveal.is_some()
     }
     fn state(&self, target: Target) -> &CheckState {
         if target == Target::RuntimeStable {
@@ -110,8 +138,182 @@ fn version_status(
         _ => "无法确定当前与最新发布的版本关系",
     }
 }
+fn watch_build() -> BuildIdentity {
+    BuildIdentity::new(env!("CARGO_PKG_VERSION"), release::build_sha())
+}
+fn watch_time(timestamp: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "时间无效".into())
+}
+impl Studio {
+    pub(crate) fn open_update_settings(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        self.settings_panel.section = Section::About;
+        self.go(Settings, w, cx)
+    }
+    pub(crate) fn has_new_update(&self) -> bool {
+        self.store.update_watch.enabled && self.store.update_watch.new_version(&watch_build())
+    }
+    fn set_watch_enabled(&mut self, enabled: bool) -> Result<()> {
+        ensure!(self.save_enabled, "本地设置只读，无法保存自动检测偏好");
+        if self.store.update_watch.enabled == enabled {
+            return Ok(());
+        }
+        self.store.update_watch.enabled = enabled;
+        if !enabled {
+            self.cancel_update_watch("自动检测已关闭；取消尚未完成的版本检查。");
+        }
+        self.dirty = true;
+        self.save();
+        Ok(())
+    }
+    fn set_watch_channel(&mut self, channel: Channel) -> Result<()> {
+        ensure!(self.save_enabled, "本地设置只读，无法保存检测渠道");
+        if self.store.update_watch.channel == channel {
+            return Ok(());
+        }
+        self.cancel_update_watch("检测渠道已切换，取消原渠道尚未完成的检查。");
+        self.store.update_watch.channel = channel;
+        self.dirty = true;
+        self.save();
+        Ok(())
+    }
+    fn cancel_update_watch(&mut self, detail: &str) {
+        let watch = &mut self.settings_panel.updates.watch;
+        let attempt = if let Some(queued) = watch.queued.take() {
+            Some(queued)
+        } else if let Some(active) = &watch.active {
+            (!active.cancel.swap(true, Ordering::AcqRel)).then(|| active.attempt.clone())
+        } else {
+            None
+        };
+        if let Some(attempt) = attempt
+            && self.store.update_watch.finish(
+                &attempt,
+                chrono::Utc::now().timestamp(),
+                Outcome::cancelled(detail),
+            )
+        {
+            self.dirty = true;
+        }
+    }
+    /// Called only after the window is permitted to close. Pending reservations
+    /// are cancelled before flushing the store; the worker observes the flag
+    /// between HTTPS reads and will not send another request.
+    pub(crate) fn stop_update_watch_on_close(&mut self) {
+        self.settings_panel.updates.watch.closing = true;
+        self.cancel_update_watch("应用关闭，版本检查已取消。");
+    }
+    fn queue_update_watch(&mut self, automatic: bool, now: i64) -> Result<bool> {
+        ensure!(
+            self.save_enabled,
+            "本地设置只读，无法保存检测记录；仍可手动校验发行"
+        );
+        let panel = &self.settings_panel.updates;
+        ensure!(
+            !panel.watch.closing && !panel.watch_busy() && !panel.release_busy(),
+            "请等待当前版本检查、下载或校验结束"
+        );
+        let Some(attempt) = self
+            .store
+            .update_watch
+            .reserve(now, watch_build(), automatic)
+        else {
+            return Ok(false);
+        };
+        self.settings_panel.updates.watch.queued = Some(attempt);
+        self.dirty = true;
+        // The worker does not begin until this coalesced write (including the
+        // attempt timestamp) completes successfully.
+        self.save();
+        Ok(true)
+    }
+    fn start_watch_worker(&mut self, attempt: Attempt) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_attempt = attempt.clone();
+        self.settings_panel.updates.watch.active = Some(WatchTask {
+            attempt: attempt.clone(),
+            cancel: cancel.clone(),
+        });
+        self.job_if_changed(
+            move || {
+                Ok(std::panic::catch_unwind(|| {
+                    release::watch_metadata(&worker_attempt, &worker_cancel)
+                })
+                .unwrap_or_else(|_| Outcome::failed("版本元数据检查异常终止")))
+            },
+            move |s, outcome| {
+                let watch = &mut s.settings_panel.updates.watch;
+                let matches = watch.active.as_ref().is_some_and(|task| {
+                    task.attempt == attempt && Arc::ptr_eq(&task.cancel, &cancel)
+                });
+                if !matches {
+                    return false;
+                }
+                let was_cancelled = cancel.load(Ordering::Acquire) || watch.closing;
+                watch.active.take();
+                let outcome = if was_cancelled {
+                    Outcome::cancelled("版本检查已取消；不会下载或执行文件。")
+                } else {
+                    outcome
+                };
+                if s.store
+                    .update_watch
+                    .finish(&attempt, chrono::Utc::now().timestamp(), outcome)
+                {
+                    s.dirty = true;
+                    s.save();
+                }
+                true
+            },
+        );
+    }
+    /// The existing maintenance poll supplies the timestamp. No separate timer,
+    /// notification service or detached application remains after Studio exits.
+    pub(crate) fn poll_update_watch(&mut self, now: i64) -> bool {
+        if !self.save_enabled || self.settings_panel.updates.watch.closing {
+            return false;
+        }
+        if let Some(attempt) = self.settings_panel.updates.watch.queued.as_ref() {
+            if (attempt.automatic && !self.store.update_watch.enabled)
+                || attempt.channel != self.store.update_watch.channel
+            {
+                self.cancel_update_watch("设置已改变，检查未启动。");
+                return true;
+            }
+            // Only one small metadata worker, and only after a successful save.
+            // This prevents startup loops even if Studio is closed immediately.
+            if !self.dirty
+                && self.save_thread.is_none()
+                && !self.settings_panel.updates.release_busy()
+                && let Some(reserved) = self.settings_panel.updates.watch.queued.take()
+            {
+                self.start_watch_worker(reserved);
+                return true;
+            }
+            return false;
+        }
+        if self.settings_panel.updates.watch.active.is_some()
+            || self.settings_panel.updates.release_busy()
+            || !self.store.update_watch.due(now)
+        {
+            return false;
+        }
+        self.queue_update_watch(true, now).unwrap_or(false)
+    }
+}
+
 impl Studio {
     fn begin_update_check(&mut self, target: Target) -> Result<()> {
+        ensure!(
+            !self.settings_panel.updates.watch_busy(),
+            "正在检查 Studio 版本元数据；请在关于与更新中等待或取消"
+        );
         let state = self.settings_panel.updates.state_mut(target);
         ensure!(!matches!(state, CheckState::Checking(_)), "正在检查发行");
         let flag = Arc::new(AtomicBool::new(false));
@@ -313,6 +515,138 @@ impl Studio {
         self.info("已请求保存会话草稿与布局。等待后台完成后，再从窗口正常关闭 Studio。");
         Ok(())
     }
+    fn update_watch_card(&self, cx: &C) -> Div {
+        let settings = &self.store.update_watch;
+        let controller = &self.settings_panel.updates.watch;
+        let busy = controller.queued.is_some() || controller.active.is_some();
+        let enabled = settings.enabled;
+        let now = chrono::Utc::now().timestamp();
+        let mut card=card().child(settings_row().child(title("自动检测软件新版本（可选）")).child(spacer())
+            .when(self.has_new_update(),|d|d.child(pill("发现较新发布"))))
+            .child(hint("默认关闭。开启后，仅在 Studio 运行期间，每 24 小时最多执行一次后台检测，查询官方 GitHub 应用发行元数据、预览标签及必要的提交祖先比较。不联系模型、OMP、Skills 或 MCP，不上传会话，不下载发行资产或校验文件，不自动安装或执行。"))
+            .child(settings_row().child(choice(cx,"watch-enabled",if enabled{"后台检测：已开启（点击关闭）"}else{"开启后台版本检测"},enabled,move|s,_,_|s.set_watch_enabled(!enabled))))
+            .child(hint("检测渠道（与下方手动发行校验独立）"))
+            .child(settings_row()
+                .child(choice(cx,"watch-preview","Windows 预览版",settings.channel==Channel::Preview,|s,_,_|s.set_watch_channel(Channel::Preview)))
+                .child(choice(cx,"watch-stable","稳定版",settings.channel==Channel::Stable,|s,_,_|s.set_watch_channel(Channel::Stable))))
+            .child(hint("预览版仅在官方 GitHub 确认发布提交为本机构建后代时提示更新；哈希不同、历史分叉或缺少可比版本均不视为升级。稳定版依据 SemVer 版本号比较。非 Windows 设备可查看元数据，但不代表提供适用的安装包。"));
+        if !self.save_enabled {
+            card = card.child(
+                hint("本地设置不可写，后台检测已暂停；解决数据目录问题后才能保存检测状态。")
+                    .text_color(rgb(RED)),
+            );
+        }
+        if let Some(attempt) = &settings.last_attempt {
+            card = card.child(hint(format!(
+                "上次检查尝试：{} · {} · {}",
+                watch_time(attempt.at),
+                attempt.channel.label(),
+                if attempt.automatic {
+                    "自动"
+                } else {
+                    "手动"
+                }
+            )));
+        } else {
+            card = card.child(hint("尚无版本检测记录。"));
+        }
+        if enabled {
+            let next = match settings.last_attempt.as_ref() {
+                Some(attempt) if now < attempt.at => {
+                    "检测到系统时间早于上次尝试；自动检测暂停，可以手动检查。".into()
+                }
+                Some(attempt) if !settings.due(now) => format!(
+                    "下次自动检测不早于：{}（应用需保持打开）",
+                    watch_time(attempt.at.saturating_add(update_watch::INTERVAL_SECONDS))
+                ),
+                _ => "已到下次检测时间；等待保存完成及更新操作空闲。".into(),
+            };
+            card = card.child(hint(next));
+        } else {
+            card = card.child(hint(
+                "自动检测关闭；以下手动检查可明确发起一次独立的元数据查询。",
+            ));
+        }
+        if controller.queued.is_some() {
+            card = card.child(pill("等待本地检测记录保存成功后发起 HTTPS 请求"));
+        }
+        if let Some(task) = &controller.active {
+            card = card
+                .child(pill(if task.cancel.load(Ordering::Acquire) {
+                    "正在取消版本检测…"
+                } else {
+                    "正在后台读取官方 GitHub 发行元数据…"
+                }))
+                .child(hint(
+                    "取消会阻止后续请求；当前 HTTPS 请求设有 20 秒超时。关闭应用即发送取消信号。",
+                ));
+        }
+        if let Some(record) = &settings.last_result {
+            let current = settings.current_result(&watch_build()).is_some();
+            let color = match record.outcome.kind {
+                OutcomeKind::Newer => BLUE,
+                OutcomeKind::Same => GREEN,
+                OutcomeKind::Failed => RED,
+                _ => DIM,
+            };
+            let mut result = col()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .p_3()
+                .child(
+                    text(record.outcome.kind.label())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(color)),
+                )
+                .child(hint(format!(
+                    "{} · {}",
+                    watch_time(record.completed_at),
+                    record.attempt.channel.label()
+                )));
+            if !current {
+                result = result.child(hint(
+                    "此记录对应另一检测渠道或本机构建，不作为当前升级判断。",
+                ));
+            }
+            if let Some(tag) = record.outcome.tag.as_ref() {
+                result = result.child(text(tag).text_size(px(13.)));
+            }
+            if let Some(published) = record.outcome.published.as_ref().filter(|p| !p.is_empty()) {
+                result = result.child(hint(format!("发行时间：{published}")));
+            }
+            result = result.child(hint(&record.outcome.detail));
+            card = card.child(result);
+        }
+        card.child(
+            settings_row()
+                .when(!busy, |d| {
+                    d.child(btn(
+                        cx,
+                        "立即检查版本（仅元数据）",
+                        I::Redo2,
+                        |s, _, _| {
+                            s.queue_update_watch(false, chrono::Utc::now().timestamp())
+                                .map(|_| ())
+                        },
+                    ))
+                })
+                .when(busy, |d| {
+                    d.child(action(
+                        cx,
+                        "watch-cancel",
+                        "取消版本检测",
+                        |s, _, _| {
+                            s.cancel_update_watch("用户取消版本检查。");
+                            s.save();
+                            Ok(())
+                        },
+                    ))
+                })
+                .child(hint("如需安装，仍须在下方手动检查发行、校验并明确下载。")),
+        )
+    }
     fn update_release_card(&self, cx: &C, target: Target) -> Div {
         let p = &self.settings_panel.updates;
         let state = p.state(target);
@@ -350,7 +684,11 @@ impl Studio {
         );
         d = match state {
             CheckState::Idle => {
-                d.child(hint("尚未检查。仅在点击检查时联系公开的官方 GitHub API。"))
+                d.child(hint(if target==Target::RuntimeStable{
+                    "尚未手动检查 OMP 发行。仅在点击检查时联系官方公开 GitHub API。"
+                }else{
+                    "尚未手动校验应用发行。点击检查后获取发行信息和校验清单；后台检测不会下载任何发行文件。"
+                }))
             }
             CheckState::Checking(task) => d.child(hint(if task.cancel.load(Ordering::Relaxed) {
                 "正在取消；等待当前网络读取返回，之后不再查询。"
@@ -551,6 +889,7 @@ impl Studio {
                 .child(row()
                     .child(tab(cx,"Windows 预览版",p.channel==Target::StudioPreview,|s,_,_|s.settings_panel.updates.channel(Target::StudioPreview)))
                     .child(tab(cx,"稳定版",p.channel==Target::StudioStable,|s,_,_|s.settings_panel.updates.channel(Target::StudioStable)))))
+            .child(self.update_watch_card(cx))
             .child(self.update_release_card(cx,p.channel))
             .child(card().child(section_title("Windows 安装","仅提供 Windows x64 Studio 发行资产，不自动覆盖正在运行的程序。"))
                 .child(hint("ZIP：退出旧 Studio/OMP 后解压到新的目录，从新目录启动，保留旧目录用于恢复。"))

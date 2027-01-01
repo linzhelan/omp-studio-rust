@@ -14,6 +14,7 @@ mod settings;
 mod timeline;
 mod tools;
 mod ui;
+mod update_watch;
 mod workspace;
 
 use anyhow::{Context as _, Result, ensure};
@@ -464,6 +465,7 @@ impl Studio {
                         return false;
                     }
                     studio.keep_draft(cx);
+                    studio.stop_update_watch_on_close();
                     studio.flush_save();
                     true
                 })
@@ -686,6 +688,7 @@ impl Studio {
         if Instant::now() >= self.next_maintenance {
             self.next_maintenance = Instant::now() + Duration::from_secs(1);
             let now = chrono::Local::now().timestamp();
+            redraw |= self.poll_update_watch(now);
             for i in 0..self.store.sessions.len() {
                 if !self.store.sessions[i].deleted
                     && !self.store.sessions[i].archived
@@ -1521,6 +1524,7 @@ impl Studio {
 }
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.stop_update_watch_on_close();
         for i in self.pending_snapshots.keys().copied().collect::<Vec<_>>() {
             self.invalidate_snapshot(i, "应用关闭，任务未确认结束");
         }
@@ -1570,7 +1574,21 @@ fn main() {
         .unwrap();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit()
+                // Linux X11/Wayland window-close callbacks may still own the
+                // platform state. Quit on the next event-loop turn, rather
+                // than re-entering GPUI's LinuxClient RefCell synchronously.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                cx.spawn(async |cx| {
+                    Timer::after(Duration::from_millis(10)).await;
+                    let _ = cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                cx.quit();
             }
         })
         .detach();

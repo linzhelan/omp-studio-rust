@@ -100,6 +100,7 @@ fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub struct Store {
     pub checkpoints: bool,
     pub restore_session_on_startup: bool,
+    pub update_watch: crate::update_watch::Preferences,
     pub projects: Vec<PathBuf>,
     pub sessions: Vec<Session>,
     pub runtime: String,
@@ -123,6 +124,7 @@ impl Default for Store {
         Self {
             checkpoints: true,
             restore_session_on_startup: true,
+            update_watch: crate::update_watch::Preferences::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
             runtime: String::new(),
@@ -894,6 +896,41 @@ mod tests {
         let s = Store::load(p).unwrap();
         assert_eq!(s.projects.len(), 1);
         assert_eq!(s.sessions[0].messages[0].text, "你好");
+    }
+    #[test]
+    fn automatic_update_preference_defaults_off_and_persists_attempt() {
+        use crate::update_watch::{BuildIdentity, Channel, Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        assert!(!store.update_watch.enabled);
+        store.update_watch.enabled = true;
+        store.update_watch.channel = Channel::Stable;
+        let build = BuildIdentity::new("0.1.2", None);
+        let attempt = store
+            .update_watch
+            .reserve(123, build.clone(), true)
+            .unwrap();
+        assert!(
+            store
+                .update_watch
+                .finish(&attempt, 125, Outcome::failed("offline"))
+        );
+        store.save(dir.path()).unwrap();
+        let loaded = Store::load(dir.path()).unwrap();
+        assert!(loaded.update_watch.enabled);
+        assert_eq!(loaded.update_watch.channel, Channel::Stable);
+        assert!(!loaded.update_watch.due(126));
+        assert_eq!(
+            loaded
+                .update_watch
+                .current_result(&build)
+                .unwrap()
+                .outcome
+                .kind,
+            crate::update_watch::OutcomeKind::Failed
+        );
+        let old: Store = serde_json::from_str("{}").unwrap();
+        assert!(!old.update_watch.enabled);
     }
     #[test]
     fn startup_session_preference_persists_without_deleting_history() {
