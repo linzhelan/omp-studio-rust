@@ -2,42 +2,214 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Local;
 use gpui_component::text::TextView;
+use std::io::Read;
+mod approval;
+use approval::{FieldKind, Form, FormOption};
+
+const ATTACHMENT_LIMIT: usize = 680_000;
+const ATTACHMENT_COUNT: usize = 16;
+const PROMPT_WIRE_LIMIT: usize = 999_000;
+
+fn image_mime(path: &Path, data: &[u8]) -> Result<Option<&'static str>> {
+    let mime = match path.extension().and_then(|s| s.to_str()).unwrap_or("")
+        .to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => {
+            ensure!(data.starts_with(&[0xff, 0xd8, 0xff]), "JPEG 图片格式不正确");
+            Some("image/jpeg")
+        }
+        "png" => {
+            ensure!(data.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG 图片格式不正确");
+            Some("image/png")
+        }
+        "webp" => {
+            ensure!(data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP", "WebP 图片格式不正确");
+            Some("image/webp")
+        }
+        _ => None,
+    };
+    Ok(mime)
+}
 fn payload(message: &str, paths: &[PathBuf]) -> Result<V> {
+    payload_mode(message, paths, "followUp")
+}
+fn payload_mode(message: &str, paths: &[PathBuf], mode: &str) -> Result<V> {
+    ensure!(paths.len() <= ATTACHMENT_COUNT, "一次最多添加 {ATTACHMENT_COUNT} 个附件");
+    ensure!(message.len() < PROMPT_WIRE_LIMIT, "消息过长，请拆分后发送");
     let mut text = message.to_owned();
     let mut images = vec![];
-    let mut bytes = 0;
+    let mut used = 0usize;
+    let mut seen = HashSet::new();
     for p in paths {
-        ensure!(p.is_file(), "附件不存在");
-        bytes += p.metadata()?.len();
-        ensure!(bytes < 680000, "附件合计请小于 680 KB");
-        let mime = match p
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-            .as_str()
-        {
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "png" => Some("image/png"),
-            "webp" => Some("image/webp"),
-            _ => None,
-        };
-        if let Some(mime) = mime {
-            images.push(
-                json!({"type":"image","mimeType":mime,"data":STANDARD.encode(std::fs::read(p)?)}),
-            );
+        let path = p.canonicalize().context("附件不存在")?;
+        if !seen.insert(path.clone()) { continue; }
+        ensure!(path.is_file(), "附件必须是普通文件");
+        let file = std::fs::File::open(&path)?;
+        let meta = file.metadata()?;
+        let left = ATTACHMENT_LIMIT.saturating_sub(used);
+        ensure!(meta.is_file() && meta.len() < left as u64, "附件合计请小于 680 KB");
+        // Do not trust a stale metadata size: stop reading even if the file grows.
+        let mut data = Vec::new();
+        file.take(left as u64).read_to_end(&mut data)?;
+        ensure!(data.len() < left, "附件合计请小于 680 KB");
+        used += data.len();
+        if let Some(mime) = image_mime(&path, &data)? {
+            images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(data)}));
         } else {
-            text.push_str(&format!(
-                "\n\n--- {} ---\n{}",
-                name(p),
-                std::fs::read_to_string(p)?
-            ));
+            let content = String::from_utf8(data).context("附件必须是 UTF-8 文本或支持的图片")?;
+            ensure!(!content.contains('\0'), "不支持二进制附件");
+            text.push_str(&format!("\n\n--- {} ---\n{}", name(&path), content));
         }
     }
-    Ok(json!({"type":"prompt","message":text,"images":images,"streamingBehavior":"followUp"}))
+    let v = json!({"type":"prompt","message":text,"images":images,"streamingBehavior":mode});
+    // Check base64 and JSON escaping overhead before opening OMP or recording a snapshot.
+    ensure!(serde_json::to_vec(&v)?.len() < PROMPT_WIRE_LIMIT, "消息与附件编码后的总长度过大，请减少附件");
+    Ok(v)
+}
+
+/// Native OMP file mentions use one quoted token. Never silently alter file names.
+fn project_mention(root: &Path, path: &Path) -> Result<String> {
+    let root = root.canonicalize()?;
+    let path = root.join(path).canonicalize().context("项目文件不存在")?;
+    let relative = path.strip_prefix(&root).context("只能引用项目内的文件")?;
+    ensure!(path.is_file(), "请选择项目内的普通文件");
+    let relative = relative.to_str().context("路径不是 UTF-8")?;
+    ensure!(!relative.contains(['\n', '\r']) && !relative.is_empty(), "文件名无法安全引用");
+    let normalized = if cfg!(windows) { relative.replace('\\', "/") } else { relative.to_owned() };
+    if !normalized.contains('"') { return Ok(format!("@\"{normalized}\"")); }
+    ensure!(!normalized.contains('\''), "文件名同时含有单双引号，无法安全引用");
+    Ok(format!("@'{normalized}'"))
+}
+
+#[derive(Clone, Debug)]
+struct AskQuestion { id: String, title: String, options: Vec<FormOption>, multi: bool }
+enum ApprovalSpec { Value, Html(Form), Ask(Vec<AskQuestion>), Unsupported(String) }
+pub struct ApprovalDraft {
+    spec: ApprovalSpec,
+    inputs: HashMap<String, Field>,
+    choices: HashMap<String, Vec<String>>,
+    other: HashMap<String, Field>,
+}
+fn native_input(w: &mut Window, cx: &mut C, initial: String, placeholder: String, multi: bool) -> Field {
+    cx.new(|cx| {
+        let field = InputState::new(w, cx).default_value(initial).placeholder(placeholder);
+        if multi { field.auto_grow(3, 8) } else { field }
+    })
+}
+fn parse_ask(q: &V) -> Result<Vec<AskQuestion>> {
+    let questions = q["questions"].as_array().context("缺少问题列表")?;
+    ensure!(!questions.is_empty() && questions.len() <= 32, "问题数量无效");
+    let mut ids = HashSet::new();
+    questions.iter().map(|q| {
+        let id = q["id"].as_str().filter(|s| !s.is_empty()).context("问题编号无效")?;
+        ensure!(ids.insert(id), "问题编号重复");
+        let title = q["question"].as_str().context("问题内容无效")?;
+        let options = q["options"].as_array().context("缺少选项")?;
+        ensure!(options.len() <= 100, "选项过多");
+        let mut labels = HashSet::new();
+        let options = options.iter().map(|o| {
+            let value = o["label"].as_str().filter(|s| !s.is_empty()).context("选项标签无效")?;
+            ensure!(labels.insert(value), "选项标签重复");
+            let desc = string(&o["description"]);
+            let preview = string(&o["preview"]);
+            let label = [value, desc, preview].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+            Ok(FormOption { value: value.into(), label, selected: false })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(AskQuestion { id: id.into(), title: title.into(), options, multi: q["multi"] == true })
+    }).collect()
+}
+impl ApprovalDraft {
+    fn new(q: &V, w: &mut Window, cx: &mut C) -> Self {
+        let spec = match string(&q["method"]) {
+            "input" | "editor" if q["secret"] != true => ApprovalSpec::Value,
+            "form" => match approval::parse_form(string(&q["html"])) {
+                Ok(form) => ApprovalSpec::Html(form),
+                Err(e) => ApprovalSpec::Unsupported(format!("{e:#}")),
+            },
+            "ask" => match parse_ask(q) {
+                Ok(questions) => ApprovalSpec::Ask(questions),
+                Err(e) => ApprovalSpec::Unsupported(format!("{e:#}")),
+            },
+            _ => ApprovalSpec::Unsupported("此请求含安全输入或未支持的交互，请取消后在 OMP 终端处理。".into()),
+        };
+        let mut draft = Self { spec, inputs: HashMap::new(), choices: HashMap::new(), other: HashMap::new() };
+        match &draft.spec {
+            ApprovalSpec::Value => {
+                draft.inputs.insert("value".into(), native_input(w,cx,string(&q["prefill"]).into(),string(&q["placeholder"]).into(),q["method"] == "editor"));
+            }
+            ApprovalSpec::Html(form) => for f in &form.fields {
+                match &f.kind {
+                    FieldKind::Text(t) => {
+                        draft.inputs.insert(f.name.clone(), native_input(w,cx,t.initial.clone(),t.placeholder.clone(),t.multiline()));
+                    }
+                    FieldKind::Choice(c) => {
+                        draft.choices.insert(f.name.clone(), c.initial());
+                        if c.allow_other() {
+                            draft.other.insert(f.name.clone(), native_input(w,cx,String::new(),"其他回答（可选）".into(),false));
+                        }
+                    }
+                }
+            },
+            ApprovalSpec::Ask(questions) => for q in questions {
+                draft.choices.insert(q.id.clone(), vec![]);
+                draft.other.insert(q.id.clone(), native_input(w,cx,String::new(),"其他回答（可选）".into(),false));
+            },
+            ApprovalSpec::Unsupported(_) => {}
+        }
+        draft
+    }
+    fn toggle(&mut self, field: &str, value: &str, multi: bool) -> Result<()> {
+        let selected = self.choices.get_mut(field).context("回答字段已失效")?;
+        if let Some(i) = selected.iter().position(|v| v == value) { selected.remove(i); }
+        else {
+            if !multi { selected.clear(); }
+            selected.push(value.to_owned());
+        }
+        Ok(())
+    }
+    fn chosen(&self, field: &str) -> &[String] { self.choices.get(field).map(Vec::as_slice).unwrap_or_default() }
+    fn entered(fields: &HashMap<String, Field>, field: &str, cx: &App) -> String {
+        fields.get(field).map(|f| f.read(cx).value().to_string()).unwrap_or_default()
+    }
+    fn answer(&self, cx: &App) -> Result<V> {
+        match &self.spec {
+            ApprovalSpec::Value => {
+                let value = Self::entered(&self.inputs, "value", cx);
+                ensure!(value.len() < 64_000, "回答过长");
+                Ok(json!({"value":value}))
+            }
+            ApprovalSpec::Html(form) => {
+                let mut data = form.hidden.clone();
+                for f in &form.fields {
+                    let answer = match &f.kind {
+                        FieldKind::Text(t) => approval::validate_text(t, f.required, &Self::entered(&self.inputs,&f.name,cx)),
+                        FieldKind::Choice(c) => approval::validate_choice(c,f.required,self.chosen(&f.name),&Self::entered(&self.other,&f.name,cx)),
+                    }.with_context(|| f.label.clone())?;
+                    if let Some(value) = answer { data.insert(f.name.clone(),value); }
+                }
+                Ok(json!({"data":data}))
+            }
+            ApprovalSpec::Ask(questions) => {
+                let mut answers = vec![];
+                for q in questions {
+                    let custom = Self::entered(&self.other,&q.id,cx).trim().to_owned();
+                    ensure!(custom.len() < 64_000, "回答过长");
+                    let mut selected = self.chosen(&q.id).to_vec();
+                    if !q.multi && !custom.is_empty() { selected.clear(); }
+                    ensure!(q.multi || selected.len() <= 1, "只能选择一项");
+                    let mut answer = json!({"id":q.id,"selectedOptions":selected});
+                    if !custom.is_empty() { answer["customInput"] = json!(custom); }
+                    answers.push(answer);
+                }
+                Ok(json!({"answers":answers}))
+            }
+            ApprovalSpec::Unsupported(reason) => anyhow::bail!("{reason}"),
+        }
+    }
 }
 impl Studio {
     fn agent(&mut self, i: usize) -> Result<&mut Agent> {
+        ensure!(self.save_enabled, "历史记录目前只读，不能发送或更改会话");
+        ensure!(self.store.sessions.get(i).is_some_and(|s| !s.deleted && !s.archived), "会话不存在或已经归档");
         if let std::collections::hash_map::Entry::Vacant(e) = self.agents.entry(i) {
             e.insert(Agent::start(&self.store.runtime, &self.store.sessions[i])?);
         }
@@ -47,13 +219,17 @@ impl Studio {
         self.dispatch(i, text, true)
     }
     pub fn dispatch(&mut self, i: usize, text: String, include_files: bool) -> Result<()> {
+        ensure!(self.save_enabled, "历史记录目前只读，不能发送或更改会话");
+        ensure!(self.store.sessions.get(i).is_some_and(|s| !s.deleted && !s.archived), "会话不存在或已经归档");
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
         } else {
             vec![]
         };
-        let v = payload(&text, &paths)?;
-        let snapshot = if self.store.checkpoints {
+        let running = self.agents.get(&i).is_some_and(|a| a.state.busy);
+        let steering = running && self.chat_mode.get(&i).copied().unwrap_or(false);
+        let v = payload_mode(&text, &paths, if steering {"steer"} else {"followUp"})?;
+        let snapshot = if self.store.checkpoints && !running {
             Some(timeline::Snapshot::capture(
                 &self.store.sessions[i].project,
                 &home().join("snapshots"),
@@ -63,11 +239,15 @@ impl Studio {
         };
         let a = self.agent(i)?;
         a.send(v)?;
-        a.state.busy = true;
+        if running {
+            self.invalidate_snapshot(i,"同一会话存在排队或转向任务，无法安全归因文件修改");
+        }
+        if let Some(id) = snapshot.as_ref() { self.track_snapshot(i,id); }
         let s = &mut self.store.sessions[i];
         if s.title == "新对话" {
             s.title = text.lines().next().unwrap_or("").chars().take(32).collect();
         }
+        let original = text.clone();
         let mut msg = text;
         for p in paths {
             msg.push_str(&format!("\n附件 · {}", name(&p)));
@@ -76,15 +256,20 @@ impl Studio {
             self.attachments.remove(&i);
         }
         s.add("你", msg);
-        s.messages.last_mut().unwrap().snapshot = snapshot;
+        let m = s.messages.last_mut().unwrap();
+        m.snapshot = snapshot;
+        m.original_prompt = Some(original);
         self.dirty = true;
         self.scroll.scroll_to_bottom();
         Ok(())
     }
     pub fn submit(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled,"历史记录目前只读，不能发送");
         let i = self.session.context("请选择会话")?;
+        ensure!(self.store.sessions.get(i).is_some_and(|s|!s.deleted && !s.archived),"会话已经关闭");
         let msg = self.val("prompt", cx).trim().to_string();
-        ensure!(!msg.is_empty(), "请先输入任务");
+        ensure!(!msg.is_empty() || self.attachments.get(&i).is_some_and(|a| !a.is_empty()), "请先输入任务或添加附件");
+        let msg = if msg.is_empty() { "请查看这些附件".to_owned() } else { msg };
         let delay = self.val("minutes", cx);
         if !delay.trim().is_empty() {
             let n: i64 = delay.trim().parse()?;
@@ -118,7 +303,9 @@ impl Studio {
             let paths = paths.await;
             let _ = weak.update(cx, |s, cx| {
                 match paths {
-                    Ok(Ok(Some(p))) => s.attachments.entry(i).or_default().extend(p),
+                    Ok(Ok(Some(paths))) => {
+                        if let Err(e) = s.add_attachments(i, paths) { s.report(Err(e)); }
+                    },
                     Ok(Ok(None)) => {}
                     _ => s.info("选择失败，可从文件页添加文本"),
                 };
@@ -127,52 +314,155 @@ impl Studio {
         })
         .detach();
     }
-    fn reply(&mut self, i: usize, mut value: V, w: &mut Window, cx: &mut C) -> Result<()> {
-        let a = self.agents.get_mut(&i).context("连接已关闭")?;
-        value["type"] = json!("extension_ui_response");
-        value["id"] = a.state.requests.front().context("请求已取消")?["id"].clone();
-        a.send(value)?;
-        a.state.requests.pop_front();
-        self.set("reply", "", w, cx);
+    pub fn add_attachments(&mut self, i: usize, paths: Vec<PathBuf>) -> Result<()> {
+        ensure!(self.store.sessions.get(i).is_some_and(|s| !s.deleted && !s.archived), "会话已关闭");
+        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
+        for path in paths {
+            let p = path.canonicalize().context("附件不存在")?;
+            if !next.iter().any(|x| x.canonicalize().ok().as_ref() == Some(&p)) {
+                next.push(p);
+            }
+        }
+        ensure!(next.len() <= ATTACHMENT_COUNT, "一次最多添加 {ATTACHMENT_COUNT} 个附件");
+        let mut size = 0u64;
+        for p in &next {
+            ensure!(p.is_file(), "附件必须是普通文件");
+            size = size.checked_add(p.metadata()?.len()).context("附件过大")?;
+            ensure!(size < ATTACHMENT_LIMIT as u64, "附件合计请小于 680 KB");
+        }
+        self.attachments.insert(i, next);
         Ok(())
     }
+    fn insert_file_reference(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.session == Some(i), "当前会话已改变");
+        let value = self.val("attached", cx);
+        ensure!(!value.trim().is_empty(), "请输入文件路径");
+        let mention = project_mention(&self.store.sessions[i].project,Path::new(value.trim()))?;
+        let old = self.val("prompt",cx);
+        let next = if old.trim().is_empty() { mention } else { format!("{old} {mention}") };
+        self.set("prompt",next,w,cx);
+        self.set("attached","",w,cx);
+        self.keep_draft(cx);
+        self.fields["prompt"].update(cx,|f,cx| f.focus(w,cx));
+        Ok(())
+    }
+    fn sync_approval_drafts(&mut self, i: usize, w: &mut Window, cx: &mut C) {
+        let agents = &self.agents;
+        self.chat_approvals.retain(|(session,id),_| agents.get(session).is_some_and(|a|
+            a.state.requests.iter().any(|q| q["id"].as_str() == Some(id.as_str()))
+        ));
+        let Some(q) = self.agents.get(&i).and_then(|a| a.state.requests.front()).cloned() else { return };
+        if matches!(string(&q["method"]), "confirm" | "select") { return; }
+        let Some(id) = q["id"].as_str() else { return };
+        let key = (i,id.to_owned());
+        if !self.chat_approvals.contains_key(&key) {
+            self.chat_approvals.insert(key, ApprovalDraft::new(&q,w,cx));
+        }
+    }
+    fn reply(&mut self, i: usize, id: &V, value: V) -> Result<()> {
+        let a = self.agents.get_mut(&i).context("连接已关闭")?;
+        a.respond(id,value)?;
+        if let Some(id) = id.as_str() { self.chat_approvals.remove(&(i,id.to_owned())); }
+        Ok(())
+    }
+    fn submit_form(&mut self, i: usize, id: &V, cx: &App) -> Result<()> {
+        let key = (i,id.as_str().context("请求编号无效")?.to_owned());
+        let answer = self.chat_approvals.get(&key).context("请求已取消")?.answer(cx)?;
+        self.reply(i,id,answer)
+    }
+    fn choices_view(&self, i: usize, key: &(usize,String), field: &str, label: &str,
+        required: bool, options: &[FormOption], multi: bool, draft: &ApprovalDraft, cx: &C) -> Div {
+        let mut view = col().gap_2().child(text(format!("{label}{}",if required {" *"} else {""})));
+        for (n,opt) in options.iter().enumerate() {
+            let active = draft.chosen(field).contains(&opt.value);
+            let (id, field, value) = (key.1.clone(),field.to_owned(),opt.value.clone());
+            let control_id = format!("choice-{i}-{id}-{field}-{n}");
+            view = view.child(click(cx,control_id,move |s,_,_| {
+                let key = (i,id.clone());
+                ensure!(s.agents.get(&i).is_some_and(|a|a.state.requests.iter().any(|q|q["id"]==id.as_str())),"请求已取消");
+                s.chat_approvals.get_mut(&key).context("请求已取消")?.toggle(&field,&value,multi)
+            }).border_1().border_color(rgb(if active {BLUE} else {LINE})).p_2()
+                .when(active,|d| d.bg(rgb(TINT)))
+                .child(text(if active {"✓"} else {"○"})).child(text(&opt.label).flex_1()));
+        }
+        if let Some(other) = draft.other.get(field) {
+            view = view.child(hint(if multi {"还可填写其他回答"} else {"填入其他回答后将使用该答案代替选项"}))
+                .child(Input::new(other));
+        }
+        view
+    }
     fn question(&self, i: usize, q: &V, cx: &C) -> Div {
+        let id = q["id"].clone();
         let mut d = card()
             .border_color(rgb(BLUE))
+            .child(pill(if q["approval"] == true {"权限确认"} else {"等待你的回答"}))
             .child(title(string(&q["title"])))
             .child(text(string(&q["message"])));
+        if let Some(path) = q["planFilePath"].as_str() {
+            d = d.child(hint(format!("待批准的计划：{path}")));
+        }
         match string(&q["method"]) {
             "confirm" => {
-                d = d.child(
-                    row()
-                        .child(btn(cx, "同意", I::Check, move |s, w, cx| {
-                            s.reply(i, json!({"confirmed":true}), w, cx)
-                        }))
-                        .child(btn(cx, "拒绝", I::Close, move |s, w, cx| {
-                            s.reply(i, json!({"confirmed":false}), w, cx)
-                        })),
-                );
+                let approve = id.clone();
+                let refuse = id.clone();
+                d = d.child(row()
+                    .child(btn(cx, "同意", I::Check, move |s, _, _| s.reply(i,&approve,json!({"confirmed":true}))))
+                    .child(btn(cx, "拒绝", I::Close, move |s, _, _| s.reply(i,&refuse,json!({"confirmed":false})))));
             }
             "select" => {
-                for opt in q["options"].as_array().into_iter().flatten() {
-                    let value = opt.clone();
-                    d = d.child(btn(cx, string(opt), I::ChevronRight, move |s, w, cx| {
-                        s.reply(i, json!({"value":value}), w, cx)
-                    }));
+                for (n,opt) in q["options"].as_array().into_iter().flatten().enumerate() {
+                    let Some(label) = opt.as_str() else { continue };
+                    let value = label.to_owned();
+                    let request = id.clone();
+                    let checked = q["checkedIndices"].as_array().is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(n as u64)));
+                    let desc = q["optionDetails"].get(n).and_then(|v|v["description"].as_str()).unwrap_or("");
+                    let caption = if checked {format!("✓ {label}")} else {label.to_owned()};
+                    d = d.child(click(cx,format!("select-{i}-{request}-{n}"),move |s,_,_| {
+                        s.reply(i,&request,json!({"value":value}))
+                    }).border_1().border_color(rgb(LINE)).p_2()
+                        .child(col().flex_1().min_w_0().child(text(caption)).when(!desc.is_empty(),|v|v.child(hint(desc))))
+                        .child(icon(I::ChevronRight)));
                 }
             }
-            "input" | "editor" if q["secret"] != true => {
-                d = d.child(row().child(self.input("reply")).child(btn(
-                    cx,
-                    "回复",
-                    I::ArrowUp,
-                    move |s, w, cx| s.reply(i, json!({"value":s.val("reply",cx)}), w, cx),
-                )));
+            _ => {
+                let key = (i,id.as_str().unwrap_or("").to_owned());
+                if let Some(draft) = self.chat_approvals.get(&key) {
+                    let mut supported = true;
+                    match &draft.spec {
+                        ApprovalSpec::Value => {
+                            if let Some(field) = draft.inputs.get("value") { d = d.child(Input::new(field)); }
+                        }
+                        ApprovalSpec::Html(form) => {
+                            d = d.child(text(&form.description));
+                            for f in &form.fields {
+                                match &f.kind {
+                                    FieldKind::Text(_) => if let Some(input) = draft.inputs.get(&f.name) {
+                                        d = d.child(col().gap_1().child(text(format!("{}{}",f.label,if f.required {" *"} else {""}))).child(Input::new(input)));
+                                    },
+                                    FieldKind::Choice(c) => { d = d.child(self.choices_view(i,&key,&f.name,&f.label,f.required,&c.options,c.is_multiple(),draft,cx)); }
+                                }
+                            }
+                        }
+                        ApprovalSpec::Ask(questions) => for question in questions {
+                            d = d.child(self.choices_view(i,&key,&question.id,&question.title,false,&question.options,question.multi,draft,cx));
+                        },
+                        ApprovalSpec::Unsupported(message) => {
+                            supported = false;
+                            d = d.child(text(message).text_color(rgb(RED)))
+                                .child(hint("请取消请求；不会代为填写或提交默认值。"));
+                        }
+                    }
+                    if supported {
+                        let request = id.clone();
+                        d = d.child(primary(btn(cx,"提交回答",I::ArrowUp,move |s,_,cx|s.submit_form(i,&request,cx))));
+                    }
+                } else {
+                    d = d.child(hint("等待交互面板初始化"));
+                }
             }
-            _ => d = d.child(hint("此请求需要安全输入或交互表单，请在 OMP 终端中处理。")),
         }
-        d.child(btn(cx, "取消请求", I::Close, move |s, w, cx| {
-            s.reply(i, json!({"cancelled":true}), w, cx)
+        d.child(btn(cx, "取消请求", I::Close, move |s, _, _| {
+            s.reply(i,&id,json!({"cancelled":true}))
         }))
     }
     fn picker(&self, i: usize, cx: &C) -> Div {
@@ -187,49 +477,49 @@ impl Studio {
         let q = self.val("model_search", cx).to_lowercase();
         let mut choices = scroll_list("models").gap_1();
         if let Some(a) = self.agents.get(&i) {
-            for id in a
-                .state
-                .models
-                .iter()
-                .filter(|m| m.to_lowercase().contains(&q))
-                .take(80)
-            {
-                let m = id.clone();
+            let mut models=a.state.models.iter().filter(|m|m.to_lowercase().contains(&q)).collect::<Vec<_>>();
+            models.sort_by_key(|m| !self.store.model_favorites.contains(*m));
+            for id in models.into_iter().take(80) {
+                let m = id.to_owned();
                 choices = choices.child(
                     click(cx, format!("model-{id}"), move |s, _, _| {
                         let (p, model) = m.split_once('/').context("模型名无效")?;
                         s.agent(i)?
                             .send(json!({"type":"set_model","provider":p,"modelId":model}))?;
-                        s.store.sessions[i].model = m.clone();
                         s.show_picker = false;
                         Ok(())
                     })
                     .p_1()
-                    .child(id.clone()),
+                    .child(if self.store.model_favorites.contains(id) {format!("★ {id}")} else {id.to_owned()}),
                 );
             }
         }
         d = d.child(choices);
-        let mut levels = group();
-        for level in ["off", "low", "medium", "high", "xhigh"] {
-            levels = levels.child(tab(
-                cx,
-                level,
-                self.store.sessions[i].thinking == level,
-                move |s, _, _| {
-                    if let Some(a) = s.agents.get_mut(&i) {
-                        a.send(json!({"type":"set_thinking_level","level":level}))?;
-                    }
-                    s.store.sessions[i].thinking = level.into();
-                    Ok(())
-                },
-            ));
+        let mut levels = group().flex_wrap();
+        let live = self.agents.get(&i).map(|a| &a.state);
+        let supported = live.map(|l|l.thinking_levels.clone()).filter(|l|!l.is_empty())
+            .unwrap_or_else(|| ["off","low","medium","high","xhigh"].map(str::to_owned).into());
+        let selected = live.map(|l|l.thinking_level.as_str()).filter(|x|!x.is_empty())
+            .unwrap_or(&self.store.sessions[i].thinking);
+        for level in supported {
+            let active = selected == level;
+            let target = level.clone();
+            levels = levels.child(click(cx,format!("thinking-{level}"),move |s,_,_|{
+                if let Some(a) = s.agents.get_mut(&i) {
+                    a.send(json!({"type":"set_thinking_level","level":target}))?;
+                } else {
+                    s.store.sessions[i].thinking = target.clone();
+                }
+                Ok(())
+            }).p_2().when(active,|v|v.bg(white()).text_color(rgb(BLUE))).child(level));
         }
         d.child(row().child(hint("思考强度")).child(levels))
     }
-    pub fn chat(&self, w: &mut Window, cx: &mut C) -> Div {
+    pub fn chat(&mut self, w: &mut Window, cx: &mut C) -> Div {
         let Some(i) = self.session else { return col() };
+        self.sync_approval_drafts(i,w,cx);
         let session = &self.store.sessions[i];
+        if session.deleted { return col().child(hint("该会话已删除")); }
         let live = self.agents.get(&i).map(|a| &a.state);
         let busy = live.is_some_and(|l| l.busy);
         let model = live
@@ -283,7 +573,7 @@ impl Studio {
                     Ok(())
                 },
             ));
-        let mut body = col().flex_1().min_w_0().gap_3().child(head);
+        let mut body = col().flex_1().min_w_0().min_h_0().gap_3().child(head);
         if self.show_options {
             body = body.child(
                 card()
@@ -294,8 +584,8 @@ impl Studio {
                             .child(btn(cx, "重命名", I::Check, move |s, _, cx| {
                                 let t = s.val("title", cx);
                                 ensure!(!t.trim().is_empty(), "名称不能为空");
-                                s.store.sessions[i].title = t;
-                                Ok(())
+                                s.rename_session(i,t)
+
                             }))
                             .child(btn(cx, "复制记录", I::Copy, move |s, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -312,10 +602,28 @@ impl Studio {
                             .child(hint("分钟后 · 需保持应用运行"))
                             .child(spacer())
                             .child(btn(cx, "断开会话", I::Close, move |s, _, _| {
+                                ensure!(!s.agents.get(&i).is_some_and(|a|a.state.busy || !a.state.requests.is_empty()),"请先结束运行和待确认请求");
                                 s.agents.remove(&i);
                                 Ok(())
                             })),
-                    ),
+                    )
+                    .child(row().child(hint(if session.readonly {"只对话 · 不加载项目扩展与工具"} else {"工具模式 · 由 OMP 执行和审批工具"}))
+                        .child(spacer()).child(btn(cx,if session.readonly {"启用项目工具"} else {"切换只对话"},I::Settings2,move |s,_,_| {
+                            ensure!(s.save_enabled,"历史记录目前只读");
+                            ensure!(!s.agents.get(&i).is_some_and(|a|a.state.busy || !a.state.requests.is_empty() || a.state.queued_count>0),"请先结束当前运行、队列和确认请求");
+                            s.agents.remove(&i);
+                            s.store.sessions[i].readonly=!s.store.sessions[i].readonly;
+                            s.info("模式将在下次连接 OMP 时生效");
+                            Ok(())
+                        })))
+                    .child(hint("仅在信任该项目时启用工具；工具审批仍由 OMP 处理，工作台不会绕过确认。"))
+                    .child(row().child(self.input("attached")).child(btn(cx,"引用项目文件",I::File,move |s,w,cx|s.insert_file_reference(i,w,cx))))
+                    .child(hint("文件引用使用 OMP 的 @ 路径语法；附加文件则直接发送内容。"))
+                    .when(live.is_some_and(|l|l.ready && !l.busy && l.requests.is_empty()),|d|d.child(btn(cx,"继续上次任务",I::ArrowRight,move |s,_,_| {
+                        let agent=s.agents.get_mut(&i).context("连接已关闭")?;
+                        ensure!(!agent.state.busy && agent.state.requests.is_empty(),"请先完成当前任务");
+                        agent.send(json!({"type":"resume"}))
+                    }))),
             );
         }
         let mut messages = scroll_list("conversation")
@@ -395,6 +703,18 @@ impl Studio {
                             )
                         })
                         .child(spacer())
+                        .when(m.role == "你", |d| d.child(click(cx,format!("edit-message-{i}-{j}"),move |s,w,cx| {
+                            let m=&s.store.sessions[i].messages[j];
+                            let value=m.original_prompt.clone().unwrap_or_else(||m.text.clone());
+                            ensure!(s.session==Some(i),"会话已改变");
+                            let previous=s.val("prompt",cx);
+                            ensure!(previous.trim().is_empty(),"输入框已有草稿，请先保留或清空");
+                            s.set("prompt",value,w,cx);
+                            s.keep_draft(cx);
+                            s.fields["prompt"].update(cx,|f,cx|f.focus(w,cx));
+                            s.info("已将原始文字放回编辑框；附件需重新选择");
+                            Ok(())
+                        }).child(hint("编辑重发"))))
                         .child(
                             click(cx, format!("copy{j}"), move |s, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -408,15 +728,7 @@ impl Studio {
                 );
             if open {
                 if m.role == "OMP" {
-                    msg = msg.child(
-                        TextView::markdown(
-                            SharedString::from(format!("reply-{i}-{j}")),
-                            m.text.clone(),
-                            w,
-                            cx,
-                        )
-                        .selectable(true),
-                    );
+                    msg = msg.child(markdown(format!("reply-{i}-{j}"),m.text.clone(),w,cx));
                 } else {
                     msg = msg.child(text(&m.text).line_height(px(23.)));
                 }
@@ -433,16 +745,40 @@ impl Studio {
                     "执行中…"
                 }));
             }
+            if !l.thinking.is_empty() {
+                let key=(i,usize::MAX);
+                let opened=self.expanded.contains(&key);
+                messages=messages.child(card().p_3().bg(rgb(GRAY))
+                    .child(click(cx,format!("live-thought-{i}"),move |s,_,_| {
+                        if !s.expanded.insert(key) {s.expanded.remove(&key);}
+                        Ok(())
+                    }).child(icon(if opened {I::ChevronUp} else {I::ChevronDown})).child(hint("实时思考")))
+                    .when(opened,|d|d.child(text(&l.thinking))));
+            }
+            for tool in &l.active_tools {
+                let tool_name=string(&tool["toolName"]);
+                let call_id=string(&tool["toolCallId"]);
+                messages=messages.child(card().p_3().bg(rgb(GRAY))
+                    .child(row().child(pill("工具运行中")).child(title(tool_name)).child(hint(call_id))));
+            }
             if !l.partial.is_empty() {
-                messages = messages.child(text(&l.partial));
+                messages = messages.child(col().gap_2().p_3()
+                    .child(row().child(text("OMP").font_weight(FontWeight::SEMIBOLD)).child(pill("流式回复")))
+                    .child(markdown(format!("live-reply-{i}"),l.partial.clone(),w,cx)));
             }
             if let Some(q) = l.requests.front() {
-                messages = messages.child(self.question(i, q, cx));
+                messages = messages.child(hint(format!("待处理请求：{}",l.requests.len())))
+                    .child(self.question(i, q, cx));
             }
         }
         body = body.child(messages);
         if self.show_picker {
             body = body.child(self.picker(i, cx));
+        }
+        if let Some(l)=live {
+            if !l.steering_messages.is_empty() || !l.follow_up_messages.is_empty() {
+                body=body.child(self.queue_view(i,l,cx));
+            }
         }
         if let Some((time, msg)) = &session.scheduled {
             body = body.child(
@@ -467,10 +803,16 @@ impl Studio {
             .p_3()
             .border_color(rgb(0xb9ccef))
             .child(self.input("prompt").appearance(false));
+        if self.attachments.get(&i).is_some_and(|p|!p.is_empty()) {
+            let bytes=self.attachments[&i].iter().filter_map(|p|p.metadata().ok().map(|m|m.len())).sum::<u64>();
+            composer=composer.child(hint(format!("附件 {} 项 · {:.1} KB / 680 KB",self.attachments[&i].len(),bytes as f64/1000.)));
+        }
         for (n, path) in self.attachments.get(&i).into_iter().flatten().enumerate() {
             composer = composer.child(
                 click(cx, format!("remove{n}"), move |s, _, _| {
-                    s.attachments.get_mut(&i).unwrap().remove(n);
+                    let files=s.attachments.get_mut(&i).context("附件已移除")?;
+                    ensure!(n<files.len(),"附件已移除");
+                    files.remove(n);
                     Ok(())
                 })
                 .child(pill(name(path)))
@@ -505,59 +847,71 @@ impl Studio {
                     .child(icon(I::ChevronDown)),
                 )
                 .child(spacer())
+                .when(busy, |d|d.child(group()
+                    .child(tab(cx,"排队",!self.chat_mode.get(&i).copied().unwrap_or(false),move |s,_,_| {
+                        s.chat_mode.insert(i,false);Ok(())
+                    }))
+                    .child(tab(cx,"转向",self.chat_mode.get(&i).copied().unwrap_or(false),move |s,_,_| {
+                        s.chat_mode.insert(i,true);Ok(())
+                    }))))
                 .when(busy, |d| {
                     d.child(
-                        btn(cx, "停止", I::CircleX, move |s, _, _| {
-                            s.agent(i)?.send(json!({"type":"abort"}))
+                        btn(cx, "停止本轮", I::CircleX, move |s, _, _| {
+                            s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"abort"}))
                         })
                         .text_color(rgb(RED)),
                     )
                 })
                 .child(primary(btn(
                     cx,
-                    if busy {
-                        "排队"
-                    } else if self.val("minutes", cx).is_empty() {
-                        "发送"
-                    } else {
+                    if !self.val("minutes",cx).trim().is_empty() {
                         "定时发送"
+                    } else if busy && self.chat_mode.get(&i).copied().unwrap_or(false) {
+                        "转向发送"
+                    } else if busy {
+                        "排队发送"
+                    } else {
+                        "发送"
                     },
                     I::ArrowUp,
                     |s, w, cx| s.submit(w, cx),
                 ))),
         );
-        body = body.child(composer);
-        row()
-            .map(|mut d| {
-                d.style().align_items = Some(AlignItems::Stretch);
-                d
-            })
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .child(body)
-            .when(self.split, |d| {
-                d.child(col().w(relative(0.43)).child(self.terminal_view(cx)))
-            })
+        body.child(composer).child(hint("Enter 换行 · Ctrl/Cmd+Enter 发送"))
+    }
+    fn queue_view(&self,i:usize,l:&rpc::Live,cx:&C)->Div {
+        let mut list=col().gap_1().max_h(px(170.)).id(format!("queue-scroll-{i}")).overflow_y_scroll();
+        for (queue, messages) in [("steering",&l.steering_messages),("followUp",&l.follow_up_messages)] {
+            for (n,message) in messages.iter().enumerate() {
+                let held=queue=="steering" && n<l.live_steered;
+                let first=!messages[..n].contains(message);
+                let target=message.clone();
+                let promote=target.clone();
+                let row=row().child(pill(if queue=="steering" {"转向"} else {"后续"}))
+                    .child(text(message).flex_1().min_w_0().truncate())
+                    .when(held,|d|d.child(hint("已交付")))
+                    .when(!held && !first,|d|d.child(hint("同名消息")))
+                    .when(!held && first,|d|d.child(click(cx,format!("queue-remove-{i}-{queue}-{n}"),move|s,_,_|{
+                        s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"remove_queued_message","queue":queue,"message":target}))
+                    }).child(hint("移除"))))
+                    .when(queue=="followUp" && first,|d|d.child(click(cx,format!("queue-promote-{i}-{n}"),move|s,_,_|{
+                        s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"promote_queued_message","message":promote}))
+                    }).child(hint("转向"))));
+                list=list.child(row);
+            }
+        }
+        card().p_3().gap_2().child(row().child(title("运行队列")).child(pill(l.queued_count.to_string())).child(spacer())
+            .child(hint("移除不会自动恢复附件"))).child(list)
     }
     pub fn history(&self, cx: &C) -> Div {
         let q = self.val("search", cx).to_lowercase();
         let mut list = scroll_list("history");
         let mut total = 0;
-        for (i, t) in self
-            .store
-            .sessions
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, t)| {
-                t.archived == self.archive
-                    && (t.title.to_lowercase().contains(&q)
-                        || t.messages
-                            .iter()
-                            .any(|m| m.text.to_lowercase().contains(&q)))
-            })
-        {
+        for i in self.store.session_order(None,self.archive) {
+            let t=&self.store.sessions[i];
+            if !(t.title.to_lowercase().contains(&q) || t.messages.iter().any(|m|m.text.to_lowercase().contains(&q))) {
+                continue;
+            }
             total += 1;
             list = list.child(
                 row()
@@ -580,22 +934,15 @@ impl Studio {
                                     .child(hint(format!(
                                         "{}  ·  {}  ·  {} 条消息",
                                         name(&t.project),
-                                        t.created,
+                                        t.last_activity(),
                                         t.messages.len()
                                     ))),
                             ),
                     )
+                    .child(click(cx,format!("favorite-history-{i}"),move |s,_,_|s.toggle_favorite(i))
+                        .p_2().child(icon(if t.favorite {I::Star} else {I::StarOff})).child(hint(if t.favorite {"已收藏"} else {"收藏"})))
                     .child(
-                        click(cx, format!("archive{i}"), move |s, _, _| {
-                            ensure!(
-                                !s.agents.get(&i).is_some_and(|a| a.state.busy)
-                                    && s.store.sessions[i].scheduled.is_none(),
-                                "请先停止任务"
-                            );
-                            s.agents.remove(&i);
-                            s.store.sessions[i].archived = !s.store.sessions[i].archived;
-                            Ok(())
-                        })
+                        click(cx, format!("archive{i}"), move |s, _, _| s.archive_session(i))
                         .p_2()
                         .child(icon(I::Inbox))
                         .child(if t.archived {
@@ -603,7 +950,9 @@ impl Studio {
                         } else {
                             "归档"
                         }),
-                    ),
+                    )
+                    .when(t.archived,|d|d.child(click(cx,format!("delete-history-{i}"),move |s,w,cx|s.delete_session(i,w,cx))
+                        .p_2().child(icon(I::Close)).child(hint("删除")))),
             );
         }
         col()
@@ -627,82 +976,143 @@ impl Studio {
             .child(list)
     }
     pub fn agents_page(&self, cx: &C) -> Stateful<Div> {
+        let running=self.agents.values().filter(|a|a.state.busy).count();
+        let workers=self.agents.values().map(|a|a.state.workers.iter().filter(|w|looks_running(w)).count()).sum::<usize>();
+        let pending=self.agents.values().map(|a|a.state.requests.len()).sum::<usize>();
         let mut d = scroll_list("agents").child(
-            row()
-                .child(title("运行中的会话"))
-                .child(pill(self.agents.len().to_string()))
-                .child(spacer())
-                .child(primary(btn(cx, "新对话", I::Plus, |s, w, cx| {
-                    s.create(w, cx)
-                }))),
-        );
-        if self.agents.is_empty() {
-            d = d.child(card().child(hint("发送任务后，可以在这里查看各个会话的状态和子 Agent。")));
+            row().child(title("Agent 中心")).child(pill(format!("{} 个连接",self.agents.len())))
+                .child(spacer()).child(primary(btn(cx,"新对话",I::Plus,|s,w,cx|s.create(w,cx))))
+        ).child(row().child(pill(format!("运行中的会话 {running}"))).child(pill(format!("子 Agent {workers}"))).child(pill(format!("等待确认 {pending}"))));
+        if workers>0 {
+            d=d.child(row().child(self.input("worker_prompt")).child(hint("输入补充要求，再点击目标 Agent 的发送")));
         }
-        for (&i, a) in &self.agents {
-            let mut item = card().child(
-                row()
-                    .child(badge(I::Bot))
-                    .child(text(&self.store.sessions[i].title).truncate())
-                    .child(pill(if !a.state.requests.is_empty() {
-                        "等待确认"
-                    } else if a.state.busy {
-                        "运行中"
-                    } else {
-                        "空闲"
-                    }))
-                    .child(spacer())
-                    .child(
-                        click(cx, format!("workers{i}"), move |s, _, _| {
-                            s.agent(i)?.send(json!({"type":"get_subagents"}))
-                        })
-                        .child(icon(I::Redo2))
-                        .child("刷新子任务"),
-                    )
-                    .child(
-                        click(cx, format!("agent{i}"), move |s, w, cx| s.select(i, w, cx))
-                            .child("查看")
-                            .child(icon(I::ArrowRight)),
-                    ),
-            );
-            for v in &a.state.workers {
-                let id = v["id"].clone();
-                item = item.child(
-                    row()
-                        .child(pill(string(&v["status"])))
-                        .child(
-                            text(format!("{}   {}", string(&v["agent"]), string(&v["task"])))
-                                .flex_1(),
-                        )
-                        .child(
-                            click(cx, format!("stop{i}{id}"), move |s, _, _| {
-                                s.agent(i)?
-                                    .send(json!({"type":"cancel_subagent","subagentId":id}))
-                            })
-                            .child("停止"),
-                        ),
-                );
+        if self.agents.is_empty() {
+            return d.child(card().child(hint("发送任务后，可以在这里查看各个会话的状态和子 Agent。")));
+        }
+        let mut sessions=self.agents.keys().copied().collect::<Vec<_>>();
+        sessions.sort_by_key(|i| (!self.agents[i].state.busy,*i));
+        for i in sessions {
+            let a=&self.agents[&i];
+            let session=&self.store.sessions[i];
+            if session.deleted {continue;}
+            let state=&a.state;
+            let mut item=card().p_3().child(row()
+                .child(badge(I::Bot))
+                .child(col().min_w_0().flex_1().child(title(&session.title).truncate()).child(hint(format!("{} · {}",name(&session.project),if state.current.is_empty(){"默认模型"}else{&state.current}))))
+                .child(pill(if !state.requests.is_empty(){"等待确认"}else if !state.ready{"连接中"}else if state.busy{"运行中"}else{"空闲"}))
+                .child(click(cx,format!("workers-{i}"),move |s,_,_|s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"get_subagents"}))).child(icon(I::Redo2)).child("刷新"))
+                .child(click(cx,format!("agent-{i}"),move|s,w,cx|s.select(i,w,cx)).child("查看会话").child(icon(I::ArrowRight))))
+                .child(row().child(hint(format!("{} Tokens · 排队 {} · 待确认 {}",session.tokens,state.queued_count,state.requests.len())))
+                    .child(spacer()).child(hint(&state.last_status)));
+            if let Some(line)=state.diagnostics.back().filter(|l|!l.is_empty()) {
+                item=item.child(hint(line).truncate());
             }
-            d = d.child(item);
+            for worker in &state.workers {
+                let Some(id)=worker["id"].as_str().filter(|id|!id.is_empty()).map(str::to_owned) else {continue};
+                let status=string(&worker["status"]);
+                let progress=&worker["progress"];
+                let task=string(&worker["task"]);
+                let description=string(&worker["description"]);
+                let name=string(&worker["agent"]);
+                let status_label=match status {"pending"=>"等待","running"=>"运行中","completed"=>"已完成","failed"=>"失败","aborted"=>"已停止",_=>status};
+                let can_stop=looks_running(worker);
+                let mut worker_card=card().p_3().bg(rgb(GRAY)).gap_2()
+                    .child(row().child(pill(status_label)).child(text(format!("{name} · {id}")).font_weight(FontWeight::SEMIBOLD)).child(spacer()))
+                    .child(text(if task.is_empty(){description}else{task}))
+                    .child(hint(format!("{} 次工具调用 · {} Tokens · {:.1}s",
+                        progress["toolCount"].as_u64().unwrap_or_default(),progress["tokens"].as_u64().unwrap_or_default(),
+                        progress["durationMs"].as_u64().unwrap_or_default() as f64/1000.)));
+                let intent=string(&progress["currentToolIntent"]);
+                let tool=string(&progress["currentTool"]);
+                if !intent.is_empty() || !tool.is_empty() {
+                    worker_card=worker_card.child(row().child(pill(if tool.is_empty(){"当前步骤"}else{tool})).child(hint(intent).flex_1()));
+                }
+                if let Some(lines)=progress["recentOutput"].as_array() {
+                    for line in lines.iter().skip(lines.len().saturating_sub(3)) {
+                        if let Some(line)=line.as_str() { worker_card=worker_card.child(mono(line.chars().take(500).collect::<String>())); }
+                    }
+                }
+                let refresh=id.clone();let stop=id.clone();let send=id.clone();
+                worker_card=worker_card.child(row()
+                    .child(btn(cx,format!("读取记录 {id}"),I::File,move|s,_,_|s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"get_subagent_messages","subagentId":refresh}))))
+                    .when(can_stop,|d|d.child(btn(cx,format!("发送给 {id}"),I::ArrowUp,move |s,w,cx| {
+                        let msg=s.val("worker_prompt",cx).trim().to_owned();
+                        ensure!(!msg.is_empty(),"请先输入补充要求");
+                        s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"steer_subagent","subagentId":send,"message":msg}))?;
+                        s.set("worker_prompt","",w,cx);
+                        Ok(())
+                    })))
+                    .child(spacer())
+                    .when(can_stop,|d|d.child(btn(cx,format!("停止 {id}"),I::CircleX,move |s,_,_|s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"cancel_subagent","subagentId":stop}))))));
+                if let Some(messages)=state.worker_messages.get(&id) {
+                    let mut transcript=col().gap_2().max_h(px(240.)).id(format!("worker-transcript-{i}-{id}")).overflow_y_scroll();
+                    if messages.is_empty(){transcript=transcript.child(hint("运行时未返回记录"));}
+                    for message in messages.iter().rev().take(20).rev() {
+                        let role=string(&message["role"]);
+                        let value=if let Some(text)=message["content"].as_str(){text.to_owned()}else{
+                            message["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<Vec<_>>().join("\n")
+                        };
+                        if !value.is_empty(){transcript=transcript.child(col().gap_1().child(hint(role)).child(text(value.chars().take(4000).collect::<String>())));}
+                    }
+                    worker_card=worker_card.child(transcript);
+                }
+                item=item.child(worker_card);
+            }
+            if state.workers.is_empty(){item=item.child(hint("暂无子 Agent"));}
+            d=d.child(item);
         }
         d
     }
 }
+fn looks_running(worker:&V)->bool {
+    matches!(string(&worker["status"]),"running"|"pending"|"started")
+}
+
+/// TextView retains its parsed state by identity as the stream grows; code can
+/// be copied explicitly, never run as a command.
+pub fn markdown(id:String,content:String,w:&mut Window,cx:&mut App)->TextView {
+    TextView::markdown(SharedString::from(id),content,w,cx).selectable(true)
+        .code_block_actions(|block,_,_|{
+            let code=block.code().to_string();
+            row().id("copy-code").cursor_pointer().px_2().py_1().child(icon(I::Copy)).child(hint("复制代码"))
+                .on_click(move|_,_,cx|cx.write_to_clipboard(ClipboardItem::new_string(code.clone())))
+        })
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{payload, string};
+    use super::*;
     #[test]
     fn attachments_are_explicit_and_bounded() {
         let d = tempfile::tempdir().unwrap();
         let text = d.path().join("hello.txt");
         let image = d.path().join("sample.png");
         std::fs::write(&text, "你好").unwrap();
-        std::fs::write(&image, [0, 1, 2]).unwrap();
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
         let data = payload("read", &[text.clone(), image]).unwrap();
-        assert_eq!(data["images"][0]["data"], "AAEC");
+        assert_eq!(data["images"][0]["data"], "iVBORw0KGgo=");
         assert!(string(&data["message"]).ends_with("你好"));
         std::fs::write(&text, vec![0; 680001]).unwrap();
         assert!(payload("read", &[text]).is_err());
+    }
+    #[test]
+    fn prompt_checks_wire_expansion_and_real_image_type() {
+        let dir=tempfile::tempdir().unwrap();
+        let file=dir.path().join("data.txt");
+        std::fs::write(&file,"\\\"".repeat(300000)).unwrap();
+        assert!(payload("read",&[file]).is_err());
+        let bad=dir.path().join("photo.png");
+        std::fs::write(&bad,"not png").unwrap();
+        assert!(payload("read",&[bad]).is_err());
+        assert_eq!(payload_mode("hello",&[],"steer").unwrap()["streamingBehavior"],"steer");
+    }
+    #[test]
+    fn file_reference_is_quoted_and_project_bound() {
+        let d=tempfile::tempdir().unwrap();
+        let f=d.path().join("file name.txt");
+        std::fs::write(&f,"hello").unwrap();
+        assert_eq!(project_mention(d.path(),&f).unwrap(),"@\"file name.txt\"");
+        let external=tempfile::NamedTempFile::new().unwrap();
+        assert!(project_mention(d.path(),external.path()).is_err());
     }
 }
