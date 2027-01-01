@@ -33,11 +33,22 @@ pub(super) fn journal_header(path: &Path, expected_id: &str, project: &Path) -> 
     let canonical = path.canonicalize().context("无法验证原生会话路径")?;
     let file = File::open(&canonical).context("无法读取原生会话文件")?;
     ensure!(file.metadata()?.is_file(), "原生会话文件类型已变化");
-    let mut header = Vec::new();
-    BufReader::new(file).take(65537).read_until(b'\n', &mut header)?;
-    ensure!(header.len() <= 65536 && header.last() == Some(&b'\n'),
-        "原生会话头部不完整或超出安全上限");
-    let header: V = serde_json::from_slice(&header).map_err(|_| anyhow::anyhow!("原生会话头部格式无效"))?;
+    let mut reader = BufReader::new(file);
+    fn read_header_line(reader: &mut BufReader<File>) -> Result<V> {
+        let mut line = Vec::new();
+        reader.take(65537).read_until(b'\n', &mut line)?;
+        ensure!(line.len() <= 65536 && line.last() == Some(&b'\n'),
+            "原生会话头部不完整或超出安全上限");
+        serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!("原生会话头部格式无效"))
+    }
+    // v19.9.2 journals commonly start with a fixed-size title slot, then
+    // the true session header. Older journals may begin with the header.
+    let first = read_header_line(&mut reader)?;
+    let header = if first["type"] == "title" && first["v"] == 1 {
+        read_header_line(&mut reader)?
+    } else {
+        first
+    };
     ensure!(header["type"] == "session" && header["id"] == expected_id,
         "原生会话头部与预期 ID 不一致");
     let cwd = header["cwd"].as_str().context("原生会话缺少项目路径")?;
@@ -199,12 +210,14 @@ mod tests {
         let child = uuid::Uuid::new_v4().to_string();
         let path = root.join("branch.jsonl");
         let header = json!({"type":"session","id":child,"cwd":root,"parentSession":parent,"forkTrigger":"fork"});
-        fs::write(&path,format!("{header}\n")).unwrap();
+        fs::write(&path,format!("{{\"type\":\"title\",\"v\":1,\"title\":\"fixture\"}}\n{header}\n")).unwrap();
         let (_, read) = journal_header(&path,&child,&root).unwrap();
         verify_parent(&read,&parent).unwrap();
         assert!(journal_header(&path,&parent,&root).is_err());
         assert!(verify_parent(&read,&child).is_err());
         assert!(verify_parent(&json!({"parentSession":parent,"forkTrigger":"automatic"}),&parent).is_err());
+        fs::write(&path,format!("{header}\n")).unwrap();
+        journal_header(&path,&child,&root).unwrap();
         fs::write(&path, format!("{header}")).unwrap();
         assert!(journal_header(&path,&child,&root).is_err());
     }
