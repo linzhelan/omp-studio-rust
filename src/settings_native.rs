@@ -4,10 +4,10 @@
 use crate::{data, rpc};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-#[path = "settings_skill.rs"]
-mod skill_update;
 #[path = "settings_local.rs"]
 mod local_config;
+#[path = "settings_skill.rs"]
+mod skill_update;
 use serde_json::{Map, Value as V, json};
 pub use skill_update::{
     PreparedSkillUpdate, SkillProvenance, apply_skill_update, prepare_skill_update,
@@ -302,7 +302,9 @@ fn sanitized_url(v: &V) -> String {
 
 /// Offline profile path is resolved locally from the pinned OMP rules.
 /// Never start OMP just to inspect native config.
-pub fn agent_dir(project:&Path)->Result<PathBuf> {local_config::agent_dir(project)}
+pub fn agent_dir(project: &Path) -> Result<PathBuf> {
+    local_config::agent_dir(project)
+}
 fn plain_dir(dir: &Path, create: bool) -> Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => ensure!(
@@ -1417,42 +1419,77 @@ pub fn save_skill(
     data::atomic(&preview.row.file, content.as_bytes())
 }
 
-fn configured_models(providers:&[ProviderRow])->Vec<ModelRow> {
-    providers.iter().flat_map(|provider|provider.models.iter().map(|model|ModelRow{
-        provider:provider.id.clone(),id:model.id.clone(),selector:format!("{}/{}",provider.id,model.id),
-        name:model.name.clone(),context_window:model.context,max_tokens:model.output,reasoning:model.reasoning,
-    })).collect()
+fn configured_models(providers: &[ProviderRow]) -> Vec<ModelRow> {
+    providers
+        .iter()
+        .flat_map(|provider| {
+            provider.models.iter().map(|model| ModelRow {
+                provider: provider.id.clone(),
+                id: model.id.clone(),
+                selector: format!("{}/{}", provider.id, model.id),
+                name: model.name.clone(),
+                context_window: model.context,
+                max_tokens: model.output,
+                reasoning: model.reasoning,
+            })
+        })
+        .collect()
 }
 /// Offline inventory reads native configuration only. In particular OMP
 /// `models ls` uses online-if-uncached and is not an offline command.
 pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inventory> {
     let agent = agent_dir(&project)?;
-    let mut inv = Inventory {agent:agent.clone(),project:project.clone(),runtime:runtime.clone(),..Default::default()};
+    let mut inv = Inventory {
+        agent: agent.clone(),
+        project: project.clone(),
+        runtime: runtime.clone(),
+        ..Default::default()
+    };
     match provider_rows(&agent) {
-        Ok(rows)=>{inv.models=configured_models(&rows);inv.providers=rows;}
-        Err(e)=>inv.warnings.push(format!("自定义服务商配置：{e}")),
+        Ok(rows) => {
+            inv.models = configured_models(&rows);
+            inv.providers = rows;
+        }
+        Err(e) => inv.warnings.push(format!("自定义服务商配置：{e}")),
     }
     if online {
         // Explicitly confirmed online query only. Pinned OMP non-refresh
         // models-cli disables command-backed credentials. Never use
         // `models refresh` here: it can execute arbitrary !command config.
-        match omp(&runtime,&project,&["models","--json","--no-extensions"],45)
-            .and_then(|out|serde_json::from_str::<V>(&out).map_err(|_|anyhow::anyhow!("无法解析模型列表")))
-            .and_then(|root|serde_json::from_value::<Vec<ModelRow>>(root["models"].clone()).map_err(|_|anyhow::anyhow!("模型目录响应格式不支持"))) {
-            Ok(models)=>{inv.models=models;inv.online_catalog=true;}
-            Err(e)=>inv.warnings.push(format!("在线模型目录未完成，保留本地配置：{e}")),
+        match omp(
+            &runtime,
+            &project,
+            &["models", "--json", "--no-extensions"],
+            45,
+        )
+        .and_then(|out| {
+            serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析模型列表"))
+        })
+        .and_then(|root| {
+            serde_json::from_value::<Vec<ModelRow>>(root["models"].clone())
+                .map_err(|_| anyhow::anyhow!("模型目录响应格式不支持"))
+        }) {
+            Ok(models) => {
+                inv.models = models;
+                inv.online_catalog = true;
+            }
+            Err(e) => inv
+                .warnings
+                .push(format!("在线模型目录未完成，保留本地配置：{e}")),
         }
     }
-    for scope in [Scope::User,Scope::Project] {
-        if scope==Scope::Project && !project.is_dir(){continue;}
-        match mcp_rows(&agent,&project,scope) {
-            Ok(rows)=>inv.mcps.extend(rows),
-            Err(e)=>inv.warnings.push(format!("{} MCP：{e}",scope.label())),
+    for scope in [Scope::User, Scope::Project] {
+        if scope == Scope::Project && !project.is_dir() {
+            continue;
         }
-        for enabled in [true,false] {
-            match scan_skills(&agent,&project,scope,enabled){
-                Ok(rows)=>inv.skills.extend(rows),
-                Err(e)=>inv.warnings.push(format!("{} 技能：{e}",scope.label())),
+        match mcp_rows(&agent, &project, scope) {
+            Ok(rows) => inv.mcps.extend(rows),
+            Err(e) => inv.warnings.push(format!("{} MCP：{e}", scope.label())),
+        }
+        for enabled in [true, false] {
+            match scan_skills(&agent, &project, scope, enabled) {
+                Ok(rows) => inv.skills.extend(rows),
+                Err(e) => inv.warnings.push(format!("{} 技能：{e}", scope.label())),
             }
         }
     }
@@ -1467,12 +1504,24 @@ mod tests {
     use super::*;
     #[test]
     fn local_model_list_is_only_explicit_config_rows() {
-        let rows=vec![ProviderRow{id:"my-local".into(),url:"http://localhost:11434/v1".into(),api:"openai-completions".into(),discovery:true,
-            models:vec![ConfigModel{id:"model".into(),name:"Local".into(),context:4096,output:1024,reasoning:false,images:false}]}];
-        let list=configured_models(&rows);
-        assert_eq!(list.len(),1);
-        assert_eq!(list[0].key(),"my-local/model");
-        assert_eq!(list[0].context_window,4096);
+        let rows = vec![ProviderRow {
+            id: "my-local".into(),
+            url: "http://localhost:11434/v1".into(),
+            api: "openai-completions".into(),
+            discovery: true,
+            models: vec![ConfigModel {
+                id: "model".into(),
+                name: "Local".into(),
+                context: 4096,
+                output: 1024,
+                reasoning: false,
+                images: false,
+            }],
+        }];
+        let list = configured_models(&rows);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key(), "my-local/model");
+        assert_eq!(list[0].context_window, 4096);
         assert!(configured_models(&[]).is_empty());
     }
     #[test]

@@ -140,7 +140,7 @@ impl Studio {
         if self.settings_panel.busy {
             return;
         }
-        self.settings_panel.catalog_confirm=false;
+        self.settings_panel.catalog_confirm = false;
         if self.settings_panel.loaded_project != self.project {
             self.settings_panel.skill_update_pending = None;
             self.discard_skill_stage();
@@ -152,12 +152,27 @@ impl Studio {
         let runtime = self.store.runtime.clone();
         let p = project.clone();
         let r = runtime.clone();
-        let expected=if online{self.settings_panel.inventory.as_ref().filter(|i|i.project==project&&i.runtime==runtime).map(|i|i.agent.clone())}else{None};
+        let expected = if online {
+            self.settings_panel
+                .inventory
+                .as_ref()
+                .filter(|i| i.project == project && i.runtime == runtime)
+                .map(|i| i.agent.clone())
+        } else {
+            None
+        };
         self.job(
-            move || Ok((||{
-                if online {ensure!(expected.as_ref()==Some(&native::agent_dir(&project)?),"OMP 配置目录或项目已改变；请先刷新本地配置并重新确认");}
-                native::inventory(runtime,project,online)
-            })()),
+            move || {
+                Ok((|| {
+                    if online {
+                        ensure!(
+                            expected.as_ref() == Some(&native::agent_dir(&project)?),
+                            "OMP 配置目录或项目已改变；请先刷新本地配置并重新确认"
+                        );
+                    }
+                    native::inventory(runtime, project, online)
+                })())
+            },
             move |s, result| {
                 s.settings_panel.busy = false;
                 if s.project != p || s.store.runtime != r {
@@ -166,7 +181,11 @@ impl Studio {
                 }
                 match result {
                     Ok(inv) => {
-                        let message=if inv.online_catalog {"已完成明确触发的 OMP 目录查询"}else{"已读取本地 OMP 配置（在线目录需明确查询）"};
+                        let message = if inv.online_catalog {
+                            "已完成明确触发的 OMP 目录查询"
+                        } else {
+                            "已读取本地 OMP 配置（在线目录需明确查询）"
+                        };
                         s.settings_panel.inventory = Some(inv);
                         s.info(message);
                     }
@@ -207,7 +226,10 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新后再操作");
+                    ensure!(
+                        native::agent_dir(&project)? == agent,
+                        "OMP 配置目录已改变，请刷新后再操作"
+                    );
                     work(&agent, &project)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("配置后台操作异常终止")));
@@ -524,7 +546,8 @@ impl Studio {
                 && inv.models.iter().any(|m| m.key() == target.key()),
             "模型目录已改变，请刷新后重试"
         );
-        let agent=inv.agent.clone();let project=self.project.clone();
+        let agent = inv.agent.clone();
+        let project = self.project.clone();
         let runtime = self.store.runtime.clone();
         let expected_runtime = runtime.clone();
         let key = target.key();
@@ -538,7 +561,10 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
+                    ensure!(
+                        native::agent_dir(&project)? == agent,
+                        "OMP 配置目录已改变，请刷新"
+                    );
                     probe::test_model(
                         &runtime,
                         &target.provider,
@@ -1031,7 +1057,9 @@ impl Studio {
                 );
             }
             if models.is_empty() {
-                catalog = catalog.child(hint("当前目录没有匹配模型。可配置自定义服务商，或明确发起在线查询。"));
+                catalog = catalog.child(hint(
+                    "当前目录没有匹配模型。可配置自定义服务商，或明确发起在线查询。",
+                ));
             }
             if models.len() > 40 {
                 catalog = catalog.child(
@@ -1516,7 +1544,10 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
+                    ensure!(
+                        native::agent_dir(&project)? == agent,
+                        "OMP 配置目录已改变，请刷新"
+                    );
                     native::prepare_skill_update(&agent, &project, &row)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("技能暂存操作异常终止")));
