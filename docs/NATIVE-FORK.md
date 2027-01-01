@@ -17,4 +17,4 @@
 - HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 指向 http://127.0.0.1:9，NO_PROXY=localhost,127.0.0.1；测试不使用任何真实凭据。
 - 执行 `cargo test official_omp_native_fork_loopback -- --ignored --nocapture`。测试使用实际 Agent/RPC 连接和模型 fixture，核对 fork 本身不改变源文件字节、显式重连源时原消息不变（OMP 可追加自身 activation 元数据）、子会话重连后继承上下文且后续新用量不改写源文件。
 
-已用校验 SHA-256 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f` 的官方 Linux OMP 与仓库回环 fixture 做协议级实测：实际 native fork 成功；journal v19.9.2 的首行是可选 title slot、第二行是真实 session header；新 UUID/parent/cwd、原字节、15→15 继承 Token 均通过，两会话独立重连并执行分支独立新消息后，源文件不被分支改写。此为协议 smoke，Rust GUI 集成测试另行运行。
+已用校验 SHA-256 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f` 的官方 Linux OMP 与仓库回环 fixture 做协议级实测：实际 native fork 成功；journal v19.9.2 的首行是可选 title slot、第二行是真实 session header；新 UUID/parent/cwd、原字节、15→15 继承 Token 均通过，两会话独立重连并执行分支独立新消息后，源文件不被分支改写。此外，独立 checkout 实际编译/link 整个 GPUI 应用测试目标后，`cargo test native_fork` 结果 3 passed / 1 ignored；以同样隔离回环 profile 执行已编译的 `rpc::native_fork::tests::official_omp_native_fork_loopback`，1 passed（4.36s）。真实 Agent 的完整 fork、打开源/子文件和独立用量全部通过。菜单交互的人工 GUI 验收另行进行。
