@@ -154,3 +154,9 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - Linux debug 原生程序编译成功，使用 X11 与软件 Vulkan 运行。可重复造数：`python3 scripts/gui-fixture.py /新建的测试目录 --messages 100003`，以该目录下的 profile 作为 OMP_STUDIO_HOME；无模型调用。实际打开 100003 条合成历史（仅显示 99964–100003）、展开两层真实目录到 sample.rs、浏览 99924–99963、查找第 3 条唯一结果、点击原文定位到 1–40；独立对话窗仍保持最新页，实际内嵌图像与外部图片占位清晰可见。点击实际缩略图打开 240×120 合成图片的独立适屏预览，并关闭回到对话。
 - 截图均取自正在运行的实际 GPUI 程序（隔离测试项目/合成内容）：[10 万条历史与文件树](transcript-100k.png)、[旧页](transcript-older.png)、[搜索](transcript-search.png)、[原文定位](transcript-located.png)、[独立窗口](transcript-popout.png)、[图片预览](image-preview.png)、[Git AI 暂存差异](git-ai-preview.png)、[本地模型真实建议](git-ai-suggested.png)、[明确填入但未提交](git-ai-filled.png)。
 - 待验收：第三轮 Linux release 与 Windows 门禁及安装脚本，Windows 真实桌面 DPI/IME、实际商业模型/系统密钥库、原生分支/工具和 Skills/MCP 更多实机交互、多子 Agent 真实工作流。明确区分本地合成模型和商用服务。
+
+### 0.1.1 第三版实际交付
+
+2027-01-02，[第三版 0.1.1](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-282bbb9b) 源码 `282bbb9b733edd387455e0e51a40e5d623e7af84` 已公开发布。Windows [CI 53207016838](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016838) 两项任务成功：五项门禁，96 通过、0 失败、3 外部测试忽略；便携 ZIP 五份 payload 与构建完全一致；**实际 per-user MSI 安装、版本、开始菜单快捷方式、原生 Windows 窗口启动、正常关闭、实际卸载及文件/快捷方式清理全部成功**（hosted Windows runner 日志）。仍未在真实用户设备验证不同 DPI/IME，未测试已有安装升级。发布清单自身 SHA256 与 API 一致，MSI 204484608 字节、ZIP 208125241 字节，两个摘要均与发布 API 一致。
+
+第三轮本机 Linux `cargo build --release --locked --offline` 成功（58 MiB 主程序，不含 OMP）；与先前 fmt/check/clippy/test 102 项组成全五项门禁，两个官方 OMP 回环烟测另通过。新增 Linux [CI 53207016762](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016762) 已过前四项，release 正在运行；以任务最终结果为准。

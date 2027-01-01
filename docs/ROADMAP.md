@@ -75,3 +75,5 @@ cargo build --release --locked
 ### 第三轮集成验收
 
 0.1.1 已集成原生有界聊天（100003 条历史实际分页、搜索与原文定位）、图片独立预览、实际文件目录展开、原生输入补全、带明确确认的 Git AI 说明、本地加密偏好与 Skill 备份恢复。Linux 全目标/Clippy/102 项常规测试及两项实际官方 OMP 本地烟测通过，第三轮自动发布门禁继续进行。下一轮按原生协议严格补齐会话分支及 Agent Hub 子任务真实交互，完善安全和模型/权限/终端/文件操作细节，实际 Windows DPI/IME 仍需合适设备。不要将合成历史或 localhost fixture 当作生产服务商验证。
+
+第三版 0.1.1 实际交付：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-282bbb9b)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016838)；Windows hosted runner 确认实际安装、原生窗口启动和正常关闭、安装卸载、五项构建检查已成功。Linux 本地 release 58 MiB 已构建，全五项门禁成功。Windows 用户真机 DPI/IME 和旧版升级仍待验证。下一轮实质开发继续，不将预览版称作全部功能最终完成。
