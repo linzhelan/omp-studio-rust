@@ -3,7 +3,7 @@
 #[path = "settings_native.rs"]
 mod native;
 #[path = "settings_probe.rs"]
-mod probe;
+pub(crate) mod probe;
 #[path = "settings_update.rs"]
 mod updates;
 use super::*;
@@ -68,6 +68,8 @@ pub struct Panel {
     accounts: Vec<probe::Account>,
     confirm_logout: Option<probe::Account>,
     account_status: String,
+    auth_enable_pending: Option<(PathBuf, PathBuf)>,
+    auth_login_pending: Option<(String, PathBuf)>,
 }
 struct ActiveProbe {
     key: String,
@@ -141,6 +143,8 @@ impl Studio {
             return;
         }
         self.settings_panel.catalog_confirm = false;
+        self.settings_panel.auth_enable_pending = None;
+        self.settings_panel.auth_login_pending = None;
         if self.settings_panel.loaded_project != self.project {
             self.settings_panel.skill_update_pending = None;
             self.discard_skill_stage();
@@ -850,6 +854,93 @@ impl Studio {
         }
         panel.child(hint("账号由 OMP 自动选择与轮换。添加账号请走官方登录；Studio 设置表单不采集密钥。OMP RPC 不支持安全秘密输入。"))
     }
+    fn request_local_encryption_preference(&mut self) -> Result<()> {
+        ensure!(!self.settings_panel.busy, "请等待当前配置操作");
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先读取本地 OMP 配置")?;
+        ensure!(
+            inv.project == self.project && inv.runtime == self.store.runtime,
+            "配置已改变，请刷新"
+        );
+        let posture = inv.auth_posture.as_ref().context("无法确认加密偏好")?;
+        ensure!(
+            posture.can_enable,
+            "当前有环境覆盖、已请求加密或配置不可安全修改"
+        );
+        self.settings_panel.auth_enable_pending =
+            Some((inv.agent.clone(), posture.config_file.clone()));
+        Ok(())
+    }
+    fn apply_local_encryption_preference(&mut self) -> Result<()> {
+        let (agent, path) = self
+            .settings_panel
+            .auth_enable_pending
+            .take()
+            .context("请先确认启用偏好")?;
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新本地配置")?;
+        ensure!(
+            inv.project == self.project
+                && inv.runtime == self.store.runtime
+                && inv.agent == agent
+                && inv
+                    .auth_posture
+                    .as_ref()
+                    .is_some_and(|p| p.can_enable && p.config_file == path),
+            "配置范围或加密偏好已改变，请重新确认"
+        );
+        self.settings_work(
+            "已保存 auth.encrypt=true 加密偏好；未检查实际存储、未迁移任何凭据",
+            move |a, p| native::enable_preference(a, p),
+        )
+    }
+    fn auth_security_card(&self, cx: &C) -> Div {
+        let state = &self.settings_panel;
+        let posture = state
+            .inventory
+            .as_ref()
+            .and_then(|i| i.auth_posture.as_ref());
+        let mut card=card()
+            .child(section_title("凭据安全","仅在本机读取 OMP 加密配置偏好；不读取 API Key、令牌、认证数据库或 OS 凭据库，不启动 OMP 进程。"))
+            .child(text("加密偏好 = 请求尝试加密，不证明凭据已加密。OMP 19.9.2 在系统凭据库不可用时仍可能写入未加密凭据。").text_color(rgb(RED)));
+        if let Some(p) = posture {
+            let risk = matches!(
+                p.preference,
+                native::EncryptionPreference::Disabled | native::EncryptionPreference::Unknown
+            );
+            card=card.child(text(p.preference.label()).text_color(rgb(if risk{RED}else{INK})))
+                .child(hint(format!("偏好来源：{}",p.source)))
+                .child(hint(format!("本地配置：{}",p.config_file.display())))
+                .when(p.broker,|d|d.child(hint("检测到外部凭据服务配置（不显示地址或令牌、不连接）。本地加密偏好不代表远端存储安全。")))
+                .when(p.broker_uncertain,|d|d.child(hint("发现 .env 可能配置外部凭据服务；未读取其值、未连接。")))
+                .when(p.preference==native::EncryptionPreference::Disabled,|d|d.child(hint("当前偏好关闭。官方 OMP 在此模式下还可能解除已加密的本地凭据；请先审核偏好后再登录。")))
+                .when(p.can_enable,|d|d.child(action(cx,"auth-pref-enable","开启加密偏好",|s,_,_|s.request_local_encryption_preference())));
+            if !p.can_enable && p.preference != native::EncryptionPreference::Requested {
+                card=card.child(hint("无法在此可靠覆盖环境/配置。请先审核 OMP_AUTH_ENCRYPT 或 .env 等配置，再刷新本地偏好。"));
+            }
+        } else {
+            card = card.child(hint(
+                "尚未安全读取本地加密偏好。即使 OMP 能登录，也不能据此证明其存储安全。",
+            ));
+        }
+        if let Some((_, path)) = &state.auth_enable_pending {
+            card=card.child(div().border_1().border_color(rgb(LINE)).rounded_md().p_3().flex().flex_col().gap_2()
+                .child(title("确认修改加密偏好？"))
+                .child(hint(format!("只将 {} 的 auth.encrypt 设为布尔值 true，保留其他键。YAML 格式及注释会重新序列化。",path.display())))
+                .child(hint("不会读取、导入、迁移或重新加密已有凭据；未来 OMP 写入时仍可能回退到未加密存储。"))
+                .child(row().child(action(cx,"auth-pref-cancel","取消",|s,_,_|{s.settings_panel.auth_enable_pending=None;Ok(())}))
+                    .child(action(cx,"auth-pref-confirm","确认仅保存偏好",|s,_,_|s.apply_local_encryption_preference()))));
+        }
+        card.child(row().child(btn(cx,"刷新本地偏好",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())}))
+            .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
+            .child(hint("Studio 尚不提供安全的图形化密钥录入。OMP 的官方登录由用户主动打开，仍须确认操作系统凭据库及其存储策略。"))
+    }
     fn runtime_settings(&self, cx: &C) -> Div {
         col().gap_4().child(card()
             .child(row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
@@ -860,7 +951,7 @@ impl Studio {
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
-                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.discard_skill_stage();
+                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -868,19 +959,20 @@ impl Studio {
             .child(hint("Runtime 的安装与更新由官方安装器/更新命令负责。便携版请保留同目录的 omp.exe。")))
             .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
                 .child(row()
-                    .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,w,cx|s.settings_terminal("OMP 登录",&["login"],w,cx)))
+                    .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,_,_|{s.settings_panel.auth_login_pending=Some((s.store.runtime.clone(),s.project.clone()));Ok(())}))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
                 .child(row()
                     .child(btn(cx,"官方渠道检查（不安装）",I::Redo2,|s,w,cx|s.settings_terminal("OMP 官方更新检查",&["update","--check"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
                 .child(hint("官方登录支持 OAuth 和服务商实际支持的密钥输入。在 Windows 中，OMP 可使用 Windows 凭据管理器保护其加密主密钥。")))
-            .child(card().child(section_title("凭据安全","Studio 设置表单不采集或保存 API Key。请在 OMP 官方登录中完成输入。"))
-                .child(hint("建议先在操作系统中确认凭据管理器可用，并在 OMP 中将 auth.encrypt 设为 true。以下按钮只检查该设置偏好，不读取 API Key、主密钥或账号凭据。"))
-                .child(row()
-                    .child(btn(cx,"检查加密偏好",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 凭据加密设置",&["config","get","auth.encrypt"],w,cx)))
-                    .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
-                .child(hint("需要启用加密偏好时，可在 OMP 终端运行：omp config set auth.encrypt true"))
-                .child(text("注意：auth.encrypt=true 不代表已成功加密。如果操作系统凭据库不可用，OMP 19.9.2 仍可能写入未加密凭据；不能将该设置视为加密成功证明。").text_color(rgb(RED))))
+            .when(self.settings_panel.auth_login_pending.is_some(),|d|d.child(card().child(title("确认打开 OMP 官方登录？"))
+                .child(hint("这将启动 OMP 官方进程；运行时可能联系提供商或解析配置的凭据命令。Studio 不采集密钥。即使加密偏好开启，OMP 仍可能在系统凭据库不可用时回退到未加密存储。"))
+                .child(row().child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
+                    .child(action(cx,"official-login-confirm","确认打开官方登录",|s,w,cx|{
+                        ensure!(s.settings_panel.auth_login_pending.take()==Some((s.store.runtime.clone(),s.project.clone())),"运行时或项目已改变，请重新确认");
+                        s.settings_terminal("OMP 登录",&["login"],w,cx)
+                    })))))
+            .child(self.auth_security_card(cx))
             .child(self.accounts_settings(cx))
             .child(self.runtime_update_card(cx))
     }

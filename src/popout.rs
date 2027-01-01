@@ -1,10 +1,13 @@
 // A secondary window shares the running agent and history, but keeps an independent saved draft.
 use super::*;
+use chat::transcript::{PREVIEW_BYTES, Pager, live_preview, preview};
 struct Popout {
     studio: Entity<Studio>,
     session: usize,
     input: Field,
     scroll: ScrollHandle,
+    pager: Pager,
+    expanded: HashSet<usize>,
     error: String,
 }
 pub fn open(i: usize, cx: &mut C) -> Result<()> {
@@ -42,8 +45,31 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
         move |w, cx| {
             let panel = cx.new(|cx: &mut Context<Popout>| {
                 cx.observe(&studio, |view, _, cx| {
-                    view.scroll.scroll_to_bottom();
+                    if view
+                        .pager
+                        .should_follow(chat::transcript_position(&view.scroll))
+                    {
+                        view.scroll.scroll_to_bottom();
+                    }
                     cx.notify();
+                })
+                .detach();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        Timer::after(Duration::from_millis(250)).await;
+                        if this
+                            .update(cx, |view, cx| {
+                                let position = chat::transcript_position(&view.scroll);
+                                if view.pager.should_follow(position) && !position.at_bottom() {
+                                    view.scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 })
                 .detach();
                 let input = cx.new(|cx| {
@@ -62,11 +88,15 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                     },
                 )
                 .detach();
+                let scroll = ScrollHandle::new();
+                scroll.scroll_to_bottom();
                 Popout {
                     studio,
                     session: i,
                     input,
-                    scroll: ScrollHandle::new(),
+                    scroll,
+                    pager: Pager::default(),
+                    expanded: HashSet::new(),
                     error: String::new(),
                 }
             });
@@ -115,6 +145,8 @@ impl Popout {
         match result {
             Ok(()) => {
                 self.error.clear();
+                self.pager.latest();
+                self.scroll.scroll_to_bottom();
                 self.input.update(cx, |f, cx| f.set_value("", w, cx));
             }
             Err(e) => self.error = format!("{e:#}"),
@@ -237,11 +269,24 @@ impl Popout {
 impl Render for Popout {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let i = self.session;
-        // Clone the displayed transcript before constructing Markdown views, whose
-        // keyed state is updated through the mutable app context.
-        let (session, partial, busy, request, steering) = {
+        // Detached windows keep their own pager and scroll position. Clone only
+        // the mounted message page, never the session's entire history.
+        let (
+            title_text,
+            project,
+            total,
+            range,
+            visible,
+            partial,
+            partial_images,
+            busy,
+            request,
+            steering,
+            tail,
+            following,
+        ) = {
             let studio = self.studio.read(cx);
-            let Some(s) = studio
+            let Some(session) = studio
                 .store
                 .sessions
                 .get(i)
@@ -249,59 +294,233 @@ impl Render for Popout {
             else {
                 return col().size_full().p_5().child(title("此会话已关闭"));
             };
+            let total = session.messages.len();
+            let range = self
+                .pager
+                .range(total, chat::transcript_position(&self.scroll));
+            let tail = self.pager.is_tail();
+            let following = self.pager.following();
+            if following && !chat::transcript_position(&self.scroll).at_bottom() {
+                self.scroll.scroll_to_bottom();
+            }
             let live = studio.agents.get(&i).map(|a| &a.state);
             (
-                s.clone(),
-                live.map(|l| l.partial.clone()).unwrap_or_default(),
+                session.title.clone(),
+                name(&session.project),
+                total,
+                range.clone(),
+                range
+                    .map(|j| {
+                        let message = &session.messages[j];
+                        let full = self.expanded.contains(&j);
+                        let (display, shortened) = preview(&message.text, full);
+                        (
+                            j,
+                            message.role.clone(),
+                            message.time.clone(),
+                            display.to_owned(),
+                            full,
+                            shortened,
+                            message.text.len() > PREVIEW_BYTES,
+                            message.images.clone(),
+                            message.images_omitted,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                if tail {
+                    live.map(|l| l.partial.clone()).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                if tail { live.map(|l| l.partial_images.clone()).unwrap_or_default() } else { Vec::new() },
                 live.is_some_and(|l| l.busy),
                 live.and_then(|l| l.requests.front().cloned()),
                 studio.chat_mode.get(&i).copied().unwrap_or(false),
+                tail,
+                following,
             )
         };
+        let first = if range.is_empty() { 0 } else { range.start + 1 };
+        let navigation = row()
+            .gap_2()
+            .flex_wrap()
+            .child(hint(format!("显示 {first}–{} / {total} 条消息", range.end)))
+            .child(spacer())
+            .when(range.start > 0, |d| {
+                d.child(Self::action(cx, "pop-older", "更早消息", |p, _, cx| {
+                    p.pager.previous();
+                    p.scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }))
+            })
+            .when(range.end < total, |d| {
+                d.child(Self::action(
+                    cx,
+                    "pop-newer",
+                    "更新消息",
+                    move |p, _, cx| {
+                        let total = p
+                            .studio
+                            .read(cx)
+                            .store
+                            .sessions
+                            .get(i)
+                            .map_or(0, |s| s.messages.len());
+                        p.pager.next(total);
+                        p.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(!tail || !following, |d| {
+                d.child(Self::action(
+                    cx,
+                    "pop-latest",
+                    if range.end < total {
+                        format!("回到最新 · {} 条", total - range.end)
+                    } else {
+                        "回到最新".into()
+                    },
+                    |p, _, cx| {
+                        p.pager.latest();
+                        p.scroll.scroll_to_bottom();
+                        cx.notify();
+                    },
+                ))
+            });
         let mut msgs = scroll_list("messages").track_scroll(&self.scroll);
-        for (j, m) in session.messages.iter().enumerate() {
-            let content = if m.role == "OMP" {
-                chat::markdown(format!("pop-reply-{i}-{j}"), m.text.clone(), w, cx)
-                    .into_any_element()
+        for (j, role, time, display, full, shortened, long, images, images_omitted) in visible {
+            let content = if role == "OMP" {
+                chat::markdown(format!("pop-reply-{i}-{j}"), display, w, cx).into_any_element()
             } else {
-                text(&m.text).line_height(px(22.)).into_any_element()
+                text(display).line_height(px(22.)).into_any_element()
             };
-            let value = m.text.clone();
             msgs = msgs.child(
                 col()
                     .gap_2()
                     .p_2()
-                    .when(m.role == "你", |d| d.bg(rgb(TINT)))
+                    .when(role == "你", |d| d.bg(rgb(TINT)))
                     .child(
                         row()
-                            .child(hint(format!("{}   {}", m.role, m.time)))
+                            .child(hint(format!("{role}   {time}")))
                             .child(spacer())
                             .child(Self::action(
                                 cx,
                                 format!("pop-copy-{j}"),
                                 "复制",
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
+                                move |p, _, cx| {
+                                    let value = p
+                                        .studio
+                                        .read(cx)
+                                        .store
+                                        .sessions
+                                        .get(i)
+                                        .and_then(|s| s.messages.get(j))
+                                        .map(|m| m.text.clone());
+                                    if let Some(value) = value {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(value));
+                                    }
                                 },
                             )),
                     )
-                    .child(content),
+                    .child(content)
+                    .when(!images.is_empty() || images_omitted>0,|d|d.child(media::strip(&format!("pop-message-{i}-{j}"),&images,images_omitted)))
+                    .when(long, |d| {
+                        d.child(
+                            row()
+                                .gap_2()
+                                .when(shortened, |d| d.child(hint("长消息预览 · 可复制完整记录")))
+                                .child(Self::action(
+                                    cx,
+                                    format!("pop-expand-{j}"),
+                                    if full {
+                                        "收起长消息"
+                                    } else {
+                                        "展开完整消息"
+                                    },
+                                    move |p, _, cx| {
+                                        if !p.expanded.insert(j) {
+                                            p.expanded.remove(&j);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    }),
             );
         }
-        if busy {
-            msgs = msgs.child(hint("执行中…"));
+        if tail {
+            if busy {
+                msgs = msgs.child(hint("执行中…"));
+            }
+            if !partial.is_empty() {
+                let key = usize::MAX;
+                let full = self.expanded.contains(&key);
+                let (display, shortened) = live_preview(&partial, full);
+                msgs = msgs.child(
+                    col()
+                        .gap_2()
+                        .child(pill("流式回复"))
+                        .child(chat::markdown(
+                            format!("pop-live-{i}"),
+                            display.to_owned(),
+                            w,
+                            cx,
+                        ))
+                        .when(partial.len() > PREVIEW_BYTES, |d| {
+                            d.child(
+                                row()
+                                    .gap_2()
+                                    .when(shortened, |d| d.child(hint("正在显示最新部分")))
+                                    .child(Self::action(
+                                        cx,
+                                        "pop-live-expand",
+                                        if full {
+                                            "收起长回复"
+                                        } else {
+                                            "完整实时回复"
+                                        },
+                                        move |p, _, cx| {
+                                            if !p.expanded.insert(key) {
+                                                p.expanded.remove(&key);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
+                        }),
+                );
+            }
+            if !partial_images.is_empty() {
+                msgs=msgs.child(col().gap_1().child(hint("OMP · 流式图片")).child(media::strip(&format!("pop-live-image-{i}"),partial_images.iter().map(|(_,img)|img),0)));
+            }
+            if let Some(q) = &request {
+                msgs = msgs.child(self.question(q, cx));
+            }
         }
-        if !partial.is_empty() {
-            msgs = msgs.child(col().gap_2().child(pill("流式回复")).child(chat::markdown(
-                format!("pop-live-{i}"),
-                partial,
-                w,
-                cx,
-            )));
-        }
-        if let Some(q) = &request {
-            msgs = msgs.child(self.question(q, cx));
-        }
+        let live_notice = (!tail && (busy || request.is_some())).then(|| {
+            row()
+                .gap_2()
+                .rounded(px(8.))
+                .bg(rgb(GRAY))
+                .p_2()
+                .child(hint(if request.is_some() {
+                    "有待处理审批或回答。"
+                } else {
+                    "AI 仍在运行，此页保持阅读位置。"
+                }))
+                .child(spacer())
+                .child(Self::action(
+                    cx,
+                    "pop-live-task",
+                    "查看实时任务",
+                    |p, _, cx| {
+                        p.pager.latest();
+                        p.scroll.scroll_to_bottom();
+                        cx.notify();
+                    },
+                ))
+        });
         let mut actions = row()
             .child(hint("Enter 发送 · Shift+Enter 换行"))
             .child(spacer());
@@ -364,10 +583,12 @@ impl Render for Popout {
             .child(
                 row()
                     .child(badge(I::Bot))
-                    .child(title(&session.title).truncate())
+                    .child(title(title_text).truncate())
                     .child(spacer())
-                    .child(pill(name(&session.project))),
+                    .child(pill(project)),
             )
+            .child(navigation)
+            .when_some(live_notice, |d, notice| d.child(notice))
             .child(msgs)
             .child(text(&self.error).text_color(rgb(RED)))
             .child(

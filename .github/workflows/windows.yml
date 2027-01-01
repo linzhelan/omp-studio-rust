@@ -60,6 +60,9 @@ jobs:
           if-no-files-found: error
       - name: Build Windows installer
         run: ./scripts/installer.ps1
+      - name: Verify ZIP contents and MSI install/uninstall
+        shell: pwsh
+        run: ./scripts/verify-windows-package.ps1
       - name: Generate download checksums
         shell: pwsh
         run: |

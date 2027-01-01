@@ -4,8 +4,11 @@
 use crate::{data, rpc};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+#[path = "settings_auth.rs"]
+mod auth_posture;
 #[path = "settings_local.rs"]
 mod local_config;
+pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
 #[path = "settings_skill.rs"]
 mod skill_update;
 use serde_json::{Map, Value as V, json};
@@ -136,6 +139,7 @@ pub struct SkillPreview {
 pub struct Inventory {
     pub agent: PathBuf,
     pub online_catalog: bool,
+    pub auth_posture: Option<AuthPosture>,
     pub project: PathBuf,
     pub runtime: String,
     pub models: Vec<ModelRow>,
@@ -1445,6 +1449,12 @@ pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inve
         runtime: runtime.clone(),
         ..Default::default()
     };
+    match auth_posture::read_posture(&agent, &project) {
+        Ok(posture) => inv.auth_posture = Some(posture),
+        Err(_) => inv
+            .warnings
+            .push("无法安全判断 OMP 凭据加密偏好；未读取账号凭据或数据库".into()),
+    }
     match provider_rows(&agent) {
         Ok(rows) => {
             inv.models = configured_models(&rows);

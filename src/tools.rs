@@ -18,43 +18,110 @@ fn terminal_cell(bounds: &Bounds<Pixels>, position: Point<Pixels>, size: (u16, u
 }
 
 impl Studio {
+    fn read_tree_requests(&mut self, requests: Vec<file_tree::Request>) {
+        if requests.is_empty() {
+            return;
+        }
+        let project = self.project.clone();
+        self.job(
+            move || {
+                let results = requests
+                    .into_iter()
+                    .map(|request| {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            directory(&project, &request.path)
+                        }))
+                        .map_err(|_| "目录读取异常中止".to_owned())
+                        .and_then(|result| result.map_err(|err| format!("{err:#}")));
+                        (request, result)
+                    })
+                    .collect::<Vec<_>>();
+                Ok((project, results))
+            },
+            |s, (project, results)| {
+                if s.project != project {
+                    return;
+                }
+                for (request, result) in results {
+                    s.file_tree.complete(request, result);
+                }
+                s.file_dir = s.file_tree.closest_open(&s.file_dir);
+                s.advance_tree_reveal();
+            },
+        );
+    }
+    pub fn refresh_tree(&mut self, all: bool) {
+        let requests = self.file_tree.refresh(all);
+        self.read_tree_requests(requests);
+    }
+    fn ensure_tree_root(&mut self) {
+        if let file_tree::Expand::Request(request) = self.file_tree.expand(Path::new("")) {
+            self.read_tree_requests(vec![request]);
+        }
+    }
+    pub fn toggle_tree_dir(&mut self, path: &Path) -> Result<()> {
+        self.file_reveal = None;
+        if self.file_tree.expanded(path) {
+            self.file_tree.collapse(path);
+            self.file_dir = self.file_tree.closest_open(&self.file_dir);
+            return Ok(());
+        }
+        match self.file_tree.expand(path) {
+            file_tree::Expand::Request(request) => {
+                self.file_dir = path.to_owned();
+                self.read_tree_requests(vec![request]);
+            }
+            file_tree::Expand::AlreadyOpen => self.file_dir = path.to_owned(),
+            file_tree::Expand::Hidden => anyhow::bail!("目录已不在当前树中，请刷新"),
+            file_tree::Expand::Limit => anyhow::bail!("已达展开目录或深度上限，请先折叠部分目录"),
+        }
+        Ok(())
+    }
+    fn collapse_tree(&mut self) {
+        self.file_reveal = None;
+        self.file_tree.reset();
+        self.file_dir.clear();
+        self.ensure_tree_root();
+    }
     pub fn index(&mut self, cx: &C) {
         let p = self.project.clone();
-        let dir = self.file_dir.clone();
-        let q = self.val("filter", cx);
+        let q = self.val("filter", cx).trim().to_owned();
         let content = self.content_search;
         self.file_generation = self.file_generation.wrapping_add(1);
         let generation = self.file_generation;
-        self.file_loading = true;
+        self.file_loading = false;
         self.file_truncated = false;
+        self.file_search_query = q.clone();
+        self.file_search_content = content;
         self.files.clear();
-        self.file_dirs.clear();
         self.hits.clear();
+        if q.is_empty() && !content {
+            self.refresh_tree(true);
+            return;
+        }
+        self.ensure_tree_root();
+        if q.is_empty() {
+            return;
+        }
+        self.file_loading = true;
         self.job(
             move || {
                 let result = if content {
-                    search_content(&p, q.trim())
-                        .map(|r| (Vec::new(), HashSet::new(), r.hits, r.truncated))
+                    search_content(&p, &q).map(|r| (Vec::new(), r.hits, r.truncated))
                 } else {
-                    let list = if q.trim().is_empty() {
-                        directory(&p, &dir)
-                    } else {
-                        find_files(&p, &q)
-                    };
-                    list.map(|r| (r.paths, r.directories, Vec::new(), r.truncated))
+                    find_files(&p, &q).map(|r| (r.paths, Vec::new(), r.truncated))
                 };
                 Ok((p, generation, result))
             },
             |s, (p, generation, result)| {
-                // 丢弃旧项目、旧关键词或旧目录的异步完成结果。
+                // Drop stale searches without disturbing expanded folders.
                 if s.project != p || s.file_generation != generation {
                     return;
                 }
                 s.file_loading = false;
                 match result {
-                    Ok((paths, dirs, hits, truncated)) => {
+                    Ok((paths, hits, truncated)) => {
                         s.files = paths;
-                        s.file_dirs = dirs;
                         s.hits = hits;
                         s.file_truncated = truncated;
                     }
@@ -63,11 +130,32 @@ impl Studio {
             },
         );
     }
+    fn select_creation_dir(&mut self, path: PathBuf) {
+        self.file_reveal = None;
+        self.file_dir = self.file_tree.closest_open(&path);
+    }
+    fn reveal_tree_dir(&mut self, path: PathBuf) {
+        self.file_reveal = Some(path);
+        self.advance_tree_reveal();
+    }
+    fn advance_tree_reveal(&mut self) {
+        let Some(target) = self.file_reveal.clone() else {
+            return;
+        };
+        match self.file_tree.reveal(&target) {
+            file_tree::Reveal::Request(request) => self.read_tree_requests(vec![request]),
+            file_tree::Reveal::Waiting => {}
+            file_tree::Reveal::Done(path) => {
+                self.file_reveal = None;
+                self.file_dir = path;
+            }
+        }
+    }
     pub fn enter_directory(&mut self, path: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
-        self.file_dir = path;
         self.content_search = false;
         self.set("filter", "", w, cx);
         self.index(cx);
+        self.reveal_tree_dir(path);
         Ok(())
     }
     fn create_file_entry(&mut self, is_directory: bool, w: &mut Window, cx: &mut C) -> Result<()> {
@@ -83,12 +171,10 @@ impl Studio {
         let name = self.val("new_path", cx);
         let path = create_entry(&self.project, &self.file_dir, &name, is_directory)?;
         self.set("new_path", "", w, cx);
-        if is_directory {
-            self.enter_directory(path, w, cx)?;
-        } else {
-            self.content_search = false;
-            self.set("filter", "", w, cx);
-            self.index(cx);
+        self.content_search = false;
+        self.set("filter", "", w, cx);
+        self.index(cx);
+        if !is_directory {
             self.open_file(&path, 0, w, cx)?;
         }
         self.info("已新建，未覆盖已有文件");
@@ -551,6 +637,14 @@ impl Studio {
                 self.fields.insert("editor".into(), field);
             }
         }
+        if let Some(parent) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.path.strip_prefix(&self.project).ok())
+            .and_then(Path::parent)
+        {
+            self.reveal_tree_dir(parent.to_owned());
+        }
         self.page = Files;
         if line > 0 {
             self.doc_view = EditorView::Edit;
@@ -754,36 +848,35 @@ impl Studio {
             }
             watchers.extend(self.editor_tabs.values().map(|tab| tab.watch.clone()));
         }
-        let refresh_dir =
-            !self.content_search && self.val("filter", cx).trim().is_empty() && !self.file_loading;
-        if watchers.is_empty() && !refresh_dir {
+        // Keep the tree independent of the flat search list; only open branches
+        // are rescanned, at most three per periodic workspace poll.
+        if self.page == Chat || (!self.content_search && self.val("filter", cx).trim().is_empty()) {
+            self.refresh_tree(false);
+        }
+        if watchers.is_empty() {
             return;
         }
         let project = self.project.clone();
-        let dir = self.file_dir.clone();
-        let file_generation = self.file_generation;
         self.workspace_watch_generation = self.workspace_watch_generation.wrapping_add(1);
         let generation = self.workspace_watch_generation;
         self.workspace_watch_busy = true;
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let states = watchers
+                    watchers
                         .into_iter()
                         .map(|watch| watch.inspect(deep))
-                        .collect::<Vec<_>>();
-                    let listing = refresh_dir.then(|| directory(&project, &dir));
-                    (states, listing)
+                        .collect::<Vec<_>>()
                 }))
                 .map_err(|_| anyhow::anyhow!("文件探测异常中止"));
-                Ok((project, generation, file_generation, dir, result))
+                Ok((project, generation, result))
             },
-            |s, (project, generation, file_generation, dir, result)| {
+            |s, (project, generation, result)| {
                 if s.project != project || s.workspace_watch_generation != generation {
                     return;
                 }
                 s.workspace_watch_busy = false;
-                let Ok((states, listing)) = result else {
+                let Ok(states) = result else {
                     return;
                 };
                 for state in states {
@@ -798,89 +891,161 @@ impl Studio {
                         *current = state;
                     }
                 }
-                if s.file_generation == file_generation && s.file_dir == dir && !s.file_loading {
-                    if let Some(listing) = listing {
-                        match listing {
-                            Ok(list) => {
-                                // 无声刷新，不切换目录、不重置编辑器、也不显示加载闪烁。
-                                if s.files != list.paths
-                                    || s.file_dirs != list.directories
-                                    || s.file_truncated != list.truncated
-                                {
-                                    s.files = list.paths;
-                                    s.file_dirs = list.directories;
-                                    s.file_truncated = list.truncated;
-                                }
-                            }
-                            Err(error) if !s.files.is_empty() => {
-                                s.files.clear();
-                                s.file_dirs.clear();
-                                s.report(Err(error.context("当前目录已变化")));
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
             },
         );
     }
-    pub fn file_page(&self, cx: &C) -> Div {
-        let mut tree = scroll_list("tree").gap_1();
-        let rows: Vec<_> = if self.content_search {
-            self.hits.clone()
-        } else {
-            self.files
-                .iter()
-                .map(|p| (p.clone(), 0, String::new()))
-                .collect()
-        };
-        for (id, (path, line, summary)) in rows.into_iter().enumerate() {
-            let is_dir = self.file_dirs.contains(&path);
-            let label = if line != 0 {
-                format!("{}:{line}", path.display())
-            } else if self.val("filter", cx).trim().is_empty() {
-                name(&path)
+
+    /// Shared lazy tree renderer. The chat sidebar previews files; the full
+    /// file page opens the existing editor tab (or starts a new independent one).
+    pub fn tree_items(&self, cx: &C, compact: bool) -> Vec<AnyElement> {
+        use std::hash::{Hash, Hasher};
+        let (rows, truncated) = self.file_tree.rows();
+        let mut items = Vec::new();
+        if let Some(detail) = self.file_tree.root_detail() {
+            items.push(hint(detail).p_2().into_any_element());
+        }
+        let dirty_docs: HashSet<_> = self.dirty_documents(cx).into_iter().collect();
+        let git: HashMap<_, _> = self
+            .repo
+            .changes
+            .iter()
+            .map(|(status, path)| (PathBuf::from(path), status.as_str()))
+            .collect();
+        for row in rows {
+            let path = row.path;
+            let is_dir = row.directory;
+            let expanded = row.expanded;
+            let current = if is_dir {
+                self.file_dir == path
             } else {
-                path.display().to_string()
+                self.doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.path == self.project.join(&path))
             };
-            let current = self
-                .doc
-                .as_ref()
-                .is_some_and(|d| d.path == self.project.join(&path));
-            tree = tree.child(
-                click(cx, format!("file{id}"), move |s, w, cx| {
+            let dirty = !is_dir && dirty_docs.contains(&self.project.join(&path));
+            let status = git.get(&path).copied().map(str::to_owned);
+            let title = name(&path);
+            let detail = row.detail;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut hasher);
+            let id = format!(
+                "{}-tree-{:x}",
+                if compact { "side" } else { "full" },
+                hasher.finish()
+            );
+            items.push(
+                click(cx, id, move |s, w, cx| {
                     if is_dir {
-                        s.enter_directory(path.clone(), w, cx)
+                        s.toggle_tree_dir(&path)
+                    } else if compact {
+                        s.preview_file(path.clone());
+                        Ok(())
                     } else {
-                        s.open_file(&path, line, w, cx)
+                        s.open_file(&path, 0, w, cx)
                     }
                 })
-                .py_2()
-                .px_2()
+                .pl(px(3.
+                    + (row.depth.min(if compact { 8 } else { 14 }) as f32)
+                        * if compact { 10. } else { 14. }))
+                .pr_1()
+                .py_1()
                 .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
-                .child(icon(if is_dir { I::FolderOpen } else { I::File }))
+                .child(div().w(px(14.)).flex_shrink_0().when(is_dir, |d| {
+                    d.child(icon(if expanded {
+                        I::ChevronDown
+                    } else {
+                        I::ChevronRight
+                    }))
+                }))
+                .child(icon(if is_dir {
+                    if expanded {
+                        I::FolderOpen
+                    } else {
+                        I::FolderClosed
+                    }
+                } else {
+                    I::File
+                }))
                 .child(
                     col()
                         .flex_1()
                         .min_w_0()
-                        .child(text(label).text_size(px(13.)).truncate())
-                        .when(line > 0, |d| d.child(hint(summary).truncate())),
-                ),
+                        .child(text(title).text_size(px(13.)).truncate())
+                        .children(detail.map(|detail| hint(detail).truncate())),
+                )
+                .when(dirty, |d| d.child(hint("未保存").text_color(rgb(BLUE))))
+                .children(status.map(|status| hint(status).flex_shrink_0()))
+                .into_any_element(),
             );
         }
-        if self.file_loading {
-            tree = tree.child(hint("正在读取…").p_2());
-        } else if self.files.is_empty() && self.hits.is_empty() {
-            tree = tree.child(
-                hint(
-                    if self.content_search && self.val("filter", cx).is_empty() {
+        if truncated {
+            items.push(
+                hint("已达可见行上限，请折叠部分目录或搜索文件。")
+                    .p_2()
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    pub fn file_page(&self, cx: &C) -> Div {
+        let mut tree = scroll_list("tree").gap_1();
+        let query = self.val("filter", cx);
+        let searching = self.content_search || !query.trim().is_empty();
+        let submitted = self.file_search_query == query.trim()
+            && self.file_search_content == self.content_search;
+        if !searching {
+            tree = tree.children(self.tree_items(cx, false));
+        } else if !submitted {
+            tree = tree.child(hint("按 Enter 或点击搜索查找当前关键词").p_2());
+        } else {
+            let rows: Vec<_> = if self.content_search {
+                self.hits.clone()
+            } else {
+                self.files
+                    .iter()
+                    .map(|p| (p.clone(), 0, String::new()))
+                    .collect()
+            };
+            for (id, (path, line, summary)) in rows.into_iter().enumerate() {
+                let label = if line != 0 {
+                    format!("{}:{line}", path.display())
+                } else {
+                    path.display().to_string()
+                };
+                let current = self
+                    .doc
+                    .as_ref()
+                    .is_some_and(|d| d.path == self.project.join(&path));
+                tree = tree.child(
+                    click(cx, format!("file-result-{id}"), move |s, w, cx| {
+                        s.open_file(&path, line, w, cx)
+                    })
+                    .py_2()
+                    .px_2()
+                    .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+                    .child(icon(I::File))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(label).text_size(px(13.)).truncate())
+                            .when(line > 0, |d| d.child(hint(summary).truncate())),
+                    ),
+                );
+            }
+            if self.file_loading {
+                tree = tree.child(hint("正在搜索…").p_2());
+            } else if self.files.is_empty() && self.hits.is_empty() {
+                tree = tree.child(
+                    hint(if query.trim().is_empty() {
                         "输入内容后搜索"
                     } else {
                         "没有匹配的文件"
-                    },
-                )
-                .p_2(),
-            );
+                    })
+                    .p_2(),
+                );
+            }
         }
         let mut pane = col().flex_1().min_w_0().min_h_0().gap_2();
         let dirty_paths = self.dirty_documents(cx);
@@ -1207,26 +1372,38 @@ impl Studio {
                             .child(
                                 row()
                                     .flex_wrap()
-                                    .child(btn(cx, "上一级", I::ChevronUp, |s, w, cx| {
-                                        let parent =
-                                            s.file_dir.parent().unwrap_or(Path::new("")).to_owned();
-                                        s.enter_directory(parent, w, cx)
-                                    }))
-                                    .child(btn(cx, "根目录", I::FolderOpen, |s, w, cx| {
-                                        s.enter_directory(PathBuf::new(), w, cx)
+                                    .child(btn(
+                                        cx,
+                                        "新建位置：上一级",
+                                        I::ChevronUp,
+                                        |s, _, _| {
+                                            let parent = s
+                                                .file_dir
+                                                .parent()
+                                                .unwrap_or(Path::new(""))
+                                                .to_owned();
+                                            s.select_creation_dir(parent);
+                                            Ok(())
+                                        },
+                                    ))
+                                    .child(btn(cx, "折叠全部", I::FolderClosed, |s, _, _| {
+                                        s.collapse_tree();
+                                        Ok(())
                                     }))
                                     .child(btn(cx, "刷新", I::Redo2, |s, _, cx| {
                                         s.index(cx);
                                         Ok(())
                                     })),
                             )
-                            .child(hint(format!("目录：/{}", self.file_dir.display())).truncate())
+                            .child(
+                                hint(format!("新建位置：/{}", self.file_dir.display())).truncate(),
+                            )
                             .child(hint(if self.file_truncated {
                                 "结果已达数量或扫描预算上限，请缩小关键词/目录"
                             } else if self.content_search {
                                 "全项目搜索 · 跳过二进制及超过 1 MB 的文件"
                             } else if self.val("filter", cx).trim().is_empty() {
-                                "当前目录 · 展开文件夹按需加载"
+                                "项目树 · 点击文件夹展开/折叠；展开位置用于新建"
                             } else {
                                 "全项目文件名搜索"
                             }))
@@ -1251,6 +1428,7 @@ impl Studio {
         if self.git_busy {
             return;
         }
+        self.git_ai.reset();
         self.patch.clear();
         self.git_detail.clear();
         self.git_selection.clear();
@@ -1283,6 +1461,7 @@ impl Studio {
         ensure!(!self.git_busy, "已有 Git 操作正在进行");
         let project = self.project.clone();
         let ticket = self.begin_project_io(&project, "Git 操作")?;
+        self.git_ai.reset();
         self.invalidate_project_snapshots(&project, "任务期间手动执行 Git 操作");
         self.git_busy = true;
         self.git_generation = self.git_generation.wrapping_add(1);
@@ -1323,6 +1502,7 @@ impl Studio {
         })
     }
     fn select_git_file(&mut self, file: String, status: String) {
+        self.git_ai.reset();
         let p = self.project.clone();
         let generation = self.git_generation;
         self.git_selection = file.clone();
@@ -1412,6 +1592,7 @@ impl Studio {
             .enumerate()
         {
             tabs = tabs.child(tab(cx, label, self.git_tab == n, move |s, _, _| {
+                s.git_ai.reset();
                 s.git_tab = n;
                 s.git_selection.clear();
                 s.patch.clear();
@@ -1672,6 +1853,9 @@ impl Studio {
                         ))
                         .child(changes)
                         .child(self.input("commit"))
+                        .child(btn(cx, "AI 生成提交说明 · 先预览", I::Search, |s, _, _| {
+                            s.start_git_ai_preview()
+                        }))
                         .child(primary_btn(
                             cx,
                             "提交已暂存的改动",
@@ -1684,11 +1868,13 @@ impl Studio {
                             },
                         )),
                 )
-                .child(card().p_3().flex_1().min_w_0().child(patch_view(
-                    "patch",
-                    &self.patch,
-                    "选择左侧文件查看改动",
-                ))),
+                .child(card().p_3().flex_1().min_w_0().map(|d| {
+                    if self.git_ai_active() {
+                        d.child(self.git_ai_view(cx))
+                    } else {
+                        d.child(patch_view("patch", &self.patch, "选择左侧文件查看改动"))
+                    }
+                })),
         )
     }
     pub fn terminal(&mut self, host: &str, w: &mut Window) -> Result<()> {

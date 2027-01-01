@@ -3,6 +3,9 @@
 mod chat;
 mod data;
 mod editor_find;
+mod file_tree;
+mod git_ai;
+mod media;
 mod popout;
 mod rpc;
 mod settings;
@@ -103,6 +106,8 @@ struct Studio {
     pending: usize,
     scroll: ScrollHandle,
     chat_scrolls: HashMap<usize, ScrollHandle>,
+    transcripts: HashMap<usize, chat::TranscriptView>,
+    long_messages: HashSet<(usize, usize)>,
     project_menu: Option<PathBuf>,
     session_menu: Option<usize>,
     confirm_delete: Option<usize>,
@@ -118,7 +123,10 @@ struct Studio {
     project_io_ticket: u64,
     files: Vec<PathBuf>,
     file_dir: PathBuf,
-    file_dirs: HashSet<PathBuf>,
+    file_tree: file_tree::FileTree,
+    file_reveal: Option<PathBuf>,
+    file_search_query: String,
+    file_search_content: bool,
     file_generation: u64,
     file_loading: bool,
     file_truncated: bool,
@@ -142,6 +150,7 @@ struct Studio {
     git_busy: bool,
     git_selection: String,
     git_detail: String,
+    git_ai: git_ai::Panel,
     terminals: Vec<Terminal>,
     term: usize,
     focus: FocusHandle,
@@ -230,6 +239,8 @@ impl Studio {
             pending: 0,
             scroll: ScrollHandle::new(),
             chat_scrolls: HashMap::new(),
+            transcripts: HashMap::new(),
+            long_messages: HashSet::new(),
             project_menu: None,
             session_menu: None,
             confirm_delete: None,
@@ -245,7 +256,10 @@ impl Studio {
             project_io_ticket: 0,
             files: vec![],
             file_dir: PathBuf::new(),
-            file_dirs: HashSet::new(),
+            file_tree: file_tree::FileTree::default(),
+            file_reveal: None,
+            file_search_query: String::new(),
+            file_search_content: false,
             file_generation: 0,
             file_loading: false,
             file_truncated: false,
@@ -269,6 +283,7 @@ impl Studio {
             git_busy: false,
             git_selection: String::new(),
             git_detail: String::new(),
+            git_ai: git_ai::Panel::default(),
             attachments: HashMap::new(),
             chat_approvals: HashMap::new(),
             chat_mode: HashMap::new(),
@@ -479,6 +494,18 @@ impl Studio {
             }));
         });
     }
+    fn image_budget(&self)->media::Budget {
+        let mut budget=self.store.image_budget();
+        for (_,image) in self.agents.values().flat_map(|agent|&agent.state.partial_images) {budget.account(image);}
+        budget
+    }
+    fn record_user_images(&mut self,i:usize,j:usize,blocks:&V) {
+        let mut budget=self.image_budget();
+        let (images,omitted)=media::collect(blocks,&mut budget);
+        if let Some(message)=self.store.sessions.get_mut(i).and_then(|s|s.messages.get_mut(j)){
+            message.images=images;message.images_omitted=omitted;
+        }
+    }
     fn poll(&mut self, cx: &mut C) {
         let mut redraw = false;
         while let Ok(update) = self.rx.try_recv() {
@@ -486,13 +513,14 @@ impl Studio {
             update(self);
             redraw = true;
         }
+        let mut image_budget=self.image_budget();
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
             let before = self.agents[&i].state.settled_count;
             let result = self
                 .agents
                 .get_mut(&i)
                 .unwrap()
-                .poll(&mut self.store.sessions[i]);
+                .poll_with_budget(&mut self.store.sessions[i],&mut image_budget);
             match result {
                 Ok(false) => continue,
                 Ok(true) => {
@@ -501,11 +529,7 @@ impl Studio {
                     let failed = state.turn_failed;
                     let unexpected_overlap =
                         state.busy && self.finishing_snapshots.contains_key(&i);
-                    let follow = (self.scroll.offset().y.abs()
-                        - self.scroll.max_offset().height.abs())
-                    .abs()
-                        <= px(64.);
-                    if self.session == Some(i) && self.page == Chat && follow {
+                    if self.follow_transcript(i) {
                         self.agents.get_mut(&i).unwrap().state.unread = false;
                         self.scroll.scroll_to_bottom();
                     }
@@ -542,6 +566,9 @@ impl Studio {
             self.usage_stale = true;
             redraw = true;
         }
+        // Markdown parses asynchronously and can grow the mounted tail even after
+        // the last RPC event. Correct the viewport only if the reader was following.
+        redraw |= self.correct_transcript_scroll(cx);
         for t in &mut self.terminals {
             redraw |= t.poll();
         }
@@ -729,6 +756,7 @@ impl Studio {
         ensure!(p.is_dir(), "找不到项目文件夹");
         self.keep_draft(cx);
         self.project = p.canonicalize()?;
+        self.git_ai.reset();
         self.store.visit(self.project.clone());
         self.store.last_session = None;
         self.session = None;
@@ -738,7 +766,10 @@ impl Studio {
         self.clear_editor_tabs();
         self.snapshot = None;
         self.files.clear();
-        self.file_dirs.clear();
+        self.file_tree.reset();
+        self.file_reveal = None;
+        self.file_search_query.clear();
+        self.file_search_content = false;
         self.file_dir.clear();
         self.file_generation = self.file_generation.wrapping_add(1);
         self.file_loading = false;
@@ -878,7 +909,9 @@ impl Studio {
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
         }
-        if self.scroll.max_offset().height == px(0.) {
+        if self.scroll.max_offset().height == px(0.)
+            && self.transcripts.entry(i).or_default().timeline.is_tail()
+        {
             self.scroll.scroll_to_bottom();
         }
         if self.store.layout.right_visible {
@@ -951,6 +984,8 @@ impl Studio {
         self.attachments.remove(&i);
         self.chat_mode.remove(&i);
         self.chat_scrolls.remove(&i);
+        self.transcripts.remove(&i);
+        self.long_messages.retain(|(session, _)| *session != i);
         self.chat_approvals.retain(|(session, _), _| *session != i);
         self.expanded.retain(|(session, _)| *session != i);
         let session = &mut self.store.sessions[i];
@@ -986,9 +1021,13 @@ impl Studio {
             self.session = None;
             self.store.last_session = None;
             self.project = PathBuf::new();
+            self.git_ai.reset();
             self.clear_editor_tabs();
             self.files.clear();
-            self.file_dirs.clear();
+            self.file_tree.reset();
+            self.file_reveal = None;
+            self.file_search_query.clear();
+            self.file_search_content = false;
             self.file_dir.clear();
             self.hits.clear();
             self.right_preview = None;
