@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 #[path = "settings_skill.rs"]
 mod skill_update;
+#[path = "settings_local.rs"]
+mod local_config;
 use serde_json::{Map, Value as V, json};
 pub use skill_update::{
     PreparedSkillUpdate, SkillProvenance, apply_skill_update, prepare_skill_update,
@@ -133,6 +135,7 @@ pub struct SkillPreview {
 #[derive(Default)]
 pub struct Inventory {
     pub agent: PathBuf,
+    pub online_catalog: bool,
     pub project: PathBuf,
     pub runtime: String,
     pub models: Vec<ModelRow>,
@@ -297,15 +300,9 @@ fn sanitized_url(v: &V) -> String {
     if safe_url(s) { s.into() } else { String::new() }
 }
 
-/// The runtime itself resolves active profile, XDG and PI_CODING_AGENT_DIR.
-fn agent_dir(runtime: &str, project: &Path) -> Result<PathBuf> {
-    let out = omp(runtime, project, &["config", "path"], 15)?;
-    let line = out.trim();
-    ensure!(!line.contains(['\r', '\n', '\0']), "OMP 配置目录输出不明确");
-    let p = PathBuf::from(line);
-    ensure!(p.is_absolute(), "OMP 未返回绝对配置目录");
-    Ok(p)
-}
+/// Offline profile path is resolved locally from the pinned OMP rules.
+/// Never start OMP just to inspect native config.
+pub fn agent_dir(project:&Path)->Result<PathBuf> {local_config::agent_dir(project)}
 fn plain_dir(dir: &Path, create: bool) -> Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => ensure!(
@@ -1420,98 +1417,64 @@ pub fn save_skill(
     data::atomic(&preview.row.file, content.as_bytes())
 }
 
+fn configured_models(providers:&[ProviderRow])->Vec<ModelRow> {
+    providers.iter().flat_map(|provider|provider.models.iter().map(|model|ModelRow{
+        provider:provider.id.clone(),id:model.id.clone(),selector:format!("{}/{}",provider.id,model.id),
+        name:model.name.clone(),context_window:model.context,max_tokens:model.output,reasoning:model.reasoning,
+    })).collect()
+}
+/// Offline inventory reads native configuration only. In particular OMP
+/// `models ls` uses online-if-uncached and is not an offline command.
 pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inventory> {
-    let agent = agent_dir(&runtime, &project)?;
-    let mut inv = Inventory {
-        agent: agent.clone(),
-        project: project.clone(),
-        runtime: runtime.clone(),
-        ..Default::default()
-    };
-    if online {
-        // Explicit refresh may resolve existing !command credentials; this is never run automatically.
-        if let Err(e) = omp(
-            &runtime,
-            &project,
-            &["models", "refresh", "--json", "--no-extensions"],
-            70,
-        ) {
-            inv.warnings.push(format!("在线模型发现未完成：{e}"));
-        }
-    }
-    match omp(
-        &runtime,
-        &project,
-        &["models", "--json", "--no-extensions"],
-        30,
-    )
-    .and_then(|out| {
-        serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析模型列表"))
-    })
-    .and_then(|root| {
-        serde_json::from_value::<Vec<ModelRow>>(root["models"].clone())
-            .map_err(|_| anyhow::anyhow!("模型列表响应格式不支持"))
-    }) {
-        Ok(models) => inv.models = models,
-        Err(e) => inv.warnings.push(format!("模型目录：{e}")),
-    }
+    let agent = agent_dir(&project)?;
+    let mut inv = Inventory {agent:agent.clone(),project:project.clone(),runtime:runtime.clone(),..Default::default()};
     match provider_rows(&agent) {
-        Ok(rows) => inv.providers = rows,
-        Err(e) => inv.warnings.push(format!("自定义服务商配置：{e}")),
+        Ok(rows)=>{inv.models=configured_models(&rows);inv.providers=rows;}
+        Err(e)=>inv.warnings.push(format!("自定义服务商配置：{e}")),
     }
-    for scope in [Scope::User, Scope::Project] {
-        if scope == Scope::Project && !project.is_dir() {
-            continue;
+    if online {
+        // Explicitly confirmed online query only. Pinned OMP non-refresh
+        // models-cli disables command-backed credentials. Never use
+        // `models refresh` here: it can execute arbitrary !command config.
+        match omp(&runtime,&project,&["models","--json","--no-extensions"],45)
+            .and_then(|out|serde_json::from_str::<V>(&out).map_err(|_|anyhow::anyhow!("无法解析模型列表")))
+            .and_then(|root|serde_json::from_value::<Vec<ModelRow>>(root["models"].clone()).map_err(|_|anyhow::anyhow!("模型目录响应格式不支持"))) {
+            Ok(models)=>{inv.models=models;inv.online_catalog=true;}
+            Err(e)=>inv.warnings.push(format!("在线模型目录未完成，保留本地配置：{e}")),
         }
-        match mcp_rows(&agent, &project, scope) {
-            Ok(rows) => inv.mcps.extend(rows),
-            Err(e) => inv.warnings.push(format!("{} MCP：{e}", scope.label())),
+    }
+    for scope in [Scope::User,Scope::Project] {
+        if scope==Scope::Project && !project.is_dir(){continue;}
+        match mcp_rows(&agent,&project,scope) {
+            Ok(rows)=>inv.mcps.extend(rows),
+            Err(e)=>inv.warnings.push(format!("{} MCP：{e}",scope.label())),
         }
-        for enabled in [true, false] {
-            match scan_skills(&agent, &project, scope, enabled) {
-                Ok(rows) => inv.skills.extend(rows),
-                Err(e) => inv.warnings.push(format!("{} 技能：{e}", scope.label())),
+        for enabled in [true,false] {
+            match scan_skills(&agent,&project,scope,enabled){
+                Ok(rows)=>inv.skills.extend(rows),
+                Err(e)=>inv.warnings.push(format!("{} 技能：{e}",scope.label())),
             }
         }
     }
-    // OMP's own discovery reports plugin/other-project providers and collisions.
-    if project.is_dir() {
-        match omp(&runtime, &project, &["skill", "list", "--json"], 30).and_then(|out| {
-            serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析技能目录"))
-        }) {
-            Ok(root) => {
-                for entry in root["skills"].as_array().into_iter().flatten() {
-                    let file = PathBuf::from(text(&entry["filePath"]));
-                    if file.is_absolute() && !inv.skills.iter().any(|r| r.file == file) {
-                        inv.skills.push(SkillRow {
-                            name: text(&entry["name"]),
-                            description: text(&entry["description"]),
-                            file,
-                            source: text(&entry["source"]),
-                            native: None,
-                            enabled: true,
-                            provenance: None,
-                        });
-                    }
-                }
-                if let Some(rows) = root["warnings"].as_array() {
-                    if !rows.is_empty() {
-                        inv.warnings.push(format!(
-                            "OMP 报告 {} 条技能发现提示，请在终端查看",
-                            rows.len()
-                        ));
-                    }
-                }
-            }
-            Err(e) => inv.warnings.push(format!("OMP 技能发现：{e}")),
-        }
-    }
+    // Do not invoke `omp skill list` automatically: it initializes full OMP
+    // discovery and extension roots. External/plugin skills are managed in an
+    // explicitly opened official OMP interface, not this local native view.
     Ok(inv)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_model_list_is_only_explicit_config_rows() {
+        let rows=vec![ProviderRow{id:"my-local".into(),url:"http://localhost:11434/v1".into(),api:"openai-completions".into(),discovery:true,
+            models:vec![ConfigModel{id:"model".into(),name:"Local".into(),context:4096,output:1024,reasoning:false,images:false}]}];
+        let list=configured_models(&rows);
+        assert_eq!(list.len(),1);
+        assert_eq!(list[0].key(),"my-local/model");
+        assert_eq!(list[0].context_window,4096);
+        assert!(configured_models(&[]).is_empty());
+    }
     #[test]
     fn config_preserves_others_and_rejects_raw_key() {
         let d = tempfile::tempdir().unwrap();

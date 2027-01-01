@@ -37,6 +37,7 @@ pub struct Panel {
     loaded_project: PathBuf,
     model_page: usize,
     favorites_only: bool,
+    catalog_confirm: bool,
     provider_api: String,
     provider_auth: Auth,
     discovery: bool,
@@ -139,6 +140,7 @@ impl Studio {
         if self.settings_panel.busy {
             return;
         }
+        self.settings_panel.catalog_confirm=false;
         if self.settings_panel.loaded_project != self.project {
             self.settings_panel.skill_update_pending = None;
             self.discard_skill_stage();
@@ -150,8 +152,12 @@ impl Studio {
         let runtime = self.store.runtime.clone();
         let p = project.clone();
         let r = runtime.clone();
+        let expected=if online{self.settings_panel.inventory.as_ref().filter(|i|i.project==project&&i.runtime==runtime).map(|i|i.agent.clone())}else{None};
         self.job(
-            move || Ok(native::inventory(runtime, project, online)),
+            move || Ok((||{
+                if online {ensure!(expected.as_ref()==Some(&native::agent_dir(&project)?),"OMP 配置目录或项目已改变；请先刷新本地配置并重新确认");}
+                native::inventory(runtime,project,online)
+            })()),
             move |s, result| {
                 s.settings_panel.busy = false;
                 if s.project != p || s.store.runtime != r {
@@ -160,8 +166,9 @@ impl Studio {
                 }
                 match result {
                     Ok(inv) => {
+                        let message=if inv.online_catalog {"已完成明确触发的 OMP 目录查询"}else{"已读取本地 OMP 配置（在线目录需明确查询）"};
                         s.settings_panel.inventory = Some(inv);
-                        s.info("已读取 OMP 配置与能力目录");
+                        s.info(message);
                     }
                     Err(err) => {
                         s.settings_panel.inventory = None;
@@ -200,6 +207,7 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新后再操作");
                     work(&agent, &project)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("配置后台操作异常终止")));
@@ -516,6 +524,7 @@ impl Studio {
                 && inv.models.iter().any(|m| m.key() == target.key()),
             "模型目录已改变，请刷新后重试"
         );
+        let agent=inv.agent.clone();let project=self.project.clone();
         let runtime = self.store.runtime.clone();
         let expected_runtime = runtime.clone();
         let key = target.key();
@@ -529,6 +538,7 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
                     probe::test_model(
                         &runtime,
                         &target.provider,
@@ -708,7 +718,7 @@ impl Studio {
     fn accounts_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let matching = state.account_runtime == self.store.runtime;
-        let mut panel=card().child(section_title("已登录账号","使用 OMP 官方 RPC，仅读取服务商和账号标识，不读取或显示密钥。退出可能撤销远端授权并刷新该服务商。"))
+        let mut panel=card().child(section_title("已登录账号","点击后启动 OMP 官方 RPC，运行时可能联系模型提供商刷新目录或解析配置中的凭据命令；账号列表仅显示服务商和账号标识，不读取或显示密钥。退出可能撤销远端授权。"))
             .child(row().child(primary_btn(cx,"读取登录服务商",I::Redo2,|s,_,_|s.load_account_providers())).child(spacer())
                 .when(state.account_busy,|d| d.child(hint("处理中…"))))
             .when(matching && !state.account_status.is_empty(),|d|d.child(hint(&state.account_status)));
@@ -819,6 +829,7 @@ impl Studio {
             .child(row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
             .child(field(self,"runtime","运行时完整路径（留空自动查找）"))
             .child(hint(format!("当前检测路径：{}",self.runtime_path)))
+            .when(self.settings_panel.inventory.is_some(),|d|d.child(hint(format!("本地 OMP 配置目录：{}",self.settings_panel.inventory.as_ref().unwrap().agent.display()))))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
@@ -852,12 +863,12 @@ impl Studio {
         let inv = state.inventory.as_ref();
         let mut catalog = card()
             .child(section_title(
-                "可用模型",
-                "来源为 OMP 模型目录。目录可用不代表服务端调用已成功。",
+                if inv.is_some_and(|i|i.online_catalog) {"本次查询的 OMP 模型目录"}else{"本地配置模型"},
+                if inv.is_some_and(|i|i.online_catalog) {"仅来自本次明确触发的 OMP 查询，可能为缓存目录，不代表实际连接成功。"}else{"只读取 models.yml / models.yaml 中的自定义模型，不启动 OMP、不联系提供商；内置/发现模型须明确查询。"},
             ))
             .child(row().child(self.input("model_search")).child(btn(
                 cx,
-                "刷新列表",
+                "刷新本地配置",
                 I::Redo2,
                 |s, _, _| {
                     s.refresh_settings();
@@ -878,18 +889,25 @@ impl Studio {
                         },
                     ))
                     .child(spacer())
-                    .child(btn(cx, "在线发现", I::Globe, |s, _, _| {
-                        s.reload_settings(true);
+                    .child(btn(cx, "在线查询目录", I::Globe, |s, _, _| {
+                        ensure!(!s.settings_panel.busy && s.settings_panel.inventory.as_ref().is_some_and(|i|i.project==s.project&&i.runtime==s.store.runtime),"请先读取当前本地配置");
+                        s.settings_panel.catalog_confirm=true;
                         Ok(())
                     })),
             )
             .child(hint(
-                "在线发现会联系已配置的提供商，并由 OMP 解析其凭据。请仅在信任的配置中使用。",
+                "默认只读本地配置。在线目录查询可能访问多个已配置或内置提供商（不只当前模型），需要明确确认。OMP 普通 models 查询禁用 !command 凭据解析；Studio 不执行强制 models refresh。",
             ))
             .child(hint("实际连接测试：在独立无工具会话发送固定短消息，核对所选模型真实回复。仅在确认后发起，可能产生 Token 用量和计费。"));
+        if state.catalog_confirm {
+            catalog=catalog.child(card().child(title("确认在线查询目录？"))
+                .child(hint("OMP 可能联系多个内置和已配置提供商以发现模型或读取缓存。将使用 OMP 原有认证流程，不触发强制刷新或 !command 凭据命令。仅在信任此运行时和配置时继续。"))
+                .child(row().child(action(cx,"catalog-cancel","取消",|s,_,_|{s.settings_panel.catalog_confirm=false;Ok(())}))
+                    .child(action(cx,"catalog-confirm","确认在线查询一次",|s,_,_|{ensure!(!s.settings_panel.busy&&s.settings_panel.catalog_confirm,"请先确认查询");s.settings_panel.catalog_confirm=false;s.reload_settings(true);Ok(())}))));
+        }
         if let Some(pending) = &state.probe_pending {
             catalog=catalog.child(card().child(text(format!("测试 {}？",pending.key())))
-                .child(hint("将通过 OMP 联系服务商并解析其凭据；不发送项目文件或历史对话，不加载 MCP / Skills。仅限可信配置，取消不能撤销已发生的计费。"))
+                .child(hint("将通过 OMP 联系模型服务并解析其凭据。运行时启动还可能刷新其他内置/已配置模型目录、解析配置中的凭据命令；不会发送项目文件或历史对话，不加载 MCP / Skills。仅限可信配置，取消不能撤销已发生的计费。"))
                 .child(row().child(action(cx,"model-test-cancel-pending","取消",|s,_,_|{s.settings_panel.probe_pending=None;Ok(())}))
                     .child(action(cx,"model-test-confirm","确认发送测试请求",|s,_,_|s.start_model_test()))));
         }
@@ -1013,7 +1031,7 @@ impl Studio {
                 );
             }
             if models.is_empty() {
-                catalog = catalog.child(hint("当前目录没有匹配的可用模型，请登录账号或刷新。"));
+                catalog = catalog.child(hint("当前目录没有匹配模型。可配置自定义服务商，或明确发起在线查询。"));
             }
             if models.len() > 40 {
                 catalog = catalog.child(
@@ -1038,7 +1056,7 @@ impl Studio {
                 );
             }
         } else {
-            catalog = catalog.child(hint("请读取 Runtime 目录后查看模型。"));
+            catalog = catalog.child(hint("请先读取本地配置。"));
         }
 
         let mut form=card().child(section_title("自定义服务商 / 模型","直接更新 OMP 的 models.yml / models.yaml，保留未编辑字段，保存会重排 YAML 格式和注释。"))
@@ -1202,6 +1220,7 @@ impl Studio {
         self.settings_panel.mcp_result = None;
         self.job(move || {
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
                 native::verify_mcp_test(&agent,&project,&target)?;
                 probe::test_mcp(&runtime,&agent,&project,&target,&cancel)
             })).unwrap_or_else(|_|Err(anyhow::anyhow!("MCP 诊断异常终止")));
@@ -1304,7 +1323,7 @@ impl Studio {
         if let Some(pending) = &state.mcp_test_pending {
             let fallback = pending.clone();
             servers=servers.child(card().child(text(format!("确认连接 {} · {}？",pending.scope.label(),pending.name)))
-                .child(hint(format!("目标：{}。该操作可能运行已配置的外部程序及参数，或联系远端并使用 OMP 认证。请确认信任该服务配置。",pending.target)))
+                .child(hint(format!("目标：{}。诊断可能运行此服务外部程序或联系远端，并启动 OMP（其模型目录初始化可能联系其他提供商或解析配置中的凭据命令）。请确认信任服务和运行时配置。",pending.target)))
                 .child(row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
                     .child(action(cx,"mcp-test-confirm","确认连接与列出工具",|s,_,_|s.start_mcp_test()))
                     .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,w,cx)}))));
@@ -1497,6 +1516,7 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
                     native::prepare_skill_update(&agent, &project, &row)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("技能暂存操作异常终止")));
@@ -1541,12 +1561,12 @@ impl Studio {
     }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
-        let mut list=card().child(section_title("已安装 Skills","原生全局/项目技能可管理；插件和其他来源通过 OMP 管理。目录开启不代表当前会话一定加载。"))
+        let mut list=card().child(section_title("已安装 Skills","仅扫描原生全局/项目技能文件夹，不启动 OMP 或插件发现；其他来源请通过明确打开的 OMP 官方界面管理。目录开启不代表当前会话一定加载。"))
             .child(self.setting_scope(cx))
             .child(row().child(self.input("skill_search")).child(btn(cx,"刷新列表",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
             .child(row().child(btn(cx,"插件列表",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 插件",&["plugin","list"],w,cx)))
                 .child(btn(cx,"插件诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 诊断",&["plugin","doctor"],w,cx)))
-                .child(btn(cx,"OMP 管理",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&[],w,cx))));
+                .child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
         if let Some(inv) = state.inventory.as_ref() {
             let q = self.val("skill_search", cx).to_lowercase();
             let rows = inv.skills.iter().filter(|r| {
