@@ -1,6 +1,7 @@
 // Snapshot and recovery engine inspired by OMP Studio's turn diff / time travel
 // workflow (MIT, see ../../LICENSE). Implemented independently for a bounded,
-// local Git worktree; no Git index or branch changes are made.
+// local Git worktree or conservatively verified ordinary folder; no Git index or branch changes are made.
+mod plain;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -327,6 +328,10 @@ fn observed(root: &Path, path: &Path) -> State {
 struct Manifest {
     entries: BTreeMap<PathBuf, State>,
     ignored: Vec<PathBuf>,
+    // Only v2 ordinary-folder snapshots enumerate directories and bind the
+    // manifest to the identity of the project's real root, not just its name.
+    directories: Vec<PathBuf>,
+    root_identity: Option<(u64, u64)>,
     // If ignored paths could not all be enumerated, absence cannot be proven
     // for new entries. Existing known text files remain reviewable.
     new_paths_known: bool,
@@ -339,15 +344,25 @@ impl Manifest {
         if let Some(state) = self.entries.get(path) {
             return state.clone();
         }
-        let aliases_existing = self.entries.keys().any(|p| {
-            p != path && p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
+        let folded = path.to_string_lossy().to_lowercase();
+        let aliases_existing = self
+            .entries
+            .keys()
+            .chain(self.directories.iter())
+            .any(|p| p != path && p.to_string_lossy().to_lowercase() == folded);
+        let was_directory = self.directories.iter().any(|p| p == path);
+        let unknown_ancestor = path.ancestors().skip(1).any(|p| {
+            matches!(
+                self.entries.get(p),
+                Some(State::Unknown { .. } | State::Text { .. })
+            ) || self.directories.iter().any(|dir| {
+                dir != p
+                    && dir.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase()
+            })
         });
-        let unknown_ancestor = path
-            .ancestors()
-            .skip(1)
-            .any(|p| matches!(self.entries.get(p), Some(State::Unknown { .. })));
         if !self.new_paths_known
             || aliases_existing
+            || was_directory
             || unknown_ancestor
             || self.ignored.iter().any(|p| {
                 path.ancestors().any(|a| {
@@ -363,8 +378,7 @@ impl Manifest {
 }
 
 fn bounded_git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut child = crate::rpc::command("git")
-        .current_dir(root)
+    let mut child = plain::git_command(root)
         .args(["--no-pager", "--literal-pathspecs", "-c", "color.ui=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -398,7 +412,7 @@ fn parse_paths(raw: Vec<u8>) -> Result<BTreeSet<PathBuf>> {
         })
         .collect()
 }
-fn capture_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Result<Manifest> {
+fn capture_git_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Result<Manifest> {
     same_root(root)?;
     let prefix = bounded_git(root, &["rev-parse", "--show-prefix"])?;
     ensure!(
@@ -449,6 +463,7 @@ fn capture_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Re
         entries,
         ignored,
         new_paths_known,
+        ..Manifest::default()
     })
 }
 
@@ -610,10 +625,13 @@ impl Snapshot {
         let root = root.canonicalize()?;
         let dir = store_dir(dir)?;
         ensure!(!dir.starts_with(&root), "快照目录必须位于项目之外");
-        let before = capture_manifest(&root, [])?;
+        let (version, before) = match plain::kind(&root)? {
+            plain::Kind::Git => (1, capture_git_manifest(&root, [])?),
+            plain::Kind::Plain => (2, plain::manifest(&root, &[])?),
+        };
         let snap = Self {
             project: root,
-            version: 1,
+            version,
             before,
             ..Self::default()
         };
@@ -653,7 +671,19 @@ impl Snapshot {
             }
             snap.invalid_reason = Some("旧快照没有任务结束时的记录，只能比较/复制".into());
         } else {
-            ensure!(snap.version == 1, "不支持的快照版本");
+            ensure!(matches!(snap.version, 1 | 2), "不支持的快照版本");
+            if snap.version == 2 {
+                let root_identity = snap
+                    .before
+                    .root_identity
+                    .context("普通目录快照缺少根身份")?;
+                ensure!(
+                    snap.after
+                        .as_ref()
+                        .is_none_or(|a| a.root_identity == Some(root_identity)),
+                    "普通目录快照根身份不一致"
+                );
+            }
         }
         if let Some(invalidated) = invalidated {
             ensure!(
@@ -676,11 +706,20 @@ impl Snapshot {
             }
         }
         ensure!(
-            snap.before.entries.len() <= MAX_ENTRIES
+            snap.before.entries.len() + snap.before.directories.len() + snap.before.ignored.len()
+                <= if snap.version == 2 {
+                    MAX_ENTRIES
+                } else {
+                    usize::MAX
+                }
+                && snap.before.entries.len() <= MAX_ENTRIES
                 && snap
                     .after
                     .as_ref()
-                    .is_none_or(|a| a.entries.len() <= MAX_ENTRIES),
+                    .is_none_or(|a| a.entries.len() <= MAX_ENTRIES
+                        && (snap.version != 2
+                            || a.entries.len() + a.directories.len() + a.ignored.len()
+                                <= MAX_ENTRIES)),
             "快照文件清单超出限制"
         );
         Ok(snap)
@@ -699,13 +738,29 @@ impl Snapshot {
         let _ = fs::remove_file(&pending);
         Ok(())
     }
+    fn capture_after(&self) -> Result<Manifest> {
+        let kind = plain::kind(&self.project)?;
+        if self.version == 2 {
+            ensure!(
+                kind == plain::Kind::Plain,
+                "普通目录在任务期间变为 Git 仓库，不能自动恢复"
+            );
+            plain::manifest(&self.project, &[&self.before])
+        } else {
+            ensure!(
+                kind == plain::Kind::Git,
+                "Git 工作树在任务期间改变，不能自动恢复"
+            );
+            capture_git_manifest(&self.project, self.before.entries.keys().cloned())
+        }
+    }
     pub fn finish(root: &Path, dir: &Path, id: &str) -> Result<()> {
         let dir = store_dir(dir)?;
         let mut snap = Self::load(root, &dir, id)?;
         if snap.after.is_some() || snap.invalid_reason.is_some() {
             return Ok(());
         }
-        match capture_manifest(&snap.project, snap.before.entries.keys().cloned()) {
+        match snap.capture_after() {
             Ok(after) => snap.after = Some(after),
             Err(e) => {
                 snap.invalid_reason = Some(format!("任务结束快照未完成：{e:#}"));
@@ -785,8 +840,7 @@ impl Change {
 }
 
 fn run_diff(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
-    let output = crate::rpc::command("git")
-        .current_dir(root)
+    let output = plain::git_command(root)
         .args([
             "--no-pager",
             "-c",
@@ -805,7 +859,8 @@ fn run_diff(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
             "--text",
         ])
         .args(arguments)
-        .output()?;
+        .output()
+        .context("Git 差异工具不可用，无法生成文本差异")?;
     ensure!(
         matches!(output.status.code(), Some(0 | 1)),
         "Git 生成快照差异失败"
@@ -960,16 +1015,39 @@ impl ReviewData {
     pub fn load(root: &Path, dir: &Path, id: &str) -> Result<Self> {
         let snapshot_dir = store_dir(dir)?;
         let snap = Snapshot::load(root, &snapshot_dir, id)?;
-        let completed = snap.after.is_some() && snap.invalid_reason.is_none();
+        let mut completed = snap.after.is_some() && snap.invalid_reason.is_none();
         // Pending and legacy records are read-only comparisons with the live
         // worktree, never auto-recovery sources.
         let live;
         let after = match &snap.after {
             Some(after) => after,
             None => {
-                live = capture_manifest(&snap.project, snap.before.entries.keys().cloned())?;
+                live = snap.capture_after()?;
                 &live
             }
+        };
+        let mut scope_error = None;
+        // For a completed ordinary-folder review, use one bounded scan with
+        // the original and final exclusions. Never open now-ignored paths by
+        // simply reading the recorded filename.
+        let current_plain = if snap.version == 2 && completed {
+            let result = (|| {
+                ensure!(
+                    plain::kind(&snap.project)? == plain::Kind::Plain,
+                    "项目不再是普通目录"
+                );
+                plain::manifest(&snap.project, &[&snap.before, after])
+            })();
+            match result {
+                Ok(manifest) => Some(manifest),
+                Err(e) => {
+                    completed = false;
+                    scope_error = Some(format!("{e:#}"));
+                    None
+                }
+            }
+        } else {
+            None
         };
         let paths: BTreeSet<_> = snap
             .before
@@ -996,11 +1074,32 @@ impl ReviewData {
                 counts: None,
                 current: Current::ReadOnly,
             };
-            change.refresh(&snap.project, completed);
+            if let Some(current) = &current_plain {
+                let state = current.state(&change.path);
+                change.current =
+                    if !completed || !change.before.restorable() || !change.after.restorable() {
+                        Current::ReadOnly
+                    } else if state == change.before {
+                        Current::Restored
+                    } else if state == change.after {
+                        Current::Ready
+                    } else if state.restorable() {
+                        Current::Conflict
+                    } else {
+                        Current::ReadOnly
+                    };
+            } else {
+                change.refresh(&snap.project, completed);
+            }
             changes.push(change);
         }
-        count_changes(&mut changes)?;
-        let notice = if completed {
+        let diff_error = count_changes(&mut changes).err();
+        if diff_error.is_some() {
+            for change in &mut changes {
+                change.counts = None;
+            }
+        }
+        let mut notice = if completed {
             "记录的是任务前后磁盘差异，不保证每项均由 AI 产生。任务结束后的修改会阻止恢复。".into()
         } else {
             format!(
@@ -1015,6 +1114,15 @@ impl ReviewData {
                 }
             )
         };
+        if snap.version == 2 {
+            notice.push_str(" 普通目录快照仅覆盖安全的非忽略 UTF-8 文本；忽略规则、隐私/隐藏目录、链接和非普通文件不参与恢复。");
+        }
+        if let Some(error) = scope_error {
+            notice.push_str(&format!(" 当前目录无法安全验证，仅供查看：{error}"));
+        }
+        if diff_error.is_some() {
+            notice.push_str(" Git 差异统计不可用，行数未计算；两侧已记录文本仍保留。");
+        }
         Ok(Self {
             id: id.to_owned(),
             snapshot_dir,
@@ -1057,10 +1165,17 @@ fn create_parents(root: &Path, relative: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn apply_one(project: &Path, change: &Change) -> Result<()> {
+fn recovery_state(project: &Path, path: &Path, plain_folder: bool) -> Result<State> {
+    if plain_folder {
+        plain::read_recovery(project, path)
+    } else {
+        read_state(project, path)
+    }
+}
+fn apply_one(project: &Path, change: &Change, plain_folder: bool) -> Result<()> {
     let full = checked_target(project, &change.path)?;
     ensure!(
-        read_state(project, &change.path)? == change.after,
+        recovery_state(project, &change.path, plain_folder)? == change.after,
         "文件在恢复前已改变：{}",
         change.path.display()
     );
@@ -1069,7 +1184,7 @@ fn apply_one(project: &Path, change: &Change) -> Result<()> {
             // Only a proven newly created, unchanged regular file can be removed.
             checked_target(project, &change.path)?;
             ensure!(
-                read_state(project, &change.path)? == change.after,
+                recovery_state(project, &change.path, plain_folder)? == change.after,
                 "文件已改变"
             );
             fs::remove_file(&full)?;
@@ -1083,7 +1198,7 @@ fn apply_one(project: &Path, change: &Change) -> Result<()> {
             temp.as_file().sync_all()?;
             ensure!(
                 checked_target(project, &change.path)? == full
-                    && read_state(project, &change.path)? == change.after,
+                    && recovery_state(project, &change.path, plain_folder)? == change.after,
                 "文件在恢复前已改变"
             );
             if matches!(change.after, State::Missing) {
@@ -1095,7 +1210,7 @@ fn apply_one(project: &Path, change: &Change) -> Result<()> {
         State::Unknown { .. } => bail!("任务前内容未记录"),
     }
     ensure!(
-        read_state(project, &change.path)? == change.before,
+        recovery_state(project, &change.path, plain_folder)? == change.before,
         "恢复写入后校验失败：{}",
         change.path.display()
     );
@@ -1119,6 +1234,16 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
         "此任务快照已失效，不能恢复"
     );
     let post = authority.after.as_ref().context("缺少任务结束快照")?;
+    let plain_folder = authority.version == 2;
+    let current_plain = if plain_folder {
+        ensure!(
+            plain::kind(&data.project)? == plain::Kind::Plain,
+            "项目不再是普通目录，不能恢复"
+        );
+        Some(plain::manifest(&data.project, &[&authority.before, post])?)
+    } else {
+        None
+    };
     let mut seen = BTreeSet::new();
     let mut changes = vec![];
     for path in paths {
@@ -1142,7 +1267,11 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
             path.display()
         );
         ensure!(
-            read_state(&data.project, path)? == change.after,
+            if let Some(current) = &current_plain {
+                current.state(path) == change.after
+            } else {
+                read_state(&data.project, path)? == change.after
+            },
             "文件已被其他任务或程序修改，未恢复任何文件：{}",
             path.display()
         );
@@ -1181,7 +1310,7 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
                 read_invalidation(&data.snapshot_dir, &data.id)?.is_none(),
                 "此任务快照已失效"
             );
-            apply_one(&data.project, change)
+            apply_one(&data.project, change, plain_folder)
         })();
         if let Err(e) = result {
             bail!(
@@ -1198,6 +1327,244 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ordinary() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        // Some development sandboxes expose synthetic .git markers in the
+        // default temporary directory. Test in a proved ordinary filesystem
+        // instead of relaxing the real production ancestor check.
+        #[allow(unused_mut)]
+        let mut candidates = vec![std::env::temp_dir()];
+        #[cfg(target_os = "linux")]
+        {
+            let path = PathBuf::from("/dev/shm");
+            if path.is_dir() {
+                candidates.push(path);
+            }
+        }
+        let mut diagnostics = Vec::new();
+        for candidate in candidates {
+            let Ok(temp) = tempfile::tempdir_in(candidate) else {
+                continue;
+            };
+            let root = temp.path().join("work");
+            let store = temp.path().join("snapshots");
+            fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            match plain::kind(&root) {
+                Ok(plain::Kind::Plain) => return (temp, root, store),
+                other => diagnostics.push(format!("{other:?}")),
+            }
+        }
+        panic!("无法创建真实非 Git 测试目录: {diagnostics:?}");
+    }
+    #[test]
+    fn ordinary_folder_real_capture_diff_conflict_and_recovery() {
+        let (temp, root, store) = ordinary();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/change"), "before\n").unwrap();
+        fs::write(root.join("delete"), "deleted\n").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        assert_eq!(Snapshot::load(&root, &store, &id).unwrap().version, 2);
+        fs::write(root.join("src/change"), "after\nnext\n").unwrap();
+        fs::remove_file(root.join("delete")).unwrap();
+        fs::write(root.join("src/new"), "new\n").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(review.completed);
+        assert_eq!(review.counts(), (3, 3, 2));
+        assert!(review.changes.iter().all(|c| c.current == Current::Ready));
+        let changed = review
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new("src/change"))
+            .unwrap();
+        assert!(patch(changed).unwrap().contains("-before"));
+        // User changed one file after review: whole requested batch stops.
+        fs::write(root.join("src/change"), "user later\n").unwrap();
+        let paths: Vec<_> = review.changes.iter().map(|c| c.path.clone()).collect();
+        let backup = temp.path().join("backup");
+        assert!(recover(&review, &paths, &backup).is_err());
+        assert!(!backup.exists());
+        assert!(root.join("src/new").exists());
+        assert!(!root.join("delete").exists());
+        fs::write(root.join("src/change"), "after\nnext\n").unwrap();
+        let backup_path = recover(&review, &paths, &backup).unwrap();
+        assert!(backup_path.is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("src/change")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("delete")).unwrap(),
+            "deleted\n"
+        );
+        assert!(!root.join("src/new").exists());
+    }
+    #[test]
+    fn ordinary_ignore_rules_and_prior_exclusions_are_never_read_or_restored() {
+        let (temp, root, store) = ordinary();
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".gitignore"), "private/\n*.tmp\n!keep.tmp\n").unwrap();
+        fs::write(root.join("src/.gitignore"), "hidden.txt\n").unwrap();
+        fs::write(root.join(".ignore"), "local.txt\n").unwrap();
+        for path in [
+            "private/data",
+            "demo.tmp",
+            "src/hidden.txt",
+            "local.txt",
+            ".env",
+            "credentials.json",
+        ] {
+            fs::write(root.join(path), "SNAPSHOT_SECRET_DO_NOT_STORE").unwrap();
+        }
+        fs::write(root.join("keep.tmp"), "hello").unwrap();
+        fs::write(root.join("src/visible"), "before").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        let pending = fs::read_to_string(store.join(format!("{id}.pending"))).unwrap();
+        assert!(!pending.contains("SNAPSHOT_SECRET_DO_NOT_STORE"));
+        let before = Snapshot::load(&root, &store, &id).unwrap();
+        assert!(before.before.entries.contains_key(Path::new("keep.tmp")));
+        assert!(matches!(
+            before.before.state(Path::new("private/future")),
+            State::Unknown { .. }
+        ));
+        // The turn removes original ignore rules; the previous excluded
+        // paths stay excluded even when visible now.
+        fs::write(root.join(".gitignore"), "src/visible\n").unwrap();
+        fs::write(root.join("src/.gitignore"), "").unwrap();
+        fs::write(root.join(".ignore"), "").unwrap();
+        fs::write(root.join("private/new"), "SNAPSHOT_SECRET_DO_NOT_STORE").unwrap();
+        fs::write(root.join("src/visible"), "SNAPSHOT_SECRET_DO_NOT_STORE").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let bytes = fs::read_to_string(store.join(&id)).unwrap();
+        assert!(!bytes.contains("SNAPSHOT_SECRET_DO_NOT_STORE"));
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        let visible = review
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new("src/visible"))
+            .unwrap();
+        assert_eq!(visible.current, Current::ReadOnly);
+        assert!(
+            recover(
+                &review,
+                &[visible.path.clone()],
+                &temp.path().join("backup")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("private/data")).unwrap(),
+            "SNAPSHOT_SECRET_DO_NOT_STORE"
+        );
+    }
+    #[test]
+    fn ordinary_directory_identity_and_scope_changes_fail_closed() {
+        let (temp, root, store) = ordinary();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::write(root.join("old"), "before").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        fs::remove_dir(root.join("empty")).unwrap();
+        fs::write(root.join("empty"), "file in place of directory").unwrap();
+        fs::write(root.join("old"), "after").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        let change = review
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new("empty"))
+            .unwrap();
+        assert_eq!(change.current, Current::ReadOnly);
+        // Newly ignored text must not be read by recovery preflight.
+        fs::write(root.join(".gitignore"), "old\n").unwrap();
+        assert!(
+            recover(
+                &review,
+                &[PathBuf::from("old")],
+                &temp.path().join("backup")
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(root.join("old")).unwrap(), "after");
+        fs::rename(&root, temp.path().join("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("old"), "after").unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(!review.completed);
+        assert_eq!(fs::read_to_string(root.join("old")).unwrap(), "after");
+    }
+    #[test]
+    fn ordinary_git_ancestor_corrupt_metadata_and_nested_repository_are_not_plain() {
+        let (_temp, root, store) = ordinary();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/.git"), "invalid worktree marker").unwrap();
+        fs::write(root.join("nested/secret"), "never scan nested").unwrap();
+        assert!(Snapshot::capture(&root, &store).is_err());
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        fs::remove_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join(".git"), "invalid").unwrap();
+        assert!(Snapshot::capture(&root, &store).is_err());
+        fs::remove_file(root.join(".git")).unwrap();
+        crate::workspace::git(&root, &["init"]).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        assert!(plain::kind(&root.join("sub")).is_err());
+        assert_eq!(plain::kind(&root).unwrap(), plain::Kind::Git);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_link_and_hardlink_contents_are_excluded() {
+        let (temp, root, store) = ordinary();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), "OUTSIDE_SECRET_DO_NOT_STORE").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("file-link")).unwrap();
+        fs::hard_link(outside.join("secret"), root.join("hard-link")).unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        let pending = fs::read_to_string(store.join(format!("{id}.pending"))).unwrap();
+        assert!(!pending.contains("OUTSIDE_SECRET_DO_NOT_STORE"));
+        let snap = Snapshot::load(&root, &store, &id).unwrap();
+        assert!(matches!(
+            snap.before.state(Path::new("link/secret")),
+            State::Unknown { .. }
+        ));
+        assert!(matches!(
+            snap.before.state(Path::new("hard-link")),
+            State::Unknown { .. }
+        ));
+        fs::write(root.join(".gitignore"), "").unwrap();
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join(".gitignore")).unwrap();
+        assert!(Snapshot::capture(&root, &store).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret")).unwrap(),
+            "OUTSIDE_SECRET_DO_NOT_STORE"
+        );
+    }
+    #[test]
+    fn ordinary_limits_refuse_instead_of_silent_partial_capture() {
+        let (_temp, root, store) = ordinary();
+        // A normal file < MAX_TEXT can still exceed the aggregate read cap.
+        let text = vec![b'x'; (MAX_TEXT - 1) as usize];
+        for n in 0..17 {
+            fs::write(root.join(format!("large{n}")), &text).unwrap();
+        }
+        assert!(
+            Snapshot::capture(&root, &store)
+                .unwrap_err()
+                .to_string()
+                .contains("32 MB")
+        );
+        for n in 0..17 {
+            fs::remove_file(root.join(format!("large{n}"))).unwrap();
+        }
+        for n in 0..=MAX_ENTRIES {
+            fs::write(root.join(format!("f{n}")), b"").unwrap();
+        }
+        assert!(Snapshot::capture(&root, &store).is_err());
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
     fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("work");
@@ -1424,7 +1791,7 @@ mod tests {
         let pending = Snapshot::capture(&root, &store).unwrap();
         let mut prepared = Snapshot::load(&root, &store, &pending).unwrap();
         prepared.after =
-            Some(capture_manifest(&root, prepared.before.entries.keys().cloned()).unwrap());
+            Some(capture_git_manifest(&root, prepared.before.entries.keys().cloned()).unwrap());
         Snapshot::invalidate(&root, &store, &pending, "取消").unwrap();
         Snapshot::publish_pending(&store, &pending, &prepared).unwrap();
         assert!(!ReviewData::load(&root, &store, &pending).unwrap().completed);

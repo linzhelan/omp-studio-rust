@@ -30,6 +30,12 @@ update_http = { package = "zed-reqwest", version = "=0.12.15-zed", default-featu
 sha2 = "0.10"
 semver = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [build-dependencies]
 embed-resource = "3.0"
 
