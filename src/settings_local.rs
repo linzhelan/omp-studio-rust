@@ -114,24 +114,28 @@ fn resolve(
     };
     Ok((base, agent))
 }
-fn is_locator_line(line: &[u8]) -> bool {
-    // Read key spelling only; never return, parse, expand or log values.
+fn dotenv_key(line: &[u8]) -> Result<&str> {
     let key = line.split(|b| *b == b'=').next().unwrap_or_default();
-    let Ok(key) = std::str::from_utf8(key) else {
-        return true;
-    };
-    let key = key.trim_start_matches('\u{feff}').trim();
-    let key = key
+    let key = std::str::from_utf8(key)
+        .map_err(|_| anyhow::anyhow!("无法安全识别 .env 键"))?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    Ok(key
         .strip_prefix("export")
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .map(str::trim)
-        .unwrap_or(key);
-    LOCATORS.iter().any(|known| key.eq_ignore_ascii_case(known))
+        .unwrap_or(key))
 }
-fn check_dotenv(path: &Path) -> Result<()> {
+#[cfg(test)]
+fn is_locator_line(line: &[u8]) -> bool {
+    dotenv_key(line).map_or(true, |key| {
+        LOCATORS.iter().any(|known| key.eq_ignore_ascii_case(known))
+    })
+}
+fn scan_dotenv_keys(path: &Path, known: &[&str]) -> Result<BTreeSet<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(_) => anyhow::bail!("无法安全检查 OMP 目录覆盖文件：{}", path.display()),
     };
     ensure!(
@@ -153,6 +157,7 @@ fn check_dotenv(path: &Path) -> Result<()> {
     let mut key = Vec::new();
     let mut skip = false;
     let mut size = 0u64;
+    let mut found = BTreeSet::new();
     loop {
         let buffer = reader
             .fill_buf()
@@ -182,11 +187,10 @@ fn check_dotenv(path: &Path) -> Result<()> {
                 continue;
             }
             if byte == b'=' {
-                ensure!(
-                    !is_locator_line(&key),
-                    "发现 .env 中的 OMP 目录覆盖：{}。为防止写错配置目录，请将目录定位项移至启动 Studio 的系统环境，再重新打开。",
-                    path.display()
-                );
+                let name = dotenv_key(&key)?;
+                if let Some(matched) = known.iter().find(|k| name.eq_ignore_ascii_case(k)) {
+                    found.insert((*matched).to_owned());
+                }
                 key.clear();
                 skip = true;
                 continue;
@@ -196,9 +200,9 @@ fn check_dotenv(path: &Path) -> Result<()> {
         }
         reader.consume(count);
     }
-    Ok(())
+    Ok(found)
 }
-pub fn agent_dir(project: &Path) -> Result<PathBuf> {
+fn local_context(project: &Path) -> Result<(PathBuf, BTreeSet<PathBuf>)> {
     let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let home = std::env::var_os(home_key)
         .filter(|s| !s.is_empty())
@@ -257,10 +261,47 @@ pub fn agent_dir(project: &Path) -> Result<PathBuf> {
             ensure!(paths.len() <= 64, ".env 文件过多，无法安全确认 OMP 目录");
         }
     }
+    Ok((agent, paths))
+}
+fn check_locators(path: &Path, found: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        !LOCATORS.iter().any(|k| found.contains(*k)),
+        "发现 .env 中的 OMP 目录覆盖：{}。为防止写错配置目录，请将目录定位项移至启动 Studio 的系统环境，再重新打开。",
+        path.display()
+    );
+    Ok(())
+}
+pub fn agent_dir(project: &Path) -> Result<PathBuf> {
+    let (agent, paths) = local_context(project)?;
     for path in paths {
-        check_dotenv(&path)?;
+        check_locators(&path, &scan_dotenv_keys(&path, LOCATORS)?)?;
     }
     Ok(agent)
+}
+/// Presence only. We deliberately do not parse values from credential-related
+/// dotenv entries, nor initiate any broker, vault, or runtime operation.
+pub fn auth_env_indicators(project: &Path, expected_agent: &Path) -> Result<(bool, bool)> {
+    let (agent, paths) = local_context(project)?;
+    ensure!(agent == expected_agent, "OMP 配置目录已改变，请刷新");
+    let known: Vec<_> = LOCATORS
+        .iter()
+        .copied()
+        .chain([
+            "OMP_AUTH_ENCRYPT",
+            "PI_AUTH_ENCRYPT",
+            "OMP_AUTH_BROKER_URL",
+            "PI_AUTH_BROKER_URL",
+        ])
+        .collect();
+    let mut encrypt = false;
+    let mut broker = false;
+    for path in paths {
+        let found = scan_dotenv_keys(&path, &known)?;
+        check_locators(&path, &found)?;
+        encrypt |= found.contains("OMP_AUTH_ENCRYPT") || found.contains("PI_AUTH_ENCRYPT");
+        broker |= found.contains("OMP_AUTH_BROKER_URL") || found.contains("PI_AUTH_BROKER_URL");
+    }
+    Ok((encrypt, broker))
 }
 #[cfg(test)]
 mod tests {
@@ -303,5 +344,16 @@ mod tests {
         assert!(!is_locator_line(b"API_KEY=PI_CODING_AGENT_DIR"));
         assert!(!is_locator_line(b"# OMP_PROFILE=comment"));
         assert!(!is_locator_line(b"MY_CUSTOM_KEY=anything"));
+    }
+    #[test]
+    fn auth_dotenv_scan_reports_only_key_presence() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(".env");
+        fs::write(&file,"# OMP_AUTH_BROKER_URL=ignored\nFAKE_VALUE=OMP_AUTH_ENCRYPT\nexport OMP_AUTH_ENCRYPT = synthetic\nOMP_AUTH_BROKER_URL=https://example.invalid\n").unwrap();
+        let keys = scan_dotenv_keys(&file, &["OMP_AUTH_ENCRYPT", "OMP_AUTH_BROKER_URL"]).unwrap();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["OMP_AUTH_ENCRYPT".into(), "OMP_AUTH_BROKER_URL".into()])
+        );
     }
 }
