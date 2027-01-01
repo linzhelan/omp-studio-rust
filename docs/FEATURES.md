@@ -175,3 +175,9 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 空闲性能：长消息默认 96 行及 24 KiB 双限、完整展开/复制/搜索不丢本地内容；相同滚动位置去重、未变化文件树/文档探测不触发重绘、离开聊天时正确释放已离开页面的焦点。真实 Linux X11 软件 Vulkan 单次 A/B，123 条消息自然失焦单核 CPU 16.72%→0.87%、100003 条 22.88%→2.12%；focused 输入仍约 46–52%（软件 GPU 光标重绘），不是 Windows 或硬件 GPU 性能。实际滚动离开尾部后窗口稳定、早页/最新页/长消息展开正常。完整测量与限制见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 - 普通非 Git 项目快照 v2：严格通过真实 Git 检测明确非仓库，拒绝坏仓库、嵌套仓库与不确定身份；有界遍历并尊重非 Git 项目忽略规则，排除隐藏、凭据、构建目录、链接、特殊文件和不确定路径，绑定真实根/文件身份并保留原有备份、冲突与权限保护。前后只在能够确证安全范围时才允许恢复；无法确认自动拒绝。普通目录仍需可用的 Git 程序用于类型确认与差异。独立生产入口 12 项真实快照测试（新非 Git + 旧 Git 回归）通过，Windows 句柄安全代码的 cross-target harness 编译通过；实际 Windows 重解析点运行仍待验证。
+
+### 第四轮 0.1.2 最终集成验证
+
+- Linux 全部实际整合源码 `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline`、`TMPDIR=/dev/shm cargo test --locked --offline` 通过（123 通过、0 失败、5 项外部烟测默认忽略）；debug build 成功。此测试环境的常规临时目录含沙箱合成 .git，使用真正没有 Git 祖先的独立临时目录测试 plain v2。包含 plain v2 的最终 `cargo build --release --locked --offline` 实际通过（Linux 主程序 61446784 字节，不含 OMP）；Linux 本地五项门禁全部成功。
+- 实际原生 Linux GUI 普通非 Git 项目、快照开启、工具模式默认每次询问：通过校验过的官方 OMP 19.9.2 + localhost 模拟模型发起 write 工具，界面真实单次批准后创建 written.txt；原生快照识别唯一新增文件 +1/-0、[左右 Diff](plain-folder-review.png)、[明确恢复确认](plain-folder-confirm.png)；实际恢复后 written.txt 已不存在、原 fixture.txt 内容完整，恢复前备份文件实际存在且包含真实新增内容。未连接生产服务商或使用真实凭据。
+- 原生 fork/Agent Hub/普通聊天/Git AI 四项默认忽略的官方 Runtime 烟测在包含普通目录快照的最终 0.1.2 集成源码重新实际全部通过（各 1 passed；官方 OMP 19.9.2、独立 localhost 测试模型和隔离配置），仅公共运行时元数据联网烟测未重复。真实 Windows 机器不同 DPI、中文输入法、商业模型和系统凭据库仍未验收。

@@ -77,3 +77,7 @@ cargo build --release --locked
 0.1.1 已集成原生有界聊天（100003 条历史实际分页、搜索与原文定位）、图片独立预览、实际文件目录展开、原生输入补全、带明确确认的 Git AI 说明、本地加密偏好与 Skill 备份恢复。Linux 全目标/Clippy/102 项常规测试及两项实际官方 OMP 本地烟测通过，第三轮自动发布门禁继续进行。下一轮按原生协议严格补齐会话分支及 Agent Hub 子任务真实交互，完善安全和模型/权限/终端/文件操作细节，实际 Windows DPI/IME 仍需合适设备。不要将合成历史或 localhost fixture 当作生产服务商验证。
 
 第三版 0.1.1 实际交付：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-282bbb9b)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016838)；Windows hosted runner 确认实际安装、原生窗口启动和正常关闭、安装卸载、五项构建检查已成功。Linux 本地 release 58 MiB 已构建，新增 [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016762) 全五项门禁亦成功。Windows 用户真机 DPI/IME 和旧版升级仍待验证。下一轮实质开发继续，不将预览版称作全部功能最终完成。
+
+### 第四轮预览 0.1.2
+
+完整原生会话分支、实际子 Agent 输出与父工具归属、13 分类设置和断点续传、普通目录安全快照、测量驱动的长消息/空闲优化均已合入独立集成分支；123 项常规测试通过，真实官方 OMP + localhost 的原生分支、Agent Hub、只对话、Git AI 烟测通过，实际普通非 Git 项目原生审批、写入、审查、备份恢复已验证。包含 ordinary-folder v2 的最终 Linux 本地五项门禁全部通过，并重新通过四项官方 OMP localhost 烟测；第四轮 hosted Windows/Linux 自动 release 门禁即将运行。尚需按实际 native entry 分支、安全 GUI 密钥存储、MCP 精确会话工具可观察性及后续 Windows 用户设备 DPI/IME 检验；不伪造 RPC 不支持的行为。

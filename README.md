@@ -1,6 +1,6 @@
 # OMP Studio · Rust
 
-用中文操作的原生桌面编程工作台。界面使用 Rust 和 GPUI，AI 由 [oh-my-pi](https://github.com/can1357/oh-my-pi) 独立运行。参考 [OMP Studio](https://github.com/the-snowpear/omp-studio/tree/2cd5449)，沿用上游 MIT 许可。这是持续开发的原生重写预览版。当前进度和验证状态见 [功能完成表](docs/FEATURES.md) 与 [路线图](docs/ROADMAP.md)。
+用中文操作的原生桌面编程工作台。界面使用 Rust 和 GPUI，AI 由 [oh-my-pi](https://github.com/can1357/oh-my-pi) 独立运行。参考 [OMP Studio](https://github.com/the-snowpear/omp-studio/tree/2cd5449)，沿用上游 MIT 许可。这是持续开发的原生重写预览版。当前进度和验证状态见 [更新记录](CHANGELOG.md)、[功能完成表](docs/FEATURES.md) 与 [路线图](docs/ROADMAP.md)。
 
 ![原生 GPUI 工作台实机截图（Linux 测试桌面）](docs/workbench.png)
 
@@ -53,6 +53,8 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 ![实际窄窗口设置](docs/settings-narrow.png)
 
 ![原生会话分支的实际确认](docs/native-fork.png)
+
+![真实普通目录代码快照与左右差异](docs/plain-folder-review.png)
 
 ![实际更新取消后继续下载](docs/update-resume.png)
 
