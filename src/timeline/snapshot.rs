@@ -793,6 +793,10 @@ fn run_diff(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
             "color.ui=false",
             "-c",
             "core.quotePath=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
             "diff",
             "--no-index",
             "--no-ext-diff",
@@ -879,7 +883,9 @@ pub fn patch(change: &Change) -> Result<String> {
     write_diff_file(&after, "file", &change.after)?;
     let raw = run_diff(dir.path(), &["--unified=3", "--", "before", "after"])?;
     let raw = String::from_utf8(raw)?;
-    let path = change.path.to_string_lossy();
+    // Display paths cannot inject hunk markers, even if a Unix filename contains
+    // tabs or newlines. Git compared synthetic safe filenames above.
+    let path: String = change.path.to_string_lossy().chars().flat_map(char::escape_debug).collect();
     let mut result = format!(
         "--- {}\n+++ {}\n",
         if matches!(change.before, State::Missing) {
@@ -893,9 +899,18 @@ pub fn patch(change: &Change) -> Result<String> {
             format!("b/{path}")
         }
     );
-    let mut lines = raw.lines().skip_while(|line| !line.starts_with("@@"));
+    // Retain CR characters in CRLF source lines and show a bounded prefix of
+    // an unusually long line. Recovery always uses the full immutable snapshot.
+    let mut lines = raw.split_terminator('\n').skip_while(|line| !line.starts_with("@@")).peekable();
+    let has_hunks = lines.peek().is_some();
     for line in lines.by_ref().take(PATCH_LINES) {
-        if result.len() + line.len() > PATCH_BYTES {
+        let remaining = PATCH_BYTES.saturating_sub(result.len() + 1);
+        if line.len() > remaining {
+            let end = line.floor_char_boundary(remaining);
+            if end > 0 {
+                result.push_str(&line[..end]);
+                result.push('\n');
+            }
             result.push_str("… 差异显示已截短，恢复仍使用完整快照。\n");
             return Ok(result);
         }
@@ -907,6 +922,8 @@ pub fn patch(change: &Change) -> Result<String> {
     }
     if change.before.text() == change.after.text() {
         result.push_str("文本内容相同，文件状态或权限发生变化。\n");
+    } else if !has_hunks {
+        result.push_str("文件为空，没有文本行可对照。\n");
     }
     Ok(result)
 }

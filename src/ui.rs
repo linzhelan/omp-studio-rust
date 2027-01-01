@@ -1555,7 +1555,7 @@ impl Render for Studio {
                     .into_any_element()
             }
             Chat => self.chat(w, cx).into_any_element(),
-            Timeline => self.timeline(cx).into_any_element(),
+            Timeline => self.timeline(w, cx).into_any_element(),
             History => self.history(cx).into_any_element(),
             Agents => self.agents_page(cx).into_any_element(),
             Files => self.file_page(cx).into_any_element(),
@@ -1568,6 +1568,7 @@ impl Render for Studio {
                 self.usage_page(fit.center - 40., &usage, cx)
                     .into_any_element()
             }
+
         };
         let main_body = row()
             .flex_1()
