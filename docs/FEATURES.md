@@ -118,3 +118,6 @@ Windows 首版所有五项门禁及 ZIP 打包已成功；MSI 在 WiX ICE64 目�
 [windows-preview-d5c23e10](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d5c23e10)：[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53197786901) 全五项门禁均通过，ZIP、MSI、SHA256SUMS 资产发布成功；实际下载了清单，其 SHA256 及两项资产摘要与 GitHub 发布 API 一致。未在 Windows 桌面实测安装与 DPI/IME。该发布是第一轮稳定预览，第二轮改进在后续版本。
 
 第二轮 Agent Hub 增强（真实原生层级、终止历史、显式进程暂停/恢复及实际子任务控制）、MCP 真实单服务连接/工具列表与禁用导入、编辑器 Unicode 查找替换/选区引用已实现并等待最终集成测试。官方 OMP 不支持子 Agent 复活/重试和单个暂停操作，不伪造。MCP 隔离真实 runtime 测试明确选中的模拟服务连接成功，未启动其余服务或调用工具。详见 [MCP.md](MCP.md)。
+
+第二轮追加集成：73 条默认测试成功，2 个明示外部烟测先前分别成功；Linux all-targets、Clippy 通过。原生 GUI Unicode 查找/全部替换在 emoji 与中文并存时定位准确，两次替换只改变草稿，Ctrl+Z 恢复原文且盘面不变；真实 OMP 项目 MCP 单服务诊断返回 1 个模拟服务的真实工具，选定服务启动、未调用其工具；GUI 更新检查实际取得已发布的官方 ZIP/MSI 名称与 SHA256，与发布清单一致。完整大文件 GUI 下载回归未完成（测试会话结束时仅有未发布的临时文件，后续另一次活跃测试被安全审查拦截未知目标域，停止该网络路径）。官方发布资产核验已独立通过。[编辑器查找替换](editor-find.png)、[MCP 实测](mcp-test.png)、[更新检查](update.png)。
+Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备份与关闭新版的安全更新机制（详见 [SKILLS.md](SKILLS.md)）；相关 4 项集成测试通过，真实外部技能更新未执行。用户确认后才联系相关 GitHub 来源，不执行技能内容。
