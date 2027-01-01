@@ -1,13 +1,13 @@
 # OMP Studio · Rust
 
-用中文操作的原生桌面编程工作台。界面使用 Rust 和 GPUI，AI 由 [oh-my-pi](https://github.com/can1357/oh-my-pi) 独立运行。参考 [OMP Studio](https://github.com/the-snowpear/omp-studio/tree/2cd5449)，沿用上游 MIT 许可。这是独立重写的早期版本。
+用中文操作的原生桌面编程工作台。界面使用 Rust 和 GPUI，AI 由 [oh-my-pi](https://github.com/can1357/oh-my-pi) 独立运行。参考 [OMP Studio](https://github.com/the-snowpear/omp-studio/tree/2cd5449)，沿用上游 MIT 许可。这是持续开发的原生重写预览版。当前进度和验证状态见 [功能完成表](docs/FEATURES.md) 与 [路线图](docs/ROADMAP.md)。
 
-![Rust 版工作台实机截图](docs/workbench.png)
+![原有版本工作台实机截图（新版截图待实际运行后更新）](docs/workbench.png)
 
 ## Windows 快速开始
 
-1. 在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
-2. 解压到一个文件夹，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
+1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
+2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 登录账号」。在终端右上角点击向上箭头查看服务商列表，输入对应序号，按回车并按提示授权。之后回到工作台新建对话。
 
@@ -18,17 +18,17 @@
 - 从首页打开最近项目，查看近 7 天或 30 天的提问与 Token 用量。记录仅包括本应用创建的会话。
 - 多个对话可同时运行。右上角的箭头可打开独立窗口。支持流式回复、Markdown、工具结果、确认与单选请求、思考强度、模型选择、停止、排队和单次延时发送。退出后定时任务取消，内容留在历史记录中。
 - 添加小型文本或图片附件，合计小于 680 KB。搜索、归档会话，复制 Markdown 记录。Agent 中心可查看和停止子任务。
-- 浏览、搜索、编辑文件。编辑前后检查外部改动，保存时保留旧版本。默认最多列出 500 个文件，内容搜索扫描前 500 个文件中小于 1 MB 的文本，编辑器限 2 MB。
+- 浏览、搜索、编辑文件。编辑前后检查外部改动，保存时保留旧版本。目录按需展开；全项目文件及文本搜索采用有界扫描，编辑器限 2 MB。
 - 查看 Git 差异、暂存与撤出、提交、浏览日志和创建工作树。建议直接打开仓库根目录。
 - 多终端和对话分屏，支持系统 SSH 及 Windows WSL 终端。链接交给系统浏览器打开。
 
-「设置 → 任务前代码快照」默认关闭。开启后，在 Git 项目中每次发送消息前会把已跟踪的文本保存在本机。点击消息旁的「代码快照」检查与当前代码不同的文件，选择历史内容载入编辑器，检查后再保存。已删除文件可复制历史内容。快照不含未跟踪文件、二进制文件和大于 2 MB 的文件，单次最多 5000 个文件或 32 MB。快照和备份不会自动清理。
+「设置 → 任务前代码快照」开启后，Git 项目在 AI 任务前后记录有界文本清单，包含受支持的已跟踪和未忽略文件。可审查新增、修改、删除和行级差异，按文件或批量恢复已审核状态，先比较当前内容并创建备份；发现并行任务或用户改动冲突则拒绝自动恢复。快照排除敏感凭证、二进制和大于 2 MB 的文件，5000 文件、32 MB 文本限制，并设存储清理边界。外部编辑无法可靠判定来源，建议恢复前确认 Diff。
 
-![对话页实机截图，使用本地测试模型](docs/chat.png)
+![原有版本对话页实机截图，使用本地测试模型](docs/chat.png)
 
 ## 当前边界
 
-尚未覆盖原版的自由拖拽停靠与布局恢复、按轮次回滚整个项目、远程文件和远程 Agent、内嵌浏览器及电脑操作、独立 Web 工作台、实时语音、完整审批表单、账号管理、MCP / 技能市场、平台代码评审与自动更新。使用官方 OMP 的 JSON RPC，未移植 Studio 专用运行时补丁。原版数据库不会自动导入。终端采用固定字符网格，复杂交互程序建议使用系统终端。
+本轮新增 OMP 原生模型服务商（环境变量凭证、原生 OAuth）、MCP/Skills 配置管理、三栏拖动布局与恢复、项目会话分组、Git 常用操作及快照回滚。完整模型多账号及系统密钥库、自动更新、全部消息操作、长对话优化、真实多服务商和 Windows DPI/IME 验收仍未完成。使用官方 OMP JSON RPC，未移植 Studio 专用运行时补丁；不复制 Web、远程 IDE、浏览器、语音和复杂浮窗。详见功能表。
 
 会话、编辑备份和最近连接信息以明文存储在系统本地数据目录下的 omp-studio-rust 中，具体路径见设置。OMP 自行管理其账号和会话。避免多个应用进程同时写同一份数据。可设置 OMP_STUDIO_HOME 指定独立数据目录。
 
@@ -37,9 +37,18 @@
 使用当前稳定 Rust。Linux 需要 C/C++ 编译环境、pkg-config、OpenSSL、XCB、xkbcommon、Wayland 开发库、支持 Vulkan 的驱动和中文字体。Windows 使用 MSVC 工具链与 Windows SDK。
 
 ```sh
+cargo fmt --check
+cargo check --all-targets --locked
+cargo clippy --all-targets --locked
 cargo test --locked
 cargo run --locked -- /path/to/project
 cargo build --release --locked
 ```
 
 Windows 在项目根目录运行 scripts/package.ps1 可组装便携目录。脚本校验指定版本 OMP 的 SHA-256。compat/xattr 将 GPUI 间接依赖的旧版文件属性写入函数转接到 xattr 1.x，以兼容新版 libc。上游 OMP 的许可见 LICENSE-OMP。
+
+官方 OMP 隔离烟测（不会使用用户模型密钥）：
+
+```sh
+python3 scripts/rpc-smoke.py /path/to/omp
+```
