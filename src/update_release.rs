@@ -500,7 +500,7 @@ struct WatchMetadataSource {
     http: Client,
 }
 fn metadata_client() -> Result<Client> {
-    Ok(Client::builder()
+    Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(Policy::none())
@@ -512,7 +512,7 @@ fn metadata_client() -> Result<Client> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|e| anyhow::anyhow!("无法初始化发行元数据 HTTPS：{}", e.without_url()))?)
+        .map_err(|e| anyhow::anyhow!("无法初始化发行元数据 HTTPS：{}", e.without_url()))
 }
 #[derive(Deserialize)]
 struct MetadataRelease {

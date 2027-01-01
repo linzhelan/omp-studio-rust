@@ -191,14 +191,14 @@ impl Studio {
         } else {
             None
         };
-        if let Some(attempt) = attempt {
-            if self.store.update_watch.finish(
+        if let Some(attempt) = attempt
+            && self.store.update_watch.finish(
                 &attempt,
                 chrono::Utc::now().timestamp(),
                 Outcome::cancelled(detail),
-            ) {
-                self.dirty = true;
-            }
+            )
+        {
+            self.dirty = true;
         }
     }
     /// Called only after the window is permitted to close. Pending reservations
@@ -291,11 +291,10 @@ impl Studio {
             if !self.dirty
                 && self.save_thread.is_none()
                 && !self.settings_panel.updates.release_busy()
+                && let Some(reserved) = self.settings_panel.updates.watch.queued.take()
             {
-                if let Some(reserved) = self.settings_panel.updates.watch.queued.take() {
-                    self.start_watch_worker(reserved);
-                    return true;
-                }
+                self.start_watch_worker(reserved);
+                return true;
             }
             return false;
         }

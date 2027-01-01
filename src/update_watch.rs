@@ -447,8 +447,10 @@ mod tests {
         let mut bad = mock(Channel::Preview, Relation::Ahead);
         bad.compare_error = true;
         assert_eq!(check_with(&mut bad, &a, &flag).kind, OutcomeKind::Different);
-        let mut prefs = Preferences::default();
-        prefs.enabled = true;
+        let mut prefs = Preferences {
+            enabled: true,
+            ..Default::default()
+        };
         let reserved = prefs.reserve(10, build(), true).unwrap();
         let mut newer = mock(Channel::Preview, Relation::Ahead);
         assert!(prefs.finish(&reserved, 11, check_with(&mut newer, &reserved, &flag)));
@@ -459,6 +461,31 @@ mod tests {
         prefs.channel = Channel::Preview;
         prefs.enabled = false;
         assert!(!prefs.new_version(&build()));
+    }
+    #[test]
+    fn verified_same_preview_and_missing_release_never_alert() {
+        let flag = AtomicBool::new(false);
+        let mut same = mock(Channel::Preview, Relation::Ahead);
+        same.publication.as_mut().unwrap().commit = Some(BASE.into());
+        assert_eq!(
+            check_with(&mut same, &attempt(Channel::Preview), &flag).kind,
+            OutcomeKind::Same
+        );
+        assert_eq!(same.calls.len(), 1);
+        let mut missing = mock(Channel::Stable, Relation::Ahead);
+        missing.publication = None;
+        assert_eq!(
+            check_with(&mut missing, &attempt(Channel::Stable), &flag).kind,
+            OutcomeKind::Unavailable
+        );
+        assert_eq!(missing.calls.len(), 1);
+        let mut unverified = mock(Channel::Preview, Relation::Ahead);
+        unverified.publication.as_mut().unwrap().commit = None;
+        assert_eq!(
+            check_with(&mut unverified, &attempt(Channel::Preview), &flag).kind,
+            OutcomeKind::Different
+        );
+        assert_eq!(unverified.calls.len(), 1);
     }
     #[test]
     fn stable_only_uses_versions_and_cancellation_prevents_followup() {

@@ -1561,7 +1561,21 @@ fn main() {
         .unwrap();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit()
+                // Linux X11/Wayland window-close callbacks may still own the
+                // platform state. Quit on the next event-loop turn, rather
+                // than re-entering GPUI's LinuxClient RefCell synchronously.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                cx.spawn(async |cx| {
+                    Timer::after(Duration::from_millis(10)).await;
+                    let _ = cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                cx.quit();
             }
         })
         .detach();
