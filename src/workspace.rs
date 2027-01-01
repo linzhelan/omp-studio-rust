@@ -1,4 +1,7 @@
 use crate::rpc::command;
+#[cfg(any(windows, test))]
+#[path = "workspace/conpty_probe.rs"]
+mod conpty_probe;
 use anyhow::{Context as _, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
@@ -1008,21 +1011,23 @@ impl Terminal {
             pixel_height: 0,
         })?;
         c.env("TERM", "xterm-256color");
+        // On Windows portable-pty enables cursor inheritance. Establish the
+        // asynchronous pipe handlers BEFORE starting the console child; a
+        // ConPTY cursor query must not wait for the UI to poll/render.
+        #[cfg(not(windows))]
         let child = pair.slave.spawn_command(c)?;
         let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
+        let writer = pair.master.take_writer()?;
         let (tx, rx) = sync_channel(100);
-        thread::spawn(move || {
-            let mut buf = [0; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
         // 大段粘贴或慢速 SSH 写入不能阻塞 GPUI 事件循环。
         let (input_tx, input_rx) = sync_channel::<Vec<u8>>(32);
+        #[cfg(windows)]
+        let (probe_tx, probe_rx) = sync_channel::<bool>(1);
+        #[cfg(windows)]
+        thread::spawn(move || conpty_probe::write_input(writer, input_rx, probe_rx));
+        #[cfg(not(windows))]
         thread::spawn(move || {
+            let mut writer = writer;
             for bytes in input_rx {
                 if writer
                     .write_all(&bytes)
@@ -1033,6 +1038,34 @@ impl Terminal {
                 }
             }
         });
+        thread::spawn(move || {
+            let mut buf = [0; 8192];
+            #[cfg(windows)]
+            let mut probe = conpty_probe::StartupCursorProbe::default();
+            #[cfg(windows)]
+            let mut probe_tx = Some(probe_tx);
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                #[cfg(windows)]
+                if probe_tx.is_some() {
+                    let reply = probe.feed(&buf[..n]);
+                    if probe.finished() {
+                        // Separate one-shot control channel prevents a delayed
+                        // user paste queue from taking precedence.
+                        if let Some(sender) = probe_tx.take() {
+                            let _ = sender.try_send(reply);
+                        }
+                    }
+                }
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        #[cfg(windows)]
+        let child = pair.slave.spawn_command(c)?;
         Ok(Self {
             id: uuid::Uuid::new_v4(),
             project: project.into(),
@@ -1453,6 +1486,194 @@ mod tests {
         terminal.restart().unwrap();
         assert_eq!(terminal.size(), (12, 70));
         assert!(!terminal.closed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_pty_windows_conpty_resize_unicode_colors_selection_and_restart() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::time::{Duration, Instant};
+
+        // A console-subsystem child, with no user PowerShell profile, no
+        // interactive host prompts, no commands from the user's repository,
+        // no downloaded executable, and no actual OMP/model/SSH/WSL call.
+        // -EncodedCommand is UTF-16LE in Windows PowerShell 5.1.
+        let shell =
+            PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot missing"))
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+        assert!(shell.is_file(), "Windows PowerShell executable missing");
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StudioConptyFixture {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetConsoleMode(IntPtr handle, uint mode);
+}
+'@
+$h = [StudioConptyFixture]::GetStdHandle(-11)
+[uint32]$mode = 0
+if (-not [StudioConptyFixture]::GetConsoleMode($h, [ref]$mode)) {
+    throw 'output handle is not a real console'
+}
+# ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+if (-not [StudioConptyFixture]::SetConsoleMode($h, ($mode -bor 5))) {
+    throw 'cannot enable VT output'
+}
+[Console]::ForegroundColor = [ConsoleColor]::Gray
+[Console]::WriteLine('STUDIO_PTY_READY')
+$line = [Console]::ReadLine()
+if ($line -cne 'probe中文') {
+    [Console]::WriteLine('STUDIO_PTY_INPUT_FAILED')
+    exit 2
+}
+[Console]::WriteLine('STUDIO_PTY_INPUT_OK')
+$deadline = [DateTime]::UtcNow.AddSeconds(8)
+do {
+    $rows = [Console]::WindowHeight
+    $cols = [Console]::WindowWidth
+    if ($rows -eq 12 -and $cols -eq 70) { break }
+    Start-Sleep -Milliseconds 25
+} while ([DateTime]::UtcNow -lt $deadline)
+[Console]::WriteLine("STUDIO_PTY_SIZE=$($rows)x$($cols)")
+if ($rows -ne 12 -or $cols -ne 70) { exit 3 }
+$esc = [char]27
+[Console]::WriteLine(([string]$esc + '[31m' + '中文' + [string]$esc + '[0m'))
+[Console]::WriteLine('STUDIO_PTY_COLOR_READY')
+if ([Console]::ReadLine() -cne 'quit') { exit 4 }
+[Console]::WriteLine('STUDIO_PTY_EXIT_OK')
+exit 0
+"#;
+        let encoded = STANDARD.encode(
+            script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        );
+        let args = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded.as_str(),
+        ];
+        let root = tempfile::tempdir().unwrap();
+
+        // Terminal::omp is the app's existing explicit local executable/args
+        // constructor, with exact restart replay. Using that path in the
+        // fixture avoids changing the user's normal PowerShell profile policy.
+        // It launches only the synthetic PowerShell above, not OMP.
+        let mut terminal = Terminal::omp(
+            root.path(),
+            shell.to_str().unwrap(),
+            "ConPTY fixture",
+            &args,
+        )
+        .unwrap();
+
+        fn wait_marker(terminal: &mut Terminal, marker: &str) {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                terminal.poll();
+                if terminal.contents().contains(marker) {
+                    return;
+                }
+                if terminal.closed || Instant::now() >= deadline {
+                    panic!(
+                        "ConPTY missing {marker}; exit={}; contents={:?}",
+                        terminal.exit,
+                        terminal.contents()
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn probe_round(terminal: &mut Terminal, resize: bool) {
+            wait_marker(terminal, "STUDIO_PTY_READY");
+            if resize {
+                assert!(terminal.resize(12, 70).unwrap());
+            } else {
+                assert_eq!(terminal.size(), (12, 70));
+            }
+            assert_eq!(terminal.size(), (12, 70));
+            let actual = terminal.master.get_size().unwrap();
+            assert_eq!((actual.rows, actual.cols), (12, 70));
+            terminal.input("probe中文\r").unwrap();
+            wait_marker(terminal, "STUDIO_PTY_COLOR_READY");
+            let text = terminal.contents();
+            assert!(text.contains("STUDIO_PTY_INPUT_OK"), "{text:?}");
+            // This value comes from the *child's* console WindowHeight/Width,
+            // not the app's vt100 parser or portable-pty's cached size.
+            assert!(text.contains("STUDIO_PTY_SIZE=12x70"), "{text:?}");
+            assert!(!terminal.closed);
+            fn is_red(fg: u32) -> bool {
+                let red = (fg >> 16) & 255;
+                let green = (fg >> 8) & 255;
+                let blue = fg & 255;
+                red > green + 30 && red > blue + 30
+            }
+            let screen = terminal.parser.screen();
+            let (_, cols) = terminal.size();
+            let row = screen
+                .rows(0, cols)
+                .position(|line| line.trim() == "中文")
+                .expect("missing standalone CJK output (not merely the input echo)")
+                as u16;
+            let col = (0..cols.saturating_sub(3))
+                .find(|&col| {
+                    screen
+                        .cell(row, col)
+                        .is_some_and(|cell| cell.contents() == "中")
+                        && screen
+                            .cell(row, col + 2)
+                            .is_some_and(|cell| cell.contents() == "文")
+                        && screen
+                            .cell(row, col)
+                            .is_some_and(|cell| is_red(color(cell.fgcolor(), TERM_FG)))
+                })
+                .expect("missing colored wide CJK cell");
+            // ConPTY may re-encode a console color as an RGB value rather
+            // than preserving the exact ANSI index. Verify actual rendered
+            // red foreground on the two Chinese characters via app spans.
+            assert!(
+                terminal.spans()[usize::from(row)]
+                    .iter()
+                    .any(|span| span.text.contains("中文") && is_red(span.style.fg)),
+                "{text:?}"
+            );
+            terminal.select_start(row, col, false);
+            terminal.select_end(row, col + 3);
+            assert_eq!(terminal.selected_text().as_deref(), Some("中文"));
+            terminal.input("quit\r").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !terminal.closed && Instant::now() < deadline {
+                terminal.poll();
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(terminal.closed, "ConPTY fixture did not exit");
+            assert!(terminal.exit.contains("Success"), "{}", terminal.exit);
+            println!(
+                "ConPTY round passed: actual child resize=12x70, Unicode input/output, red ANSI cell, selection, clean exit"
+            );
+        }
+
+        probe_round(&mut terminal, true);
+        let old_id = terminal.id;
+        terminal.restart().unwrap();
+        assert_ne!(terminal.id, old_id);
+        assert_eq!(terminal.size(), (12, 70));
+        assert!(!terminal.closed);
+        probe_round(&mut terminal, false);
+        println!("ConPTY restart passed: identical controlled command and preserved size");
     }
 
     #[cfg(unix)]
