@@ -115,6 +115,7 @@ impl Studio {
         let field = cx.new(|cx| {
             InputState::new(w, cx)
                 .code_editor(lang)
+                .searchable(false)
                 .line_number(true)
                 .default_value(doc.original.clone())
         });
@@ -127,6 +128,323 @@ impl Studio {
         .detach();
         field
     }
+
+    fn selected_editor_text(
+        &self,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<Option<(std::ops::Range<usize>, String)>> {
+        let field = self.fields.get("editor").context("请先打开文件")?;
+        ensure!(!composer_is_composing(field, w, cx), "请先完成输入法输入");
+        field.update(cx, |state, cx| {
+            let selection = gpui::EntityInputHandler::selected_text_range(state, true, w, cx)
+                .context("无法读取选区")?
+                .range;
+            if selection.is_empty() {
+                return Ok(None);
+            }
+            ensure!(
+                selection.len() <= editor_find::MAX_QUOTE_BYTES,
+                "选区超过 32 KB，请缩小选区"
+            );
+            let mut adjusted = None;
+            let selected = gpui::EntityInputHandler::text_for_range(
+                state,
+                selection.clone(),
+                &mut adjusted,
+                w,
+                cx,
+            )
+            .context("无法读取选区")?;
+            ensure!(
+                adjusted.as_ref() == Some(&selection),
+                "选区已变化，请重新选择"
+            );
+            Ok(Some((selection, selected)))
+        })
+    }
+    pub fn open_editor_find(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.doc.is_some(), "请先打开文件");
+        if !self.editor_find.open && matches!(self.doc_view, EditorView::Edit) {
+            if let Ok(Some((_, selected))) = self.selected_editor_text(w, cx) {
+                if selected.len() <= 4096 && !selected.contains(['\n', '\r']) {
+                    self.set("editor_query", selected, w, cx);
+                }
+            }
+        }
+        self.doc_view = EditorView::Edit;
+        self.editor_find.open = true;
+        self.focus_field("editor_query", w, cx);
+        Ok(())
+    }
+    fn navigate_editor_find(&mut self, forward: bool, w: &mut Window, cx: &mut C) -> Result<()> {
+        if !self.editor_find.open {
+            return self.open_editor_find(w, cx);
+        }
+        ensure!(
+            matches!(self.doc_view, EditorView::Edit),
+            "请切换到编辑视图"
+        );
+        let field = self.fields.get("editor").context("请先打开文件")?.clone();
+        ensure!(!composer_is_composing(&field, w, cx), "请先完成输入法输入");
+        if composer_is_composing(&self.fields["editor_query"], w, cx) {
+            return Ok(());
+        }
+        let query = self.val("editor_query", cx);
+        use gpui_component::input::RopeExt as _;
+        let state = field.read(cx);
+        let position = self
+            .editor_find
+            .with_matches(state.text(), &query, |ranges| {
+                editor_find::step(ranges, state.cursor(), forward)
+                    .map(|i| state.text().offset_to_position(ranges[i].start))
+            })?;
+        if let Some(position) = position {
+            let keep_query = self.fields["editor_query"]
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w);
+            field.update(cx, |f, cx| f.set_cursor_position(position, w, cx));
+            if keep_query {
+                self.focus_field("editor_query", w, cx);
+            }
+        } else {
+            self.info("当前草稿没有匹配内容");
+        }
+        Ok(())
+    }
+    fn replace_editor_find(&mut self, all: bool, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(
+            self.editor_find.open && matches!(self.doc_view, EditorView::Edit),
+            "请打开当前文件查找"
+        );
+        let field = self.fields.get("editor").context("请先打开文件")?.clone();
+        ensure!(!composer_is_composing(&field, w, cx), "请先完成输入法输入");
+        ensure!(
+            !composer_is_composing(&self.fields["editor_query"], w, cx)
+                && !composer_is_composing(&self.fields["editor_replace"], w, cx),
+            "请先完成输入法输入"
+        );
+        let query = self.val("editor_query", cx);
+        let replacement = self.val("editor_replace", cx);
+        let state = field.read(cx);
+        let text = state.value().to_string();
+        let edit =
+            self.editor_find
+                .with_matches(state.text(), &query, |ranges| -> Result<_> {
+                    ensure!(!ranges.is_empty(), "没有匹配内容");
+                    if all {
+                        let next = editor_find::replaced(&text, ranges, &replacement)?;
+                        Ok((0..text.len(), next, ranges.len()))
+                    } else {
+                        let i = editor_find::current(ranges, state.cursor())
+                            .context("请先定位要替换的命中")?;
+                        let range = ranges[i].clone();
+                        // Validate file length and all UTF-8 boundaries before applying the range.
+                        ensure!(
+                            text.len() - range.len() + replacement.len()
+                                <= editor_find::MAX_DRAFT_BYTES,
+                            "替换后草稿超过 2 MB"
+                        );
+                        ensure!(!replacement.contains('\0'), "替换文字不能含 NUL");
+                        Ok((range, replacement.clone(), 1))
+                    }
+                })??;
+        let (range, replacement, count) = edit;
+        if text[range.clone()] != replacement {
+            let range = editor_find::utf16_range(&text, range)?;
+            // One real input edit, with a single undo record. Never set_value or save.
+            field.update(cx, |state, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(
+                    state,
+                    Some(range),
+                    &replacement,
+                    w,
+                    cx,
+                );
+                state.focus(w, cx);
+            });
+        }
+        self.info(format!("已替换 {count} 处；仅修改当前草稿，未写入磁盘"));
+        Ok(())
+    }
+    fn editor_find_bar(&self, cx: &C) -> Div {
+        use gpui_component::input::RopeExt as _;
+        let query = self.val("editor_query", cx);
+        let state = self.fields["editor"].read(cx);
+        let (count, current, status) =
+            match self
+                .editor_find
+                .with_matches(state.text(), &query, |ranges| {
+                    let current = editor_find::current(ranges, state.cursor());
+                    let status = if query.is_empty() {
+                        "请输入要查找的文字".into()
+                    } else if ranges.is_empty() {
+                        "0 处匹配".into()
+                    } else if let Some(i) = current {
+                        let r = &ranges[i];
+                        let pos = state.text().offset_to_position(r.start);
+                        let hit = state
+                            .text()
+                            .slice(r.clone())
+                            .chars()
+                            .take(60)
+                            .collect::<String>();
+                        format!(
+                            "{}/{} · 第 {} 行，第 {} 列 · 命中：{}",
+                            i + 1,
+                            ranges.len(),
+                            pos.line + 1,
+                            pos.character + 1,
+                            hit
+                        )
+                    } else {
+                        format!("{} 处匹配 · 上一处/下一处定位", ranges.len())
+                    };
+                    (ranges.len(), current, status)
+                }) {
+                Ok(value) => value,
+                Err(e) => (0, None, format!("{e:#}")),
+            };
+        card()
+            .p_2()
+            .gap_2()
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .key_context("StudioFindQuery")
+                            .on_action(cx.listener(|s, _: &FindNext, w, cx| {
+                                let r = s.navigate_editor_find(true, w, cx);
+                                s.report(r);
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|s, _: &FindPrevious, w, cx| {
+                                let r = s.navigate_editor_find(false, w, cx);
+                                s.report(r);
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|s, _: &CloseFind, w, cx| {
+                                if composer_is_composing(&s.fields["editor_query"], w, cx) {
+                                    return;
+                                }
+                                s.editor_find.reset();
+                                s.focus_field("editor", w, cx);
+                                cx.notify();
+                            }))
+                            .child(self.input("editor_query")),
+                    )
+                    .child(tab(
+                        cx,
+                        "区分大小写",
+                        self.editor_find.case_sensitive,
+                        |s, _, _| {
+                            s.editor_find.case_sensitive = !s.editor_find.case_sensitive;
+                            Ok(())
+                        },
+                    ))
+                    .when(count > 0, |d| {
+                        d.child(btn(cx, "上一处", I::ChevronUp, |s, w, cx| {
+                            s.navigate_editor_find(false, w, cx)
+                        }))
+                        .child(btn(
+                            cx,
+                            "下一处",
+                            I::ChevronDown,
+                            |s, w, cx| s.navigate_editor_find(true, w, cx),
+                        ))
+                    })
+                    .child(btn(cx, "关闭查找", I::Close, |s, w, cx| {
+                        s.editor_find.reset();
+                        s.focus_field("editor", w, cx);
+                        Ok(())
+                    })),
+            )
+            .child(hint(status))
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .child(self.input("editor_replace")),
+                    )
+                    .when(current.is_some(), |d| {
+                        d.child(btn(cx, "替换当前", I::Check, |s, w, cx| {
+                            s.replace_editor_find(false, w, cx)
+                        }))
+                    })
+                    .when(count > 0, |d| {
+                        d.child(btn(
+                            cx,
+                            format!("全部替换 ({count})"),
+                            I::Check,
+                            |s, w, cx| s.replace_editor_find(true, w, cx),
+                        ))
+                    }),
+            )
+            .child(hint(
+                "查找仅针对当前草稿。替换可用 Ctrl+Z 撤销，Ctrl+S 才会保存。",
+            ))
+    }
+    fn quote_editor_selection(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(
+            matches!(self.doc_view, EditorView::Edit),
+            "请切换到编辑视图"
+        );
+        ensure!(self.save_enabled, "历史记录目前只读");
+        let doc = self.doc.as_ref().context("请先打开文件")?;
+        let relative = doc
+            .path
+            .strip_prefix(&self.project)
+            .context("只能引用项目内的文件")?
+            .to_str()
+            .context("路径不是 UTF-8")?
+            .to_owned();
+        if let Some(i) = self.session {
+            let session = self.store.sessions.get(i).context("当前会话不存在")?;
+            ensure!(
+                !session.deleted && !session.archived && session.project == self.project,
+                "请先选择该项目下可编辑的会话"
+            );
+        }
+        let dirty = self.active_dirty(cx);
+        let (range, selected) = self
+            .selected_editor_text(w, cx)?
+            .context("请先在编辑器中选择代码")?;
+        let prefix = self.fields["editor"]
+            .update(cx, |state, cx| {
+                gpui::EntityInputHandler::text_for_range(state, 0..range.start, &mut None, w, cx)
+            })
+            .context("无法确定选区位置")?;
+        let start = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let end = start + selected.bytes().filter(|&b| b == b'\n').count()
+            - usize::from(selected.ends_with('\n'));
+        let quote = editor_find::quote(&relative, start, end, &selected, dirty)?;
+        let old = if self.session.is_some() {
+            self.val("prompt", cx)
+        } else {
+            String::new()
+        };
+        let next = if old.is_empty() {
+            quote
+        } else {
+            format!("{old}\n\n{quote}")
+        };
+        ensure!(next.len() < 900_000, "对话草稿过长，请先拆分");
+        self.go(Chat, w, cx)?;
+        ensure!(self.page == Chat && self.session.is_some(), "请先选择会话");
+        self.set("prompt", next, w, cx);
+        self.keep_draft(cx);
+        self.focus_field("prompt", w, cx);
+        self.info("已将选区追加到对话草稿；尚未发送");
+        Ok(())
+    }
+
     pub fn dirty_documents(&self, cx: &App) -> Vec<PathBuf> {
         self.editor_order
             .iter()
@@ -158,6 +476,7 @@ impl Studio {
         self.editor_tabs.clear();
         self.editor_order.clear();
         self.editor_close_pending = None;
+        self.editor_find.reset();
         self.workspace_watch_generation = self.workspace_watch_generation.wrapping_add(1);
         self.workspace_watch_busy = false;
     }
@@ -259,6 +578,9 @@ impl Studio {
             self.doc_watch = None;
             self.doc_view = EditorView::Edit;
             self.fields.remove("editor");
+            if self.editor_order.is_empty() {
+                self.editor_find.reset();
+            }
             if let Some(next) = self
                 .editor_order
                 .get(pos.min(self.editor_order.len().saturating_sub(1)))
@@ -726,6 +1048,9 @@ impl Studio {
                         }))
                         .child(btn(cx, "比较磁盘", I::ArrowRight, |s, _, cx| {
                             s.compare_editor(true, cx)
+                        }))
+                        .child(btn(cx, "查找 / 替换", I::Search, |s, w, cx| {
+                            s.open_editor_find(w, cx)
                         })),
                 );
             if state != data::DiskState::Current {
@@ -734,11 +1059,30 @@ impl Studio {
                         .text_color(rgb(RED)),
                 );
             }
+            if self.editor_find.open && matches!(self.doc_view, EditorView::Edit) {
+                pane = pane.child(self.editor_find_bar(cx));
+            }
             pane = match &self.doc_view {
                 EditorView::Edit => pane.child(
                     div()
                         .flex_1()
                         .min_h_0()
+                        .key_context("StudioFileEditor")
+                        .on_action(cx.listener(|s, _: &FindEditor, w, cx| {
+                            let r = s.open_editor_find(w, cx);
+                            s.report(r);
+                            cx.notify();
+                        }))
+                        .on_action(cx.listener(|s, _: &FindNext, w, cx| {
+                            let r = s.navigate_editor_find(true, w, cx);
+                            s.report(r);
+                            cx.notify();
+                        }))
+                        .on_action(cx.listener(|s, _: &FindPrevious, w, cx| {
+                            let r = s.navigate_editor_find(false, w, cx);
+                            s.report(r);
+                            cx.notify();
+                        }))
                         .child(self.input("editor").h_full()),
                 ),
                 EditorView::Preview => {
@@ -764,6 +1108,11 @@ impl Studio {
             pane = pane.child(
                 row()
                     .flex_wrap()
+                    .when(matches!(self.doc_view, EditorView::Edit), |d| {
+                        d.child(btn(cx, "选区引用到对话", I::Plus, |s, w, cx| {
+                            s.quote_editor_selection(w, cx)
+                        }))
+                    })
                     .child(btn(cx, "附到对话", I::Plus, |s, w, cx| {
                         ensure!(!s.active_dirty(cx), "先保存当前文件再附到对话");
                         let path = s.doc.as_ref().context("请先打开文件")?.path.clone();

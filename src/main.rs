@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod chat;
 mod data;
+mod editor_find;
 mod popout;
 mod rpc;
 mod settings;
@@ -30,7 +31,10 @@ use std::{
 use ui::*;
 use workspace::{Repo, Terminal};
 
-gpui::actions!(studio, [SendPrompt]);
+gpui::actions!(
+    studio,
+    [SendPrompt, FindEditor, FindNext, FindPrevious, CloseFind]
+);
 
 /// Leave an active IME composition untouched. The platform may consume Enter
 /// before it reaches GPUI while the candidate window is open; this is an
@@ -128,6 +132,7 @@ struct Studio {
     editor_tabs: HashMap<PathBuf, EditorTab>,
     editor_order: Vec<PathBuf>,
     editor_close_pending: Option<PathBuf>,
+    editor_find: editor_find::FindState,
     workspace_watch_generation: u64,
     workspace_watch_busy: bool,
     repo: Repo,
@@ -254,6 +259,7 @@ impl Studio {
             editor_tabs: HashMap::new(),
             editor_order: Vec::new(),
             editor_close_pending: None,
+            editor_find: editor_find::FindState::default(),
             workspace_watch_generation: 0,
             workspace_watch_busy: false,
             repo: Repo::default(),
@@ -284,6 +290,8 @@ impl Studio {
             ("prompt", "描述你想完成的任务…"),
             ("search", "搜索对话标题和内容"),
             ("filter", "输入文件名或内容"),
+            ("editor_query", "查找当前草稿"),
+            ("editor_replace", "替换为（留空表示删除）"),
             ("commit", "简要说明本次改动"),
             ("host", "用户名@主机 或 SSH 别名"),
             ("url", "https:// 或 http://localhost:3000"),
@@ -1277,6 +1285,11 @@ impl Studio {
             return false;
         }
         if key.key == "escape" && !key.modifiers.modified() {
+            if self.page == Files && self.editor_find.open {
+                self.editor_find.reset();
+                self.focus_field("editor", w, cx);
+                return true;
+            }
             let open = self.project_menu.is_some()
                 || self.session_menu.is_some()
                 || self.show_picker
@@ -1303,6 +1316,9 @@ impl Studio {
                 self.page = History;
                 self.focus_field("search", w, cx);
                 Ok(())
+            }
+            ("f", false) if self.page == Files && self.doc.is_some() => {
+                self.open_editor_find(w, cx)
             }
             ("p", false) | ("f", false) if self.project.is_dir() => {
                 self.content_search = false;
@@ -1357,6 +1373,15 @@ fn main() {
     Application::new().with_assets(StudioAssets).run(|cx| {
         gpui_component::init(cx);
         cx.bind_keys([
+            KeyBinding::new("ctrl-f", FindEditor, Some("StudioFileEditor > Input")),
+            KeyBinding::new("cmd-f", FindEditor, Some("StudioFileEditor > Input")),
+            KeyBinding::new("enter", FindNext, Some("StudioFindQuery > Input")),
+            KeyBinding::new("shift-enter", FindPrevious, Some("StudioFindQuery > Input")),
+            KeyBinding::new("f3", FindNext, Some("StudioFileEditor")),
+            KeyBinding::new("f3", FindNext, Some("StudioFindQuery > Input")),
+            KeyBinding::new("shift-f3", FindPrevious, Some("StudioFindQuery > Input")),
+            KeyBinding::new("shift-f3", FindPrevious, Some("StudioFileEditor")),
+            KeyBinding::new("escape", CloseFind, Some("StudioFindQuery > Input")),
             KeyBinding::new("enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("ctrl-enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("cmd-enter", SendPrompt, Some("StudioPrompt > Input")),
