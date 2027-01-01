@@ -18,3 +18,7 @@
 - 执行 `cargo test official_omp_native_fork_loopback -- --ignored --nocapture`。测试使用实际 Agent/RPC 连接和模型 fixture，核对 fork 本身不改变源文件字节、显式重连源时原消息不变（OMP 可追加自身 activation 元数据）、子会话重连后继承上下文且后续新用量不改写源文件。
 
 已用校验 SHA-256 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f` 的官方 Linux OMP 与仓库回环 fixture 做协议级实测：实际 native fork 成功；journal v19.9.2 的首行是可选 title slot、第二行是真实 session header；新 UUID/parent/cwd、原字节、15→15 继承 Token 均通过，两会话独立重连并执行分支独立新消息后，源文件不被分支改写。此外，独立 checkout 实际编译/link 整个 GPUI 应用测试目标后，`cargo test native_fork` 结果 3 passed / 1 ignored；以同样隔离回环 profile 执行已编译的 `rpc::native_fork::tests::official_omp_native_fork_loopback`，1 passed（4.36s）。真实 Agent 的完整 fork、打开源/子文件和独立用量全部通过。菜单交互的人工 GUI 验收另行进行。
+
+## 原生 GPUI 实际验证（Linux）
+
+2027-01-02，第四轮集成调试程序在 X11 + 软件 Vulkan、官方 OMP 19.9.2 和孤立 localhost 测试模型下，从一个不含 Git 的新项目开始（全局快照偏好仍为 true）。只对话模式没有工具/扩展 hooks，不要求 Git 快照。实际发送普通消息并收到完整回复/15 Token；点击左侧菜单「创建原生会话分支」，程序显示已确认新分支，实际写入两个不同的 native UUID 与相应原生 JSONL 路径，子项 parent_id 精确匹配原项；原会话两条消息、原用量保持。见 [分支菜单](native-fork-menu.png)、[实际创建确认](native-fork.png)。没有使用商业模型或真实密钥。原生 Rust 协议集成另验证两会话独立重连与分支续聊，不改写源文件。

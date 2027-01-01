@@ -160,3 +160,11 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 2027-01-02，[第三版 0.1.1](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-282bbb9b) 源码 `282bbb9b733edd387455e0e51a40e5d623e7af84` 已公开发布。Windows [CI 53207016838](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016838) 两项任务成功：五项门禁，96 通过、0 失败、3 外部测试忽略；便携 ZIP 五份 payload 与构建完全一致；**实际 per-user MSI 安装、版本、开始菜单快捷方式、原生 Windows 窗口启动、正常关闭、实际卸载及文件/快捷方式清理全部成功**（hosted Windows runner 日志）。仍未在真实用户设备验证不同 DPI/IME，未测试已有安装升级。发布清单自身 SHA256 与 API 一致，MSI 204484608 字节、ZIP 208125241 字节，两个摘要均与发布 API 一致。
 
 第三轮本机 Linux `cargo build --release --locked --offline` 成功（58 MiB 主程序，不含 OMP）；与先前 fmt/check/clippy/test 102 项组成全五项门禁，两个官方 OMP 回环烟测另通过。新增 Linux [CI 53207016762](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016762) 五项全部通过，102 通过、0 失败、3 忽略，release 构建成功。
+
+## 第四轮集成中的实际成果
+
+- 完整原生会话分支：独占真实已连接的 OMP，检查旧/新 UUID、原生 journal、父关系与继承用量，原历史保留、新统计不重复；普通关闭需等待独占进程回收。见 [NATIVE-FORK.md](NATIVE-FORK.md)、[真实 GUI](native-fork.png)。原生消息节点级分支仍需后续，未将 Studio 消息数组索引冒充 native entryId。
+- 实际 GUI 暴露非 Git 文件夹的只对话快照错误；现在普通无工具/无扩展 hook 的只对话不要求 Git 快照，显式 slash/shell 和工具会话仍保持安全策略。用默认快照开启的真实非 Git 测试项目成功发送消息、收到隔离本地模型回复、创建原生分支；0.1.1 已向用户提供临时仅聊天关闭快照的提示。
+- Agent Hub 实际 OMP v19.9.2 `/tan`、`task` 子任务原生 RPC smoke 验证实时文字、turn_end、steer 内容实际进入子会话、父 toolCallId、停止/重复停止拒绝、进程暂停/恢复、终止记录保留。修复异步父工具已返回、子任务仍运行时的父关系丢失及原生 text_delta/turn_end 渲染遗漏。复现：`scripts/agent-hub-smoke.py` 使用校验过的官方 runtime 和本地模型。
+- 前两个模块 root 集成完整 GPUI check/default tests 107 pass、0 fail、5 ignored；实际完整 Rust ignored native fork 与 Agent Hub 适配器各 1 pass（非 stub）。合入更新模块与只对话修复后 fmt/check/default tests 111 pass、0 fail、5 ignored，debug build 通过；最终其他第四轮模块及五项 release 门禁仍待验证。
+- 更新流程新增官方摘要绑定断点续传、取消、进度、重新完整校验、明确确认后仅打开终端系统文件管理器，以及退出准备检查；不自动执行安装程序，不冒充 Windows Authenticode 签名验证，用户保存/结束任务后手动安装。见 [UPDATING.md](UPDATING.md)。
