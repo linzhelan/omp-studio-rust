@@ -888,12 +888,12 @@ impl Studio {
                     }
                     if supported {
                         let request = id.clone();
-                        d = d.child(primary(btn(
+                        d = d.child(primary_btn(
                             cx,
                             "提交回答",
                             I::ArrowUp,
                             move |s, _, cx| s.submit_form(i, &request, cx),
-                        )));
+                        ));
                     }
                 } else {
                     d = d.child(hint("等待交互面板初始化"));
@@ -1447,7 +1447,7 @@ impl Studio {
                         .text_color(rgb(RED)),
                     )
                 })
-                .child(primary(btn(
+                .child(primary_btn(
                     cx,
                     if !self.val("minutes", cx).trim().is_empty() {
                         "定时发送"
@@ -1460,7 +1460,7 @@ impl Studio {
                     },
                     I::ArrowUp,
                     |s, w, cx| s.submit(w, cx),
-                ))),
+                )),
         );
         body.child(composer)
             .child(hint("Enter 换行 · Ctrl/Cmd+Enter 发送"))
@@ -1620,9 +1620,9 @@ impl Studio {
                     .child(title("Agent 中心"))
                     .child(pill(format!("{} 个连接", self.agents.len())))
                     .child(spacer())
-                    .child(primary(btn(cx, "新对话", I::Plus, |s, w, cx| {
+                    .child(primary_btn(cx, "新对话", I::Plus, |s, w, cx| {
                         s.create(w, cx)
-                    }))),
+                    })),
             )
             .child(
                 row()

@@ -140,14 +140,30 @@ impl Popout {
         label: impl Into<String>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        Self::action_style(cx, id, label, f, false)
+    }
+    fn action_style(
+        cx: &Context<Self>,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        primary: bool,
+    ) -> Stateful<Div> {
         row()
             .id(SharedString::from(id.into()))
             .cursor_pointer()
             .p_2()
-            .rounded(px(6.))
+            .rounded(px(8.))
             .border_1()
-            .border_color(rgb(LINE))
-            .hover(|v| v.bg(rgb(GRAY)))
+            .border_color(rgb(if primary { BLUE } else { LINE }))
+            .when(primary, |v| v.bg(rgb(BLUE)).text_color(white()))
+            .hover(move |v| {
+                if primary {
+                    v.bg(rgb(0x1d4ed8)).text_color(white())
+                } else {
+                    v.bg(rgb(GRAY)).text_color(rgb(BLUE))
+                }
+            })
             .child(label.into())
             .on_click(cx.listener(move |p, _, w, cx| f(p, w, cx)))
     }
@@ -325,7 +341,7 @@ impl Render for Popout {
                     },
                 ));
         }
-        actions = actions.child(primary(Self::action(
+        actions = actions.child(Self::action_style(
             cx,
             "send",
             if busy && steering {
@@ -336,7 +352,8 @@ impl Render for Popout {
                 "发送"
             },
             |p, w, cx| p.send(w, cx),
-        )));
+            true,
+        ));
         col()
             .size_full()
             .p_5()

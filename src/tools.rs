@@ -288,12 +288,12 @@ impl Studio {
                             Ok(())
                         }))
                         .child(spacer())
-                        .child(primary(btn(
+                        .child(primary_btn(
                             cx,
                             "保存文件 · Ctrl+S",
                             I::Check,
                             |s, _, cx| s.save_document(cx),
-                        ))),
+                        )),
                 );
         } else {
             pane = pane
@@ -323,10 +323,10 @@ impl Studio {
                             })),
                     )
                     .child(self.input("filter"))
-                    .child(primary(btn(cx, "搜索", I::Search, |s, _, cx| {
+                    .child(primary_btn(cx, "搜索", I::Search, |s, _, cx| {
                         s.index(cx);
                         Ok(())
-                    })))
+                    }))
                     .child(btn(cx, "清除", I::Close, |s, w, cx| {
                         s.content_search = false;
                         s.set("filter", "", w, cx);
@@ -762,7 +762,7 @@ impl Studio {
                         )
                         .child(changes)
                         .child(self.input("commit"))
-                        .child(primary(btn(
+                        .child(primary_btn(
                             cx,
                             "提交已暂存的改动",
                             I::Check,
@@ -772,7 +772,7 @@ impl Studio {
                                 ensure!(s.repo.staged() > 0, "请先暂存改动");
                                 s.git_action(vec!["commit".into(), "-m".into(), msg])
                             },
-                        ))),
+                        )),
                 )
                 .child(card().p_3().flex_1().min_w_0().child(patch_view(
                     "patch",
@@ -1121,7 +1121,7 @@ impl Studio {
                 row()
                     .child(title("本地项目"))
                     .child(spacer())
-                    .child(primary(btn(
+                    .child(primary_btn(
                         cx,
                         "打开文件夹",
                         I::FolderOpen,
@@ -1129,7 +1129,7 @@ impl Studio {
                             s.choose(w, cx);
                             Ok(())
                         },
-                    ))),
+                    )),
             )
             .child(row().child(self.input("folder")).child(btn(
                 cx,

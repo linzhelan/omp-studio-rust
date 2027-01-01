@@ -76,11 +76,25 @@ pub fn click(
     id: impl Into<String>,
     f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
 ) -> Stateful<Div> {
+    click_style(cx, id, f, false)
+}
+fn click_style(
+    cx: &C,
+    id: impl Into<String>,
+    f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
+    primary: bool,
+) -> Stateful<Div> {
     row()
         .id(SharedString::from(id.into()))
         .cursor_pointer()
         .rounded(px(8.))
-        .hover(|d| d.bg(rgb(TINT)))
+        .hover(move |d| {
+            if primary {
+                d.bg(rgb(0x1d4ed8)).text_color(white())
+            } else {
+                d.bg(rgb(TINT)).text_color(rgb(BLUE))
+            }
+        })
         .on_click(cx.listener(move |s, _, w, cx| {
             s.status.clear();
             let r = f(s, w, cx);
@@ -95,11 +109,29 @@ pub fn btn(
     i: I,
     f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
 ) -> Stateful<Div> {
+    button_style(cx, label, i, f, false)
+}
+pub fn primary_btn(
+    cx: &C,
+    label: impl Into<String>,
+    i: I,
+    f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
+) -> Stateful<Div> {
+    button_style(cx, label, i, f, true)
+}
+fn button_style(
+    cx: &C,
+    label: impl Into<String>,
+    i: I,
+    f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
+    primary: bool,
+) -> Stateful<Div> {
     let label = label.into();
-    click(cx, label.clone(), f)
+    click_style(cx, label.clone(), f, primary)
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(white())
+        .border_color(rgb(if primary { BLUE } else { LINE }))
+        .bg(rgb(if primary { BLUE } else { 0xffffff }))
+        .when(primary, |d| d.text_color(white()))
         .px_3()
         .h(px(35.))
         .justify_center()
@@ -108,12 +140,6 @@ pub fn btn(
         .flex_shrink_0()
         .child(icon(i))
         .child(label)
-}
-pub fn primary(b: Stateful<Div>) -> Stateful<Div> {
-    b.bg(rgb(BLUE))
-        .text_color(white())
-        .border_color(rgb(BLUE))
-        .hover(|d| d.bg(rgb(0x1d4ed8)))
 }
 pub fn tab(
     cx: &C,
@@ -183,14 +209,16 @@ impl Studio {
                     )
                     .when(!small, |d| d.child(title("OMP Studio").text_size(px(17.)))),
             )
-            .child(primary(
-                click(cx, "new-chat", |s, w, cx| s.create(w, cx))
+            .child(
+                click_style(cx, "new-chat", |s, w, cx| s.create(w, cx), true)
+                    .bg(rgb(BLUE))
+                    .text_color(white())
                     .justify_center()
                     .h(px(38.))
                     .mb_3()
                     .child(icon(I::Plus))
                     .when(!small, |d| d.child("新建对话")),
-            ));
+            );
         for (p, i, label) in NAV.into_iter().take(3) {
             side = side.child(self.nav_row(p, i, label, cx));
         }
@@ -512,16 +540,16 @@ impl Studio {
                     .child(
                         row()
                             .mt_3()
-                            .child(primary(if open {
-                                btn(cx, "新建编程对话", I::Plus, |s, w, cx| {
+                            .child(if open {
+                                primary_btn(cx, "新建编程对话", I::Plus, |s, w, cx| {
                                     s.create(w, cx)
                                 })
                             } else {
-                                btn(cx, "打开文件夹", I::FolderOpen, |s, w, cx| {
+                                primary_btn(cx, "打开文件夹", I::FolderOpen, |s, w, cx| {
                                     s.choose(w, cx);
                                     Ok(())
                                 })
-                            }))
+                            })
                             .child(jump(
                                 cx,
                                 if open {
@@ -658,6 +686,7 @@ impl Studio {
                                     .filter(|s| !s.deleted)
                                     .map(|s| s.cost)
                                     .sum::<f64>()
+                                    .max(0.0)
                             ))),
                     ),
             )

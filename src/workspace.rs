@@ -1086,6 +1086,8 @@ mod tests {
     fn native_pty_resize_unicode_colors_selection_and_restart() {
         let d = tempfile::tempdir().unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.env("PS1", "");
+        cmd.env("PS2", "");
         cmd.cwd(d.path());
         let mut terminal =
             Terminal::spawn(d.path(), "", Launch::Shell(String::new()), cmd).unwrap();

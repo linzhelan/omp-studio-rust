@@ -433,8 +433,17 @@ impl Studio {
                         self.finish_snapshot(i);
                     }
                     if settled > before && self.project == self.store.sessions[i].project {
-                        if self.store.layout.right_visible && self.store.layout.right_changes {
+                        if self.page == Git
+                            || (self.store.layout.right_visible && self.store.layout.right_changes)
+                        {
                             self.refresh_git();
+                        }
+                        if self.page == Files
+                            || (self.page == Chat
+                                && self.store.layout.right_visible
+                                && !self.store.layout.right_changes)
+                        {
+                            self.index(cx);
                         }
                     }
                 }
@@ -641,6 +650,13 @@ impl Studio {
         }
         match p {
             Chat if self.session.is_none() => return self.create(w, cx),
+            Chat if self.store.layout.right_visible => {
+                if self.store.layout.right_changes {
+                    self.refresh_git();
+                } else {
+                    self.index(cx);
+                }
+            }
             Settings
                 if self.settings_panel.needs_refresh()
                     || !self.settings_panel.project_matches(&self.project) =>

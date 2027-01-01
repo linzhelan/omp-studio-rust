@@ -317,7 +317,7 @@ impl Studio {
                     .child(
                         row()
                             .when(!review.selected.is_empty(), |d| {
-                                d.child(primary(btn(
+                                d.child(primary_btn(
                                     cx,
                                     format!("恢复所选 ({})", review.selected.len()),
                                     I::Undo2,
@@ -332,7 +332,7 @@ impl Studio {
                                             .collect();
                                         s.confirm_recovery(paths)
                                     },
-                                )))
+                                ))
                             })
                             .child(btn(
                                 cx,
@@ -366,7 +366,7 @@ impl Studio {
                         s.snapshot.as_mut().context("没有快照")?.confirm = None;
                         Ok(())
                     }))
-                    .child(primary(btn(cx, "确认恢复", I::Undo2, |s, _, cx| s.apply_recovery(cx))))));
+                    .child(primary_btn(cx, "确认恢复", I::Undo2, |s, _, cx| s.apply_recovery(cx)))));
         }
         if review.changes.is_empty() {
             return d.child(hint("当前快照范围内没有发现差异"));

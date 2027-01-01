@@ -434,10 +434,10 @@ impl Studio {
             .child(row().child(hint("思考强度")).child(levels))
             .child(row().child(hint("工作模式")).child(access))
             .child(hint("启用工具后，OMP 依照运行时权限机制读写文件与执行命令。Studio 不替代或跳过审批。"))
-            .child(primary(btn(cx,"保存默认设置",I::Check,|s,_,cx|{
+            .child(primary_btn(cx,"保存默认设置",I::Check,|s,_,cx|{
                 s.store.model=s.val("model",cx).trim().into();
                 s.save();s.info("默认设置已保存");Ok(())
-            }))))
+            })))
             .child(card().child(row().child(title("任务前代码快照")).child(spacer())
                 .child(group().child(tab(cx,"关闭",!self.store.checkpoints,|s,_,_|{s.store.checkpoints=false;s.save();Ok(())}))
                 .child(tab(cx,"开启",self.store.checkpoints,|s,_,_|{s.store.checkpoints=true;s.save();Ok(())}))))
@@ -449,16 +449,16 @@ impl Studio {
             .child(field(self,"runtime","运行时完整路径（留空自动查找）"))
             .child(hint(format!("当前检测路径：{}",self.runtime_path)))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
-            .child(row().child(primary(btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
+            .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
-            }))).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
+            })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
             })))
             .child(hint("Runtime 的安装与更新由官方安装器/更新命令负责。便携版请保留同目录的 omp.exe。")))
             .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
                 .child(row()
-                    .child(primary(btn(cx,"登录账号 / OAuth",I::Globe,|s,w,cx|s.settings_terminal("OMP 登录",&["login"],w,cx))))
+                    .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,w,cx|s.settings_terminal("OMP 登录",&["login"],w,cx)))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
                 .child(row()
                     .child(btn(cx,"检查更新",I::Redo2,|s,w,cx|s.settings_terminal("OMP 更新",&["update"],w,cx)))
@@ -665,7 +665,7 @@ impl Studio {
                 .child(choice(cx,"provider-reasoning","推理能力",state.reasoning,|s,_,_|{s.settings_panel.reasoning=!s.settings_panel.reasoning;Ok(())}))
                 .child(choice(cx,"provider-images","图片输入",state.images,|s,_,_|{s.settings_panel.images=!s.settings_panel.images;Ok(())}))
                 .child(choice(cx,"provider-discovery","自动发现",state.discovery,|s,_,_|{s.settings_panel.discovery=!s.settings_panel.discovery;Ok(())})))
-            .child(primary(btn(cx,"保存服务商 / 模型",I::Check,|s,_,cx|s.apply_provider(cx))));
+            .child(primary_btn(cx,"保存服务商 / 模型",I::Check,|s,_,cx|s.apply_provider(cx)));
         let mut providers = card().child(title("已写入的原生服务商"));
         if let Some(inv) = inv {
             for p in &inv.providers {
@@ -837,7 +837,7 @@ impl Studio {
                 .child(field(self,"mcp_args","参数 JSON 字符串数组（空白保留旧值，[] 清空）"))
                 .child(field(self,"mcp_env","环境变量 JSON 对象（仅系统变量引用，空白保留，{} 清空）")))
             .child(hint("编辑不会显示旧凭据；变更程序或 URL 时清除旧凭据和参数，防止向其他端点转发。远程认证使用 OMP OAuth。"))
-            .child(primary(btn(cx,"保存服务配置",I::Check,|s,_,cx|s.apply_mcp(cx))));
+            .child(primary_btn(cx,"保存服务配置",I::Check,|s,_,cx|s.apply_mcp(cx)));
         col().gap_4().child(servers).child(form)
     }
     fn skills_settings(&self, cx: &C) -> Div {
@@ -948,7 +948,7 @@ impl Studio {
             .child(hint(
                 "同名不会覆盖。更新前先卸载旧版本至恢复目录，再安装新版本并审核启用。",
             ))
-            .child(primary(btn(
+            .child(primary_btn(
                 cx,
                 "安装（保持关闭）",
                 I::Plus,
@@ -960,7 +960,7 @@ impl Studio {
                         native::install_skill(a, p, scope, &source, &name)
                     })
                 },
-            )));
+            ));
         let mut result = col().gap_4().child(list).child(install);
         if let Some(preview) = &state.preview {
             let original = preview.original.clone();
@@ -984,7 +984,7 @@ impl Studio {
                         }),
                 );
             if state.skill_editing {
-                detail = detail.child(self.input("skill_body")).child(primary(btn(
+                detail = detail.child(self.input("skill_body")).child(primary_btn(
                     cx,
                     "保存 SKILL.md",
                     I::Check,
@@ -995,7 +995,7 @@ impl Studio {
                             native::save_skill(a, p, preview, content)
                         })
                     },
-                )));
+                ));
             } else {
                 let content: String = preview.original.chars().take(30000).collect();
                 detail = detail.child(mono(content));
