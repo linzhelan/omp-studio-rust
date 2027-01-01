@@ -197,3 +197,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 | 更新检测 | 默认关闭、明确 opt-in，启动持久化上次尝试、24h 节流、可手动取消、异渠道和未知 ancestry 不误报；GUI 隔离测试发现环境无法连接 GitHub，因此显示真实失败而非假成功。第四版真实官方资产手动下载验证保持有效。 |
 | Windows | 加入旧 0.1.2 官方 MSI SHA256/大小校验及真实升级/卸载/合成数据保护验证；Hosted 窗口 resize 只在已观察真实原生窗口后读取实际 DPI 和尺寸，不能等价于实机多 DPI。CI 结果待发布后记录。 |
 | 安全密钥 | [独立实验分支](https://github.com/linzhelan/omp-studio-rust/tree/phase5-vault-safety) 基于固定上游 v19.9.2，独立严格导入命令 27 项 Bun 测试、两包类型检查真实通过，Windows PE 交叉构建成功，尚未实际 Windows 系统凭据库验收，也未随 Studio 发行；GUI 不采集 API Key。 |
+
+- 第六轮 P0 原生问题修改 / 重答：支持选择真实用户消息节点，严格原生 fork 后仅在新会话 navigate_tree（不摘要），核验独立 UUID、问题文本与父叶节点，预填独立草稿并等待用户主动发送；普通重发明确只能追加。仅完整纯文本，图片/复杂前置节点安全拒绝。实际官方 OMP 确定性本地模型验证修改分支只发送正确前缀+新问题一次，原历史与用量隔离；完整 GPUI 与 Windows 验收待集成。详见 [NATIVE-FORK.md](NATIVE-FORK.md)。

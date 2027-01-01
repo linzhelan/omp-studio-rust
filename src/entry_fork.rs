@@ -182,7 +182,7 @@ impl Studio {
         Ok(())
     }
 
-    fn confirm_entry_fork(&mut self) -> Result<()> {
+    fn confirm_entry_fork(&mut self, editing: bool) -> Result<()> {
         let picker = self.entry_picker.as_ref().context("原生历史选择器已关闭")?;
         ensure!(
             self.page == NativeEntries && picker.loading.is_none(),
@@ -205,7 +205,11 @@ impl Studio {
         let i = picker.index;
         // EntrySelection is built only from the currently visible page;
         // fork_native_at re-fetches the page + checks digest/leaf before RPC.
-        self.start_native_fork_at(i, Some(selected))?;
+        if editing {
+            self.start_native_edit_at(i, selected)?;
+        } else {
+            self.start_native_fork_at(i, Some(selected))?;
+        }
         self.entry_picker = None;
         self.page = Chat;
         Ok(())
@@ -215,7 +219,7 @@ impl Studio {
         let d = col().flex_1().min_h_0().min_w_0().gap_3().child(
             row()
                 .flex_wrap()
-                .child(title("从原生历史消息创建分支"))
+                .child(title("从原生历史分支 / 修改问题"))
                 .child(spacer())
                 .child(btn(cx, "返回对话", I::ArrowLeft, |s, w, cx| {
                     s.go(Chat, w, cx)
@@ -234,7 +238,7 @@ impl Studio {
         let loading = picker.loading.is_some();
         let title_text = self.store.sessions[picker.index].title.clone();
         let mut d=d.child(hint(format!("来源：{title_text} · 原生会话 {}",picker.id)))
-            .child(hint("只显示原生 user/assistant 消息文本摘要，工具参数、工具结果、思考与图片不会展示。原生追加顺序可能含其他历史路径；节点 ID 来自 OMP，不是 Studio 消息序号。选择后需再次确认。"));
+            .child(hint("只显示原生 user/assistant 消息文本摘要，工具参数、工具结果、思考与图片不会展示。原生追加顺序可能含其他历史路径；节点 ID 来自 OMP，不是 Studio 消息序号。选择后需再次确认。用户的纯文本问题可创建独立修改分支；不依据 Studio 消息序号猜测。"));
         if loading {
             return d.child(hint("正在读取本地原生历史分页…"));
         }
@@ -326,9 +330,12 @@ impl Studio {
                 .child(title(format!("确认原生节点 {}",selected.choice.id)))
                 .child(hint(format!("{} · {}",if selected.choice.role=="user"{"用户"}else{"助手"},selected.choice.timestamp)))
                 .child(hint(selected.choice.preview.chars().take(140).collect::<String>()).min_w_0().w_full().whitespace_normal().line_clamp(2))
-                .child(hint("新分支保留该消息及其原生祖先（助手工具调用必要的工具结果可能随同保留），不会重放消息、修改原会话或复制旧用量。确认前将再次核对节点内容与会话叶节点。"))
+                .child(hint("保留节点分支：保留该消息及原生祖先（必要工具结果可能随同保留）。修改问题分支：只在新的原生会话里回到问题之前并预填文字草稿，尚不调用模型。原会话、历史草稿与快照均保留；项目文件不会自动恢复，之后再次发送可能计费。"))
+                .when(selected.choice.can_edit_text(), |d| d.child(hint("可在新分支编辑或原样再次发送以获得新回答。已有附件不自动重发，发送前请检查文本引用并重新添加所需附件。")))
+                .when(selected.choice.role == "user" && !selected.choice.can_edit_text(), |d| d.child(hint("此用户消息包含非纯文本内容、空白或文字超出安全范围，当前不支持修改分支；仍可选择保留节点。")))
                 .child(row().flex_wrap()
-                    .child(primary_btn(cx,"确认创建节点分支",I::Check,|s,_,_|s.confirm_entry_fork()))
+                    .child(primary_btn(cx,"确认保留节点分支",I::Check,|s,_,_|s.confirm_entry_fork(false)))
+                    .when(selected.choice.can_edit_text(),|r|r.child(primary_btn(cx,"确认新分支修改 / 重答",I::Check,|s,_,_|s.confirm_entry_fork(true))))
                     .child(btn(cx,"取消选择",I::Close,|s,_,_|{if let Some(p)=&mut s.entry_picker {p.selected=None;} Ok(())}))));
         }
         d
