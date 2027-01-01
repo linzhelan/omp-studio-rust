@@ -1,0 +1,11 @@
+{
+  "architecture": "PE32+ x86-64",
+  "sections": 17,
+  "payload": ".bun",
+  "exeBytes": 394503168,
+  "exeSha256": "67ffb5954044918808c1fbeb9f5105d2fc138ad541a3b5fd24357b964eb0f456",
+  "nativeSha256": "08514656ad0887a7f3726446534e8eedbe5fd3fe4db7b03a73a294176555636f",
+  "embeddedNativeFrameSha256": "1f65e1ac28142304004f638e7a6b2681e1bea521427514653a1d82fe9fa1ed4f",
+  "embeddedNativeFrameBytes": 58517784,
+  "patchMarkers": 3
+}
