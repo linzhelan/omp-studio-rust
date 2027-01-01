@@ -32,3 +32,9 @@ cargo test --locked official_native_fixture_install_and_diagnose -- --ignored --
 测试在独立临时根中链接下载源，仅复制一份受管理副本，确认原资产 inode 与权限不变；结束清理临时目录。
 
 Windows x64 CI 可在打包并验证 `dist/omp.exe` 后设置 `OMP_STUDIO_RUNTIME_TEST_BINARY` 为该程序的绝对路径、`OMP_STUDIO_RUNTIME_TEST_ROOT` 为同盘测试根，再运行同一个忽略测试。测试按目标平台选用固定官方大小及摘要；未经 CI 实际通过不视为 Windows 已实测。
+
+## 集成版原生 GUI 实测（实际 X11 / GPUI）
+
+第六轮集成构建 `71e74720bf55b6f9a3952c7bec702aa1c09c31fb` 在隔离的合成空配置中实际启动，随软件同目录的真实官方 OMP 返回 `omp/19.9.2`。主动点击 OMP 官方发行检查时，GitHub 返回 HTTP 403；独立公开请求确认未认证 API 的 `x-ratelimit-remaining=0`。已经缓存并人工核对过的官方文件仍未被界面当作此次已验证下载：安装/选用操作保持不可用，原路径保持不变。未注入假元数据或使用账号绕过限流。[实际失败保护界面](runtime-install-rate-limited.png)。因此此次无法实测在线完整下载、管理安装、管理选用的 GUI 连续交互（上文真实官方核心安装/选用测试已通过）。
+
+另外实际从 Runtime 页面手动输入同一已核验官方二进制的独立测试路径，点击「保存并检查」，程序识别该路径和 `omp/19.9.2`，持久化新路径、上一个设置为空（自动查找）。点击「恢复上一个 Runtime 设置」→ [二次确认](runtime-restore-confirm.png) → [恢复成功](runtime-restore-complete.png)，设置恢复为空、检测路径恢复原 bundled OMP，而上一个设置成为刚才的独立测试路径。原资产和 bundled 文件的 inode、权限、大小及 SHA-256 均不变。以上是普通路径选择与恢复的真实验收，不等同于在线管理安装交互通过。测试结束已清理所用临时硬链接，保留的截图仅显示合成工作区和真实界面状态。
