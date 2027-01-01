@@ -16,16 +16,15 @@ fn branch_session_with_draft(
     let mut branch = data::Session {
         id: fork.id,
         project: source.project.clone(),
-        title: format!(
-            "{title} · {}",
-            if edit_draft.is_some() {
-                "修改问题 / 重答"
-            } else if entry_id.is_some() {
-                "节点分支"
-            } else {
-                "分支"
-            }
-        ),
+        title: if edit_draft.is_some() {
+            // The narrow project sidebar clips long titles at the end.
+            // Keep the purpose visible before the source title.
+            format!("修改 / 重答 · {title}")
+        } else if entry_id.is_some() {
+            format!("{title} · 节点分支")
+        } else {
+            format!("{title} · 分支")
+        },
         created: data::now(),
         updated: data::now(),
         readonly: source.readonly,
@@ -219,6 +218,7 @@ mod tests {
             Some("original question".into()),
         );
         assert_eq!(branch.id, id);
+        assert!(branch.title.starts_with("修改 / 重答 · "));
         assert_eq!(branch.draft, "original question");
         assert!(branch.popout_draft.is_empty());
         assert_eq!(branch.tokens, 0);
