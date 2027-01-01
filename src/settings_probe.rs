@@ -7,7 +7,6 @@ use std::{
     io::{BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },

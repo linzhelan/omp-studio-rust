@@ -675,7 +675,7 @@ impl Studio {
         self.set("filter", "", w, cx);
         self.set("commit", "", w, cx);
         self.set("prompt", "", w, cx);
-        self.reset_chat_panel(w,cx);
+        self.reset_chat_panel(w, cx);
         self.page = Home;
         self.dirty = true;
         Ok(())
@@ -782,7 +782,7 @@ impl Studio {
         self.set("title", self.store.sessions[i].title.clone(), w, cx);
         self.show_options = false;
         self.show_picker = false;
-        self.reset_chat_panel(w,cx);
+        self.reset_chat_panel(w, cx);
         self.page = Chat;
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
