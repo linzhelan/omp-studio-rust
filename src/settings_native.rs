@@ -13,7 +13,8 @@ pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
 mod skill_update;
 use serde_json::{Map, Value as V, json};
 pub use skill_update::{
-    PreparedSkillUpdate, SkillProvenance, apply_skill_update, prepare_skill_update,
+    PreparedSkillUpdate, SkillProvenance, apply_skill_update, prepare_skill_restore,
+    prepare_skill_update,
 };
 use std::{
     fs,
