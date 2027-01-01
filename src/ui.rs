@@ -482,7 +482,7 @@ impl Studio {
                                     s.start_native_fork(j)
                                 }).h_8().px_2().child(if self.forking_sessions.contains(&j) {
                                     "正在核验原生分支…"
-                                } else { "创建原生会话分支" }),
+                                } else if !self.agents.contains_key(&j) { "连接 OMP（准备分支）" } else { "创建原生会话分支" }),
                             );
                             if let Some(origin) = &session.fork_origin
                                 && let Some(parent) = self.store.sessions.iter().position(|candidate| !candidate.deleted && candidate.id == origin.parent_id) {

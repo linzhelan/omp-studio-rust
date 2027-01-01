@@ -253,7 +253,9 @@ mod tests {
         let original = fs::read(&source_path).unwrap();
         let fork = agent.fork_native(&old.id,&old.project).unwrap();
         assert_ne!(fork.id,old.id);
+        assert!(fork.inherited_tokens > 0);
         assert_eq!(fs::read(&source_path).unwrap(),original);
+        old.native_session_file = Some(fork.source_file.clone());
         let mut branch = crate::native_fork::branch_session(&old,fork);
         assert_eq!(branch.tokens,0);
         assert_eq!(branch.cost,0.);

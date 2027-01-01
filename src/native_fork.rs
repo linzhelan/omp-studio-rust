@@ -42,8 +42,15 @@ impl Studio {
         let project = source.project.clone();
         ensure!(!self.store.sessions.iter().enumerate().any(|(j,s)| j!=i && !s.deleted && s.id==id),
             "发现重复的本地会话 ID，不能安全分支");
-        self.agents.get(&i).context("请先在会话上下文管理中连接 OMP，再创建分支")?
-            .ensure_fork_ready(&id)?;
+        ensure!(!self.project_io_busy(&project), "请等待该项目的其他操作完成");
+        if !self.agents.contains_key(&i) {
+            // This click only connects. No automatic fork after startup: the
+            // next click rechecks pending requests, queue and actual journal.
+            self.agent(i)?;
+            self.info("正在连接原生 OMP；连接就绪后再次点击创建分支");
+            return Ok(());
+        }
+        self.agents.get(&i).context("OMP 连接已关闭")?.ensure_fork_ready(&id)?;
         let ticket = self.begin_project_io(&project,"原生会话分支")?;
         self.forking_sessions.insert(i);
         // The worker owns the exact already-connected process. Never spawn
