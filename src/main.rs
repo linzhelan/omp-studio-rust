@@ -33,7 +33,14 @@ use workspace::{Repo, Terminal};
 
 gpui::actions!(
     studio,
-    [SendPrompt, FindEditor, FindNext, FindPrevious, CloseFind]
+    [
+        SendPrompt,
+        CompleteComposer,
+        FindEditor,
+        FindNext,
+        FindPrevious,
+        CloseFind
+    ]
 );
 
 /// Leave an active IME composition untouched. The platform may consume Enter
@@ -1382,6 +1389,7 @@ fn main() {
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFindQuery > Input")),
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFileEditor")),
             KeyBinding::new("escape", CloseFind, Some("StudioFindQuery > Input")),
+            KeyBinding::new("tab", CompleteComposer, Some("StudioPrompt > Input")),
             KeyBinding::new("enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("ctrl-enter", SendPrompt, Some("StudioPrompt > Input")),
             KeyBinding::new("cmd-enter", SendPrompt, Some("StudioPrompt > Input")),

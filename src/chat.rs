@@ -4,6 +4,8 @@ use gpui_component::text::TextView;
 mod agent_hub;
 mod approval;
 mod attachments;
+pub(crate) mod completion;
+pub(crate) mod composer;
 mod references;
 use approval::{FieldKind, Form, FormOption};
 pub use attachments::Attachment;
@@ -378,18 +380,14 @@ impl Studio {
         );
         let command = text.trim_start().split_whitespace().next().unwrap_or("");
         ensure!(
-            !matches!(
-                command,
-                "/new"
-                    | "/fork"
-                    | "/branch"
-                    | "/session"
-                    | "/resume"
-                    | "/tree"
-                    | "/clear"
-                    | "/handoff"
-            ),
-            "请通过工作台切换会话或使用上下文面板清理；原生分支与交接暂不支持"
+            !command.starts_with('/')
+                || !completion::blocked_command(
+                    command,
+                    self.agents
+                        .get(&i)
+                        .map_or(&[], |a| a.state.commands.as_slice())
+                ),
+            "请通过工作台切换、迁移或清理会话；原生删除、分支及交接暂不支持"
         );
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
@@ -548,6 +546,17 @@ impl Studio {
         } else {
             msg
         };
+        let command = msg.trim_start().split_whitespace().next().unwrap_or("");
+        ensure!(
+            !command.starts_with('/')
+                || !completion::blocked_command(
+                    command,
+                    self.agents
+                        .get(&i)
+                        .map_or(&[], |a| a.state.commands.as_slice())
+                ),
+            "请通过工作台切换、迁移或清理会话"
+        );
         let delay = self.val("minutes", cx);
         if !delay.trim().is_empty() {
             let n: i64 = delay.trim().parse()?;
@@ -782,18 +791,19 @@ impl Studio {
         let session = &self.store.sessions[i];
         ensure!(!session.deleted && !session.archived, "该会话已关闭");
         let reference = references::project_reference(&session.project, path)?;
-        let old = self.val("prompt", cx);
-        let mut next = old;
-        if !next.trim().is_empty() {
-            next.push(' ');
+        if !self.apply_inline_file_reference(&reference, w, cx)? {
+            let mut next = self.val("prompt", cx);
+            if !next.trim().is_empty() {
+                next.push(' ');
+            }
+            next.push_str(&reference.token);
+            if !next.ends_with(' ') {
+                next.push(' ');
+            }
+            ensure!(next.len() < PROMPT_WIRE_LIMIT, "输入过长，请先拆分");
+            self.set("prompt", next, w, cx);
+            self.keep_draft(cx);
         }
-        next.push_str(&reference.token);
-        if !next.ends_with(' ') {
-            next.push(' ');
-        }
-        ensure!(next.len() < PROMPT_WIRE_LIMIT, "输入过长，请先拆分");
-        self.set("prompt", next, w, cx);
-        self.keep_draft(cx);
         self.chat_panel = None;
         self.reference_search.reset();
         self.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
@@ -1947,6 +1957,16 @@ impl Studio {
                             cx.notify();
                         }
                     }))
+                    .on_action(cx.listener(|s, _: &CompleteComposer, w, cx| {
+                        match s.complete_composer_first(w, cx) {
+                            Ok(true) => cx.notify(),
+                            Ok(false) => cx.propagate(),
+                            Err(e) => {
+                                s.report(Err(e));
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .capture_action(cx.listener(
                         move |s, _: &gpui_component::input::Paste, w, cx| {
                             // Do not change normal text or mixed clipboard input semantics.
@@ -1975,6 +1995,9 @@ impl Studio {
             .child(hint(
                 "拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件",
             ));
+        if let Some(panel) = self.composer_completion_panel(i, w, cx) {
+            composer = composer.child(panel);
+        }
         if let Some(files) = self.attachments.get(&i).filter(|files| !files.is_empty()) {
             let bytes = files.iter().map(Attachment::len).sum::<usize>();
             composer = composer.child(hint(format!(
