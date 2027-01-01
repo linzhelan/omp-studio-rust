@@ -1,0 +1,712 @@
+//! Native OMP configuration, not a shadow settings database.
+//! References: oh-my-pi v19.9.2 docs/models.md, docs/skills.md and
+//! site/src/docs/pages/customize/mcp.mdx. Never read auth exports or persist keys.
+use crate::{data, rpc};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Map, Value as V, json};
+use std::{
+    fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio},
+    thread, time::{Duration, Instant},
+};
+
+const MAX_CONFIG: u64 = 4 * 1024 * 1024;
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_SKILL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SKILL_FILES: usize = 2000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope { #[default] User, Project }
+impl Scope {
+    pub fn label(self) -> &'static str {
+        match self { Self::User => "全局", Self::Project => "当前项目" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Auth { #[default] Env, None, Retain }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport { #[default] Stdio, Http, Sse }
+impl Transport {
+    pub fn value(self) -> &'static str {
+        match self { Self::Stdio => "stdio", Self::Http => "http", Self::Sse => "sse" }
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRow {
+    pub provider: String,
+    pub id: String,
+    #[serde(default)] pub selector: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub context_window: u64,
+    #[serde(default)] pub max_tokens: u64,
+    #[serde(default)] pub reasoning: bool,
+}
+impl ModelRow {
+    pub fn key(&self) -> String {
+        if self.selector.is_empty() { format!("{}/{}", self.provider, self.id) }
+        else { self.selector.clone() }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct ConfigModel {
+    pub id: String, pub name: String, pub context: u64, pub output: u64, pub reasoning: bool, pub images: bool,
+}
+#[derive(Clone, Debug)]
+pub struct ProviderRow {
+    pub id: String, pub url: String, pub api: String, pub discovery: bool,
+    pub models: Vec<ConfigModel>,
+}
+#[derive(Clone, Debug)]
+pub struct McpRow {
+    pub name: String, pub scope: Scope, pub transport: Transport,
+    pub target: String, pub enabled: bool,
+}
+#[derive(Clone, Debug)]
+pub struct SkillRow {
+    pub name: String, pub description: String, pub file: PathBuf,
+    pub source: String, pub native: Option<Scope>, pub enabled: bool,
+}
+#[derive(Clone)]
+pub struct SkillPreview { pub row: SkillRow, pub original: String }
+
+#[derive(Default)]
+pub struct Inventory {
+    pub agent: PathBuf, pub project: PathBuf, pub runtime: String,
+    pub models: Vec<ModelRow>, pub providers: Vec<ProviderRow>,
+    pub mcps: Vec<McpRow>, pub skills: Vec<SkillRow>,
+    pub warnings: Vec<String>,
+}
+
+fn text(v: &V) -> String { v.as_str().unwrap_or_default().to_owned() }
+
+/// A bounded subprocess without a shell; stdout is never copied to an error or log.
+fn drain(mut reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0; 8192];
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 { break; }
+        let copy = count.min(MAX_OUTPUT.saturating_sub(out.len()));
+        out.extend_from_slice(&buf[..copy]);
+        truncated |= copy != count;
+    }
+    Ok((out, truncated))
+}
+fn command_output(mut command: Command, duration: Duration) -> Result<String> {
+    let mut child = command.stdin(Stdio::null()).stderr(Stdio::null())
+        .stdout(Stdio::piped()).spawn().context("无法启动外部程序")?;
+    let mut stdout = child.stdout.take().context("无法读取程序输出")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || { let _ = tx.send(drain(&mut stdout)); });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => { let _ = child.kill(); let _ = child.wait(); return Err(err.into()); }
+        }
+        if started.elapsed() >= duration {
+            let _ = child.kill(); let _ = child.wait();
+            bail!("外部程序运行超时，请在 OMP 终端查看诊断");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    ensure!(status.success(), "外部程序未成功完成（{}），请在终端查看诊断", status);
+    let (bytes, truncated) = rx.recv_timeout(Duration::from_secs(2))
+        .context("程序输出未关闭")??;
+    ensure!(!truncated, "程序输出超过 8 MiB，请缩小查询范围");
+    String::from_utf8(bytes).context("程序输出不是 UTF-8")
+}
+fn omp(runtime: &str, project: &Path, args: &[&str], seconds: u64) -> Result<String> {
+    let mut command = rpc::command(rpc::resolve_binary(runtime)?);
+    command.args(args);
+    if project.is_dir() { command.current_dir(project); }
+    command_output(command, Duration::from_secs(seconds))
+}
+
+fn known_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 80
+        && !name.starts_with('.') && !name.starts_with('-')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        && name != "." && name != ".."
+        && !name.ends_with('.')
+        && !matches!(name.split('.').next().unwrap_or_default().to_ascii_uppercase().as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" |
+            "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" |
+            "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
+}
+fn name_ok(name: &str) -> Result<()> {
+    ensure!(known_name(name), "名称需为 1–80 位英文、数字、短横线、下划线或点，且不能是保留文件名");
+    Ok(())
+}
+fn env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_') && name.len() <= 128
+}
+fn safe_url(value: &str) -> bool {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value.contains(['@', '?', '#', '\\']) { return false; }
+    let Some((scheme, rest)) = value.split_once("://") else { return false; };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() { return false; }
+    let host = if authority.starts_with('[') {
+        authority.split_once(']').map(|(a, _)| a).unwrap_or_default()
+    } else { authority.split(':').next().unwrap_or_default() };
+    !host.is_empty() && (scheme == "https" || (scheme == "http"
+        && matches!(host, "localhost" | "127.0.0.1" | "[::1")))
+}
+fn sanitized_url(v: &V) -> String {
+    let s = v.as_str().unwrap_or_default();
+    if safe_url(s) { s.into() } else { String::new() }
+}
+
+/// The runtime itself resolves active profile, XDG and PI_CODING_AGENT_DIR.
+fn agent_dir(runtime: &str, project: &Path) -> Result<PathBuf> {
+    let out = omp(runtime, project, &["config", "path"], 15)?;
+    let line = out.trim();
+    ensure!(!line.contains(['\r', '\n', '\0']), "OMP 配置目录输出不明确");
+    let p = PathBuf::from(line);
+    ensure!(p.is_absolute(), "OMP 未返回绝对配置目录");
+    Ok(p)
+}
+fn plain_dir(dir: &Path, create: bool) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "不支持符号链接配置目录"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            fs::create_dir_all(dir)?;
+            let m = fs::symlink_metadata(dir)?;
+            ensure!(m.is_dir() && !m.file_type().is_symlink(), "配置目录不是普通目录");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+fn scope_dir(agent: &Path, project: &Path, scope: Scope, create: bool) -> Result<PathBuf> {
+    let dir = match scope {
+        Scope::User => { ensure!(agent.is_absolute(), "请先读取 OMP 配置目录"); agent.to_path_buf() }
+        Scope::Project => { ensure!(project.is_dir(), "请先打开项目"); project.canonicalize()?.join(".omp") }
+    };
+    plain_dir(&dir, create)?;
+    Ok(dir)
+}
+fn bytes(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file() && !meta.file_type().is_symlink(), "仅支持普通文件，不读取符号链接");
+    ensure!(meta.len() <= max, "文件超过安全读取限制");
+    let mut out = Vec::new();
+    fs::File::open(path)?.take(max + 1).read_to_end(&mut out)?;
+    ensure!(out.len() as u64 <= max, "文件超过安全读取限制");
+    Ok(Some(out))
+}
+fn model_path(agent: &Path, create: bool) -> Result<PathBuf> {
+    let d = scope_dir(agent, Path::new(""), Scope::User, create)?;
+    let yml = d.join("models.yml");
+    let yaml = d.join("models.yaml");
+    if yml.try_exists()? { return Ok(yml); }
+    if yaml.try_exists()? { return Ok(yaml); }
+    ensure!(!d.join("models.json").try_exists()?, "旧版 models.json 尚未迁移，请先在 OMP 中载入模型列表");
+    Ok(yml)
+}
+fn read_config(path: &Path, yaml: bool) -> Result<(V, Option<Vec<u8>>)> {
+    let old = bytes(path, MAX_CONFIG)?;
+    let value = match old.as_ref() {
+        None => json!({}),
+        Some(b) if yaml => {
+            let v: V = serde_yaml::from_slice(b).map_err(|_| anyhow::anyhow!("YAML 配置无效，未覆盖原文件"))?;
+            v
+        }
+        Some(b) => serde_json::from_slice::<V>(b).map_err(|_| anyhow::anyhow!("JSON 配置无效，未覆盖原文件"))?,
+    };
+    ensure!(value.is_object(), "配置必须是对象，未覆盖原文件");
+    Ok((value, old))
+}
+fn map_at<'a>(root: &'a mut V, key: &str) -> Result<&'a mut Map<String,V>> {
+    root.as_object_mut().context("配置必须是对象")?.entry(key.to_owned())
+        .or_insert_with(|| json!({})).as_object_mut().context("配置节不是对象")
+}
+fn save_config(path: &Path, root: &V, old: &Option<Vec<u8>>, yaml: bool) -> Result<()> {
+    ensure!(bytes(path, MAX_CONFIG)? == *old, "配置已被另一程序修改，请刷新后重试");
+    let content = if yaml {
+        serde_yaml::to_string(root).context("无法序列化 YAML")?.into_bytes()
+    } else {
+        let mut v = serde_json::to_vec_pretty(root)?;
+        v.push(b'\n'); v
+    };
+    ensure!(content.len() as u64 <= MAX_CONFIG, "配置超过安全存储限制");
+    data::atomic(path, &content)
+}
+
+fn provider_rows(agent: &Path) -> Result<Vec<ProviderRow>> {
+    let (data, _) = read_config(&model_path(agent, false)?, true)?;
+    let mut list = Vec::new();
+    if let Some(map) = data["providers"].as_object() {
+        for (id, value) in map {
+           if !value.is_object() { continue; }
+           let models = value["models"].as_array().into_iter().flatten()
+               .filter_map(|m| Some(ConfigModel {
+                    id: m["id"].as_str()?.to_owned(), name: text(&m["name"]),
+                    context: m["contextWindow"].as_u64().unwrap_or_default(),
+                    output: m["maxTokens"].as_u64().unwrap_or_default(),
+                    reasoning: m["reasoning"].as_bool().unwrap_or(false),
+                    images: m["input"].as_array().is_some_and(|r|r.iter().any(|x|x.as_str()==Some("image"))),
+               })).collect();
+           list.push(ProviderRow { id: id.clone(), url: sanitized_url(&value["baseUrl"]),
+               api: text(&value["api"]), discovery: value["discovery"].is_object(), models });
+        }
+    }
+    list.sort_by(|a,b| a.id.cmp(&b.id));
+    Ok(list)
+}
+pub struct ProviderEdit {
+    pub id: String, pub url: String, pub api: String, pub model: String,
+    pub label: String, pub context: String, pub output: String,
+    pub reasoning: bool, pub images: bool, pub env: String, pub auth: Auth,
+    pub discovery: bool, pub ollama: bool, pub editing: Option<String>,
+}
+pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
+    name_ok(&edit.id)?;
+    ensure!(safe_url(&edit.url), "Base URL 必须为 HTTPS 或本地 HTTP，不能含凭据、查询串");
+    ensure!(matches!(edit.api.as_str(), "openai-completions" | "openai-responses" |
+        "anthropic-messages" | "google-generative-ai"), "请选择 OMP 支持的 API 类型");
+    ensure!(!edit.model.is_empty() || edit.discovery, "填写模型 ID，或启用模型自动发现");
+    ensure!(edit.model.len() <= 300 && !edit.model.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "模型 ID 不能包含空白或控制字符");
+    let path = model_path(agent, true)?;
+    let (mut root, old) = read_config(&path, true)?;
+    let providers = map_at(&mut root, "providers")?;
+    let exists = providers.contains_key(&edit.id);
+    ensure!(!exists || edit.editing.as_deref() == Some(edit.id.as_str()),
+            "该服务商已存在，请从已配置列表选择编辑");
+    let mut provider = providers.get(&edit.id).cloned().unwrap_or_else(|| json!({}));
+    let config = provider.as_object_mut().context("旧配置格式不支持")?;
+    let changed_url = exists && config.get("baseUrl").and_then(V::as_str) != Some(edit.url.as_str());
+    if changed_url {
+        ensure!(edit.auth != Auth::Retain, "更改服务地址时需重新指定认证方式");
+        ensure!(!config.contains_key("headers") && !config.contains_key("modelOverrides") &&
+            !config.get("models").and_then(V::as_array).is_some_and(|rows|rows.iter().any(|m|m.get("headers").is_some())),
+            "旧服务商包含额外头部或模型覆盖，请新建服务商，避免转发旧凭据");
+    }
+    config.insert("baseUrl".into(), json!(edit.url));
+    config.insert("api".into(), json!(edit.api));
+    match edit.auth {
+        Auth::Env => {
+            ensure!(env_name(&edit.env), "API Key 字段只接受环境变量名称，不能填密钥");
+            ensure!(std::env::var_os(&edit.env).is_some_and(|v| !v.is_empty()),
+                    "环境变量尚未设置。请设置后重启 Studio，或通过 OMP 登录");
+            config.insert("apiKey".into(), json!(edit.env));
+            config.insert("auth".into(), json!("apiKey"));
+        }
+        Auth::None => {
+            config.remove("apiKey");
+            config.insert("auth".into(), json!("none"));
+            config.remove("authHeader");
+        }
+        Auth::Retain => ensure!(exists, "新服务商请选择认证方式"),
+    }
+    if edit.discovery {
+        ensure!(edit.api == "openai-completions" || edit.api == "openai-responses",
+            "此处自动发现仅适用于 OpenAI 兼容端点/Ollama");
+        let d = if edit.ollama { "ollama" } else { "openai-models-list" };
+        let entry = config.entry("discovery").or_insert_with(|| json!({}));
+        let obj = entry.as_object_mut().context("已有 discovery 格式不支持")?;
+        if changed_url || !exists || obj.get("type").is_none() {
+            obj.insert("type".into(), json!(d));
+        }
+    } else { config.remove("discovery"); }
+    if !edit.model.is_empty() {
+        let context = if edit.context.is_empty() { 128000 } else {
+            edit.context.parse::<u64>().context("上下文长度不是整数")?
+        };
+        let output = if edit.output.is_empty() { 8192 } else {
+            edit.output.parse::<u64>().context("输出上限不是整数")?
+        };
+        ensure!((1..=10000000).contains(&context) && (1..=context).contains(&output),
+                "上下文长度和输出上限不合法");
+        let rows = config.entry("models").or_insert_with(|| json!([])).as_array_mut()
+            .context("已有模型列表格式不支持")?;
+        let old_model = rows.iter().position(|m| m["id"].as_str() == Some(edit.model.as_str()));
+        let mut model = old_model.map(|i| rows[i].clone()).unwrap_or_else(|| json!({}));
+        let object = model.as_object_mut().context("已有模型格式不支持")?;
+        object.insert("id".into(), json!(edit.model));
+        object.insert("name".into(), json!(if edit.label.is_empty() { edit.model } else { edit.label }));
+        object.insert("contextWindow".into(), json!(context));
+        object.insert("maxTokens".into(), json!(output));
+        object.insert("reasoning".into(), json!(edit.reasoning));
+        object.insert("input".into(), if edit.images { json!(["text","image"]) } else { json!(["text"]) });
+        if let Some(i) = old_model { rows[i] = model; } else { rows.push(model); }
+    }
+    providers.insert(edit.id, provider);
+    save_config(&path, &root, &old, true)
+}
+pub fn delete_provider(agent: &Path, id: &str) -> Result<()> {
+    name_ok(id)?;
+    let path = model_path(agent, false)?;
+    let (mut root, old) = read_config(&path, true)?;
+    ensure!(map_at(&mut root, "providers")?.remove(id).is_some(), "服务商已不存在");
+    save_config(&path, &root, &old, true)
+}
+
+fn mcp_path(agent: &Path, project: &Path, scope: Scope, create: bool) -> Result<PathBuf> {
+    let dir = scope_dir(agent, project, scope, create)?;
+    let primary = dir.join("mcp.json");
+    let legacy = dir.join(".mcp.json");
+    if !primary.try_exists()? && legacy.try_exists()? { return Ok(legacy); }
+    Ok(primary)
+}
+fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
+    let (root, _) = read_config(&mcp_path(agent, project, scope, false)?, false)?;
+    let global_disabled = root["disabledServers"].as_array();
+    let mut rows = Vec::new();
+    if let Some(map) = root["mcpServers"].as_object() {
+        for (name, v) in map {
+            let transport = match v["type"].as_str().or_else(|| v["transport"].as_str()) {
+                Some("sse") => Transport::Sse, Some("http") => Transport::Http,
+                _ if v["url"].is_string() => Transport::Http, _ => Transport::Stdio,
+            };
+            let target = if transport == Transport::Stdio { text(&v["command"]) }
+                else { sanitized_url(&v["url"]) };
+            let blocked = global_disabled.is_some_and(|rows| rows.iter().any(|r| r.as_str() == Some(name.as_str())));
+            rows.push(McpRow { name: name.clone(), scope, transport, target,
+                enabled: v["enabled"].as_bool().unwrap_or(true) && !blocked });
+        }
+    }
+    rows.sort_by(|a,b| a.name.cmp(&b.name));
+    Ok(rows)
+}
+pub struct McpEdit {
+    pub scope: Scope, pub name: String, pub target: String, pub args: String,
+    pub env: String, pub transport: Transport, pub editing: Option<String>,
+}
+pub fn save_mcp(agent: &Path, project: &Path, edit: McpEdit) -> Result<()> {
+    name_ok(&edit.name)?;
+    ensure!(!edit.target.is_empty() && edit.target.len() <= 2048 &&
+        !edit.target.chars().any(char::is_control), "请填写命令路径或 URL");
+    let path = mcp_path(agent, project, edit.scope, true)?;
+    let (mut root, old) = read_config(&path, false)?;
+    let map = map_at(&mut root, "mcpServers")?;
+    let exists = map.contains_key(&edit.name);
+    ensure!(!exists || edit.editing.as_deref() == Some(edit.name.as_str()), "服务已存在，请选择编辑");
+    let mut entry = map.get(&edit.name).cloned().unwrap_or_else(|| json!({"enabled":false}));
+    let obj = entry.as_object_mut().context("原服务配置不是对象")?;
+    // Never reuse credentials or arguments on a different executable/origin.
+    let old_target = if edit.transport == Transport::Stdio { obj.get("command") } else { obj.get("url") }
+        .and_then(V::as_str).unwrap_or_default();
+    if exists && old_target != edit.target {
+        for field in ["env", "headers", "auth", "oauth", "args", "cwd", "envPolicy", "envLiteralKeys", "headerPolicy"] {
+            obj.remove(field);
+        }
+    }
+    // Every save disables the server: the user explicitly enables after review.
+    obj.insert("enabled".into(), json!(false));
+    obj.remove("transport");
+    obj.insert("type".into(), json!(edit.transport.value()));
+    match edit.transport {
+        Transport::Stdio => {
+            ensure!(!edit.target.starts_with('-') && !edit.target.contains([';', '|', '\n', '\r']),
+                "请输入单个程序名或路径，参数单独填写，不支持 shell 命令串");
+            obj.insert("command".into(), json!(edit.target));
+            obj.remove("url");
+            obj.remove("headers");
+            obj.remove("auth");
+            obj.remove("oauth");
+            if !edit.args.trim().is_empty() {
+                let args: Vec<String> = serde_json::from_str(&edit.args)
+                    .map_err(|_| anyhow::anyhow!("参数须为 JSON 字符串数组，如 [\"--help\"]"))?;
+                ensure!(args.len() <= 128 &&
+                    args.iter().all(|s| {
+                        let l=s.to_ascii_lowercase();
+                        s.len() <= 4096 && !s.chars().any(char::is_control) &&
+                        !["--token","--api-key","--apikey","--password","--secret","authorization:"].iter().any(|k|l.starts_with(k))
+                    }),
+                    "参数长度或数量过大，密钥请使用环境变量引用");
+                obj.insert("args".into(), json!(args));
+            }
+            if !edit.env.trim().is_empty() {
+                let env: Map<String,V> = serde_json::from_str(&edit.env)
+                    .map_err(|_| anyhow::anyhow!("环境变量须为 JSON 对象"));
+                ensure!(env.len() <= 64 && env.iter().all(|(k,v)| {
+                    env_name(k) && v.as_str().and_then(|s| s.strip_prefix("${"))
+                        .and_then(|s| s.strip_suffix('}')).is_some_and(env_name)
+                }), "环境变量值仅可引用系统环境，如 ${MY_TOKEN}，不能输入真实密钥");
+                obj.insert("env".into(), V::Object(env));
+                obj.remove("envPolicy"); obj.remove("envLiteralKeys");
+            }
+        }
+        _ => {
+            ensure!(safe_url(&edit.target), "远程 MCP URL 必须为 HTTPS 或本地 HTTP，不能包含密钥");
+            obj.insert("url".into(), json!(edit.target));
+            obj.remove("command"); obj.remove("args"); obj.remove("env"); obj.remove("cwd");
+            obj.remove("envPolicy"); obj.remove("envLiteralKeys");
+            // Existing headers and OAuth are retained, never displayed or re-entered.
+        }
+    }
+    map.insert(edit.name, entry);
+    save_config(&path, &root, &old, false)
+}
+pub fn mcp_toggle(agent: &Path, project: &Path, scope: Scope, name: &str, enable: bool) -> Result<()> {
+    name_ok(name)?;
+    let p = mcp_path(agent, project, scope, false)?;
+    let (mut root, old) = read_config(&p, false)?;
+    let entry = map_at(&mut root, "mcpServers")?.get_mut(name).context("服务已不存在")?;
+    entry.as_object_mut().context("配置不支持")?.insert("enabled".into(), json!(enable));
+    if enable && let Some(disabled) = root["disabledServers"].as_array_mut() {
+        disabled.retain(|v| v.as_str() != Some(name));
+    }
+    save_config(&p, &root, &old, false)
+}
+pub fn delete_mcp(agent: &Path, project: &Path, scope: Scope, name: &str) -> Result<()> {
+    name_ok(name)?;
+    let p = mcp_path(agent, project, scope, false)?;
+    let (mut root, old) = read_config(&p, false)?;
+    ensure!(map_at(&mut root, "mcpServers")?.remove(name).is_some(), "服务已不存在");
+    save_config(&p, &root, &old, false)
+}
+
+fn skill_root(agent: &Path, project: &Path, scope: Scope, enabled: bool, create: bool) -> Result<PathBuf> {
+    let path = scope_dir(agent, project, scope, create)?.join(if enabled {"skills"} else {".studio-disabled-skills"});
+    plain_dir(&path, create)?;
+    Ok(path)
+}
+fn skill_dir(row: &SkillRow, agent: &Path, project: &Path) -> Result<PathBuf> {
+    let scope = row.native.context("只管理原生 OMP 技能")?;
+    let root = skill_root(agent, project, scope, row.enabled, false)?;
+    let dir = row.file.parent().context("技能路径缺失")?;
+    let name = dir.file_name().and_then(|n| n.to_str()).context("技能名称无效")?;
+    name_ok(name)?;
+    ensure!(dir == root.join(name) && row.file == dir.join("SKILL.md"), "技能路径不在原生技能目录");
+    plain_dir(dir, false)?;
+    ensure!(dir.is_dir(), "技能目录已不存在");
+    Ok(dir.to_path_buf())
+}
+fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Result<Vec<SkillRow>> {
+    let root = skill_root(agent, project, scope, enabled, false)?;
+    if !root.is_dir() { return Ok(vec![]); }
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(root)?.take(MAX_SKILL_FILES) {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !known_name(&name) { continue; }
+        let file = entry.path().join("SKILL.md");
+        if let Ok(Some(content)) = bytes(&file, MAX_CONFIG) {
+            let description = String::from_utf8_lossy(&content).lines()
+                .find_map(|line| line.trim_start().strip_prefix("description:"))
+                .map(str::trim).unwrap_or_default().chars().take(350).collect();
+            rows.push(SkillRow { name, description, file, source: scope.label().into(), native: Some(scope), enabled });
+        }
+    }
+    rows.sort_by(|a,b| a.name.cmp(&b.name));
+    Ok(rows)
+}
+fn github_repo(value: &str) -> bool {
+    let Some(p) = value.strip_prefix("https://github.com/") else { return false; };
+    let p = p.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<_> = p.split('/').collect();
+    parts.len() == 2 && parts.iter().all(|s| known_name(s))
+}
+fn copy_skill(src: &Path, dest: &Path, count: &mut usize, total: &mut u64) -> Result<()> {
+    plain_dir(src, false)?;
+    fs::create_dir(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let name = filename.to_string_lossy();
+        if matches!(name.as_ref(), ".git" | "node_modules" | ".env" | ".ssh" | ".npmrc" | "credentials.json") ||
+            name.starts_with(".env.") { continue; }
+        let kind = entry.file_type()?;
+        ensure!(!kind.is_symlink(), "技能包含符号链接，未安装");
+        *count += 1;
+        ensure!(*count <= MAX_SKILL_FILES, "技能包含超过 2000 个文件/目录");
+        let out = dest.join(&filename);
+        if kind.is_dir() {
+            copy_skill(&entry.path(), &out, count, total)?;
+        } else {
+            ensure!(kind.is_file(), "技能包含特殊文件，未安装");
+            let remaining = MAX_SKILL_BYTES.saturating_sub(*total);
+            let data = bytes(&entry.path(), remaining)?.context("技能文件已不存在")?;
+            *total += data.len() as u64;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(out)?;
+            file.write_all(&data)?;
+        }
+    }
+    Ok(())
+}
+pub fn install_skill(agent: &Path, project: &Path, scope: Scope, source: &str, name: &str) -> Result<()> {
+    name_ok(name)?;
+    let disabled = skill_root(agent, project, scope, false, true)?;
+    let active = skill_root(agent, project, scope, true, false)?;
+    ensure!(!active.join(name).try_exists()? && !disabled.join(name).try_exists()?, "同名技能已经存在");
+    let temp = tempfile::tempdir_in(&disabled)?;
+    let source_path = if source.starts_with("https://") {
+        ensure!(github_repo(source), "只支持 GitHub 仓库根地址；子目录请先下载至本地");
+        let dst = temp.path().join("checkout");
+        let mut cmd = rpc::command("git");
+        cmd.args(["-c", "core.hooksPath=.git/studio-no-hooks", "-c", "protocol.file.allow=never",
+            "-c", "protocol.ext.allow=never", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false",
+            "clone", "--depth", "1", "--no-tags", "--no-recurse-submodules", "--", source])
+            .arg(&dst).env("GIT_TERMINAL_PROMPT", "0");
+        command_output(cmd, Duration::from_secs(90))?;
+        dst
+    } else {
+        let input = PathBuf::from(source);
+        ensure!(input.is_dir(), "请填写本地技能目录或 GitHub 仓库地址");
+        ensure!(!fs::symlink_metadata(&input)?.file_type().is_symlink(), "不支持符号链接技能目录");
+        input.canonicalize()?
+    };
+    ensure!(!disabled.canonicalize()?.starts_with(&source_path), "不能将技能目录安装到自身里面");
+    let _ = bytes(&source_path.join("SKILL.md"), MAX_CONFIG)?.context("目录根缺少 SKILL.md")?;
+    let staging = temp.path().join("skill");
+    copy_skill(&source_path, &staging, &mut 0, &mut 0)?;
+    let target = disabled.join(name);
+    ensure!(!target.try_exists()? && !active.join(name).try_exists()?, "同名技能已安装");
+    fs::rename(&staging, &target)?;
+    Ok(())
+}
+pub fn toggle_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
+    let source = skill_dir(row, agent, project)?;
+    let root = skill_root(agent, project, row.native.context("非原生技能")?, !row.enabled, true)?;
+    let target = root.join(source.file_name().context("技能目录缺失")?);
+    ensure!(!target.try_exists()?, "目标已有同名技能，未覆盖");
+    fs::rename(source, target)?;
+    Ok(())
+}
+pub fn uninstall_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
+    let source = skill_dir(row, agent, project)?;
+    let scope = row.native.context("非原生技能")?;
+    let trash = scope_dir(agent, project, scope, true)?.join(".studio-removed-skills");
+    plain_dir(&trash, true)?;
+    fs::rename(&source, trash.join(format!("{}-{}", row.name, uuid::Uuid::new_v4())))?;
+    Ok(())
+}
+pub fn skill_preview(row: SkillRow) -> Result<SkillPreview> {
+    let original = String::from_utf8(bytes(&row.file, MAX_CONFIG)?.context("技能文件已不存在")?)
+        .context("技能文件不是 UTF-8")?;
+    Ok(SkillPreview { row, original })
+}
+pub fn save_skill(agent: &Path, project: &Path, preview: SkillPreview, content: String) -> Result<()> {
+    skill_dir(&preview.row, agent, project)?;
+    ensure!(content.len() as u64 <= MAX_CONFIG && !content.trim().is_empty(), "技能内容为空或超过 4 MiB");
+    ensure!(bytes(&preview.row.file, MAX_CONFIG)?.as_deref() == Some(preview.original.as_bytes()),
+            "技能文件已被其他程序修改，请重新预览");
+    data::atomic(&preview.row.file, content.as_bytes())
+}
+
+pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inventory> {
+    let agent = agent_dir(&runtime, &project)?;
+    let mut inv = Inventory { agent: agent.clone(), project: project.clone(), runtime: runtime.clone(), ..Default::default() };
+    if online {
+        // Explicit refresh may resolve existing !command credentials; this is never run automatically.
+        if let Err(e) = omp(&runtime, &project, &["models", "refresh", "--json", "--no-extensions"], 70) {
+            inv.warnings.push(format!("在线模型发现未完成：{e}"));
+        }
+    }
+    match omp(&runtime, &project, &["models", "--json", "--no-extensions"], 30)
+        .and_then(|out| serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析模型列表")))
+        .and_then(|root| serde_json::from_value::<Vec<ModelRow>>(root["models"].clone())
+            .map_err(|_| anyhow::anyhow!("模型列表响应格式不支持"))) {
+        Ok(models) => inv.models = models,
+        Err(e) => inv.warnings.push(format!("模型目录：{e}")),
+    }
+    match provider_rows(&agent) {
+        Ok(rows) => inv.providers = rows,
+        Err(e) => inv.warnings.push(format!("自定义服务商配置：{e}")),
+    }
+    for scope in [Scope::User, Scope::Project] {
+        if scope == Scope::Project && !project.is_dir() { continue; }
+        match mcp_rows(&agent, &project, scope) {
+            Ok(rows) => inv.mcps.extend(rows),
+            Err(e) => inv.warnings.push(format!("{} MCP：{e}", scope.label())),
+        }
+        for enabled in [true,false] {
+            match scan_skills(&agent,&project,scope,enabled) {
+                Ok(rows) => inv.skills.extend(rows),
+                Err(e) => inv.warnings.push(format!("{} 技能：{e}", scope.label())),
+            }
+        }
+    }
+    // OMP's own discovery reports plugin/other-project providers and collisions.
+    if project.is_dir() {
+        match omp(&runtime, &project, &["skill","list","--json"], 30)
+            .and_then(|out| serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析技能目录"))) {
+            Ok(root) => {
+                for entry in root["skills"].as_array().into_iter().flatten() {
+                    let file = PathBuf::from(text(&entry["filePath"]));
+                    if file.is_absolute() && !inv.skills.iter().any(|r| r.file == file) {
+                        inv.skills.push(SkillRow { name:text(&entry["name"]), description:text(&entry["description"]),
+                            file, source:text(&entry["source"]), native:None, enabled:true });
+                    }
+                }
+                if let Some(rows) = root["warnings"].as_array() {
+                    if !rows.is_empty() { inv.warnings.push(format!("OMP 报告 {} 条技能发现提示，请在终端查看",rows.len())); }
+                }
+            }
+            Err(e) => inv.warnings.push(format!("OMP 技能发现：{e}")),
+        }
+    }
+    Ok(inv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_preserves_others_and_rejects_raw_key() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("models.yml");
+        fs::write(&p,"providers:\n  other:\n    auth: none\nmisc: true\n").unwrap();
+        let edit = |auth| ProviderEdit { id:"local-test".into(), url:"http://127.0.0.1:11434/v1".into(),
+            api:"openai-completions".into(), model:"test".into(), label:String::new(),
+            context:"15000".into(),output:"4000".into(),reasoning:false,images:false,
+            env:"sk-real-secret-123".into(),auth, discovery:false,ollama:false,editing:None };
+        assert!(save_provider(d.path(), edit(Auth::Env)).is_err());
+        save_provider(d.path(),edit(Auth::None)).unwrap();
+        let (v, _) = read_config(&p,true).unwrap();
+        assert_eq!(v["providers"]["other"]["auth"], "none");
+        assert_eq!(v["providers"]["local-test"]["models"][0]["maxTokens"],4000);
+        assert_eq!(v["misc"],true);
+        assert!(v["providers"]["local-test"].get("apiKey").is_none());
+        delete_provider(d.path(),"local-test").unwrap();
+        assert!(provider_rows(d.path()).unwrap().iter().all(|r|r.id!="local-test"));
+    }
+    #[test]
+    fn mcp_disabled_on_save_and_reference_only() {
+        let d = tempfile::tempdir().unwrap();
+        let edit = |env:&str| McpEdit { scope:Scope::User,name:"test".into(),target:"tool.exe".into(),
+            args:"[\"--stdio\"]".into(),env:env.into(),transport:Transport::Stdio,editing:None };
+        assert!(save_mcp(d.path(), Path::new(""), edit(r#"{"TOKEN":"literal-secret"}"#)).is_err());
+        save_mcp(d.path(),Path::new(""),edit(r#"{"TOKEN":"${MY_SECRET}"}"#)).unwrap();
+        let rows=mcp_rows(d.path(),Path::new(""),Scope::User).unwrap();
+        assert!(!rows[0].enabled);
+        mcp_toggle(d.path(),Path::new(""),Scope::User,"test",true).unwrap();
+        assert!(mcp_rows(d.path(),Path::new(""),Scope::User).unwrap()[0].enabled);
+        delete_mcp(d.path(),Path::new(""),Scope::User,"test").unwrap();
+    }
+    #[test]
+    fn local_skills_install_disabled_toggle_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("source");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "---\nname: test\n description: test\n---\nHello").unwrap();
+        let agent=d.path().join("agent");
+        assert!(install_skill(&agent, Path::new(""), Scope::User,src.to_str().unwrap(),"../escape").is_err());
+        install_skill(&agent,Path::new(""),Scope::User,src.to_str().unwrap(),"test").unwrap();
+        assert!(install_skill(&agent,Path::new(""),Scope::User,src.to_str().unwrap(),"test").is_err());
+        let row=scan_skills(&agent,Path::new(""),Scope::User,false).unwrap().remove(0);
+        toggle_skill(&agent,Path::new(""),&row).unwrap();
+        let row=scan_skills(&agent,Path::new(""),Scope::User,true).unwrap().remove(0);
+        let preview=skill_preview(row.clone()).unwrap();
+        fs::write(&row.file,"external edit").unwrap();
+        assert!(save_skill(&agent,Path::new(""),preview,"new".into()).is_err());
+        uninstall_skill(&agent,Path::new(""),&row).unwrap();
+        assert!(!row.file.exists());
+    }
+}
