@@ -542,7 +542,7 @@ impl Studio {
         }
     }
     fn poll(&mut self, cx: &mut C) {
-        let mut redraw = false;
+        let mut redraw = self.page == Settings && self.settings_panel.poll_update_progress();
         while let Ok(update) = self.rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             update(self);

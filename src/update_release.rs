@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use update_http::{
@@ -80,6 +80,14 @@ pub(super) struct Asset {
     pub(super) size: u64,
     pub(super) digest: String,
     url: String,
+}
+impl Asset {
+    pub(super) fn expected_path(&self, root: &Path) -> PathBuf {
+        root.join("updates")
+            .join(self.target.directory())
+            .join(&self.tag)
+            .join(&self.name)
+    }
 }
 #[derive(Clone, Debug)]
 pub(super) struct Release {
@@ -219,7 +227,8 @@ fn get(http: &Client, url: &str, accept: &str) -> Result<Response> {
         .send()
         .map_err(|e| anyhow::anyhow!("HTTPS 请求失败：{}", e.without_url()))
 }
-fn read_bounded(mut response: Response, limit: u64) -> Result<Vec<u8>> {
+fn read_bounded(mut response: Response, limit: u64, flag: &AtomicBool) -> Result<Vec<u8>> {
+    check_cancelled(flag)?;
     ensure!(
         response.status().is_success(),
         "GitHub 返回 HTTP {}",
@@ -234,6 +243,7 @@ fn read_bounded(mut response: Response, limit: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        check_cancelled(flag)?;
         ensure!(
             started.elapsed() < Duration::from_secs(60),
             "读取发行元数据超时"
@@ -248,11 +258,17 @@ fn read_bounded(mut response: Response, limit: u64) -> Result<Vec<u8>> {
         );
         out.extend_from_slice(&buffer[..n]);
     }
+    check_cancelled(flag)?;
     Ok(out)
 }
-fn api_json(http: &Client, path: &str) -> Result<serde_json::Value> {
+fn api_json(http: &Client, path: &str, flag: &AtomicBool) -> Result<serde_json::Value> {
+    check_cancelled(flag)?;
     let url = format!("https://api.github.com/{path}");
-    let bytes = read_bounded(get(http, &url, "application/vnd.github+json")?, JSON_LIMIT)?;
+    let bytes = read_bounded(
+        get(http, &url, "application/vnd.github+json")?,
+        JSON_LIMIT,
+        flag,
+    )?;
     Ok(serde_json::from_slice(&bytes).context("GitHub JSON 无效")?)
 }
 fn digest(s: &str) -> Result<String> {
@@ -329,12 +345,19 @@ fn manifest_hash(manifest: &[u8], filename: &str) -> Result<String> {
     }
     found.context("SHA256SUMS 未包含该资产")
 }
-fn verified_manifest(http: &Client, target: Target, r: &ApiRelease) -> Result<Vec<u8>> {
+fn verified_manifest(
+    http: &Client,
+    target: Target,
+    r: &ApiRelease,
+    flag: &AtomicBool,
+) -> Result<Vec<u8>> {
+    check_cancelled(flag)?;
     let raw = one_asset(&r.assets, "SHA256SUMS.txt")?;
     let a = validated_asset(target, &r.tag_name, raw)?;
     let bytes = read_bounded(
         get(http, &a.url, "application/octet-stream")?,
         MANIFEST_LIMIT,
+        flag,
     )?;
     ensure!(
         bytes.len() as u64 == a.size && hash_bytes(&bytes) == a.digest,
@@ -342,22 +365,31 @@ fn verified_manifest(http: &Client, target: Target, r: &ApiRelease) -> Result<Ve
     );
     Ok(bytes)
 }
-fn verified_commit(http: &Client, target: Target, tag: &str) -> Result<String> {
+fn verified_commit(http: &Client, target: Target, tag: &str, flag: &AtomicBool) -> Result<String> {
+    check_cancelled(flag)?;
     let suffix = preview_suffix(tag).context("无效预览发行标签")?;
-    let mut object = api_json(http, &format!("repos/{}/git/ref/tags/{tag}", target.repo()))?
-        .get("object")
-        .cloned()
-        .context("发行标签没有指向提交")?;
+    let mut object = api_json(
+        http,
+        &format!("repos/{}/git/ref/tags/{tag}", target.repo()),
+        flag,
+    )?
+    .get("object")
+    .cloned()
+    .context("发行标签没有指向提交")?;
     // GitHub PRs may use annotated tags. Resolve only same-repo tag objects.
     if object["type"] == "tag" {
         let sha = object["sha"]
             .as_str()
             .filter(|s| valid_hex(s, 40))
             .context("标签对象无效")?;
-        object = api_json(http, &format!("repos/{}/git/tags/{sha}", target.repo()))?
-            .get("object")
-            .cloned()
-            .context("标签对象没有指向提交")?;
+        object = api_json(
+            http,
+            &format!("repos/{}/git/tags/{sha}", target.repo()),
+            flag,
+        )?
+        .get("object")
+        .cloned()
+        .context("标签对象没有指向提交")?;
     }
     let sha = object["sha"]
         .as_str()
@@ -375,11 +407,12 @@ fn published(r: &ApiRelease) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
 }
 
-pub(super) fn check(target: Target) -> Result<Option<Release>> {
+pub(super) fn check(target: Target, flag: &AtomicBool) -> Result<Option<Release>> {
+    check_cancelled(flag)?;
     let http = client()?;
     let repo = target.repo();
     let chosen = if target == Target::StudioPreview {
-        let v = api_json(&http, &format!("repos/{repo}/releases?per_page=30"))?;
+        let v = api_json(&http, &format!("repos/{repo}/releases?per_page=30"), flag)?;
         let rows: Vec<ApiRelease> = serde_json::from_value(v).context("发行列表格式无效")?;
         rows.into_iter()
             .filter(|r| {
@@ -392,11 +425,12 @@ pub(super) fn check(target: Target) -> Result<Option<Release>> {
     } else {
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let response = get(&http, &url, "application/vnd.github+json")?;
+        check_cancelled(flag)?;
         // No public stable release is not the same as "already on the latest".
         if response.status().as_u16() == 404 {
             return Ok(None);
         }
-        let r: ApiRelease = serde_json::from_slice(&read_bounded(response, JSON_LIMIT)?)
+        let r: ApiRelease = serde_json::from_slice(&read_bounded(response, JSON_LIMIT, flag)?)
             .context("稳定发行格式无效")?;
         ensure!(
             !r.draft && !r.prerelease && target.accepts_tag(&r.tag_name) && published(&r).is_some(),
@@ -404,6 +438,7 @@ pub(super) fn check(target: Target) -> Result<Option<Release>> {
         );
         Some(r)
     };
+    check_cancelled(flag)?;
     let Some(r) = chosen else {
         return Ok(None);
     };
@@ -416,17 +451,19 @@ pub(super) fn check(target: Target) -> Result<Option<Release>> {
         target,
     };
     if target == Target::StudioPreview {
-        match verified_commit(&http, target, &r.tag_name) {
+        match verified_commit(&http, target, &r.tag_name, flag) {
             Ok(commit) => result.commit = Some(commit),
             Err(e) => {
+                check_cancelled(flag)?;
                 result.issues.push(format!("预览提交无法验证：{e:#}"));
                 return Ok(Some(result));
             }
         }
     }
-    let manifest = match verified_manifest(&http, target, &r) {
+    let manifest = match verified_manifest(&http, target, &r, flag) {
         Ok(m) => m,
         Err(e) => {
+            check_cancelled(flag)?;
             result.issues.push(format!("无法校验发行清单：{e:#}"));
             return Ok(Some(result));
         }
@@ -438,6 +475,7 @@ pub(super) fn check(target: Target) -> Result<Option<Release>> {
             .push("当前系统尚无受支持的官方二进制资产。".into());
     }
     for name in names {
+        check_cancelled(flag)?;
         let checked = (|| -> Result<Asset> {
             let raw = one_asset(&r.assets, name)?;
             let asset = validated_asset(target, &r.tag_name, raw)?;
@@ -452,25 +490,65 @@ pub(super) fn check(target: Target) -> Result<Option<Release>> {
             Err(e) => result.issues.push(format!("{name}：{e:#}")),
         }
     }
+    check_cancelled(flag)?;
     Ok(Some(result))
+}
+fn check_cancelled(flag: &AtomicBool) -> Result<()> {
+    ensure!(!flag.load(Ordering::Relaxed), "发行检查已取消");
+    Ok(())
 }
 
 fn cancelled(flag: &AtomicBool) -> Result<()> {
     ensure!(!flag.load(Ordering::Relaxed), "下载已取消");
     Ok(())
 }
-fn safe_download_dir(root: &Path, asset: &Asset) -> Result<PathBuf> {
-    fs::create_dir_all(root).context("无法创建 Studio 数据目录")?;
+fn validate_download_asset(asset: &Asset) -> Result<()> {
+    ensure!(
+        asset.name != "SHA256SUMS.txt"
+            && asset.url == asset_url(asset.target, &asset.tag, &asset.name)?,
+        "拒绝非发行资产"
+    );
+    ensure!(
+        valid_hex(&asset.digest, 64) && asset.size > 0 && asset.size <= ASSET_LIMIT,
+        "发行资产校验信息无效"
+    );
+    Ok(())
+}
+fn regular_metadata(path: &Path, directory: bool) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink()
+            && if directory {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            },
+        "下载路径不是普通文件或目录"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "下载路径含 Windows 重解析点"
+        );
+    }
+    Ok(meta)
+}
+fn download_dir(root: &Path, asset: &Asset, create: bool) -> Result<PathBuf> {
+    validate_download_asset(asset)?;
+    if create {
+        fs::create_dir_all(root).context("无法创建 Studio 数据目录")?;
+    }
     let root = root.canonicalize().context("无法解析 Studio 数据目录")?;
     let mut dir = root.clone();
     for component in ["updates", asset.target.directory(), &asset.tag] {
         dir.push(component);
         match fs::symlink_metadata(&dir) {
-            Ok(meta) => ensure!(
-                meta.is_dir() && !meta.file_type().is_symlink(),
-                "下载目录不是普通目录"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
+            Ok(_) => {
+                regular_metadata(&dir, true)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => fs::create_dir(&dir)?,
             Err(e) => return Err(e.into()),
         }
         let actual = dir.canonicalize()?;
@@ -481,27 +559,62 @@ fn safe_download_dir(root: &Path, asset: &Asset) -> Result<PathBuf> {
     }
     Ok(dir)
 }
-fn hash_file(path: &Path, asset: &Asset, flag: &AtomicBool) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file() && !meta.file_type().is_symlink(),
-        "下载目标不是普通文件"
-    );
+fn safe_download_dir(root: &Path, asset: &Asset) -> Result<PathBuf> {
+    download_dir(root, asset, true)
+}
+fn file_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            regular_metadata(path, false)?;
+            ensure!(path.canonicalize()? == path, "下载文件路径发生重定向");
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn hash_file_progress(
+    path: &Path,
+    asset: &Asset,
+    flag: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<()> {
+    ensure!(file_present(path)?, "已校验文件已不存在");
+    let meta = regular_metadata(path, false)?;
     ensure!(meta.len() == asset.size, "文件大小与发行不符");
     let mut input = fs::File::open(path)?;
-    let (_, digest) = stream_hash(&mut input, &mut std::io::sink(), asset, flag)?;
-    ensure!(digest == asset.digest, "文件 SHA-256 与发行不符");
+    let mut size = 0;
+    let mut hasher = Sha256::new();
+    append_stream(
+        &mut input,
+        &mut std::io::sink(),
+        asset,
+        flag,
+        progress,
+        &mut size,
+        &mut hasher,
+        Instant::now(),
+    )?;
+    ensure!(
+        size == asset.size && format!("{:x}", hasher.finalize()) == asset.digest,
+        "文件大小或 SHA-256 与发行不符"
+    );
+    ensure!(
+        file_present(path)? && regular_metadata(path, false)?.len() == asset.size,
+        "文件在校验期间发生变化"
+    );
     Ok(())
 }
-fn stream_hash(
+fn append_stream(
     input: &mut impl Read,
     output: &mut impl Write,
     asset: &Asset,
     flag: &AtomicBool,
-) -> Result<(u64, String)> {
-    let started = Instant::now();
-    let mut size = 0u64;
-    let mut hasher = Sha256::new();
+    progress: &AtomicU64,
+    size: &mut u64,
+    hasher: &mut Sha256,
+    started: Instant,
+) -> Result<()> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
         cancelled(flag)?;
@@ -510,65 +623,351 @@ fn stream_hash(
         if n == 0 {
             break;
         }
-        size = size.checked_add(n as u64).context("文件大小溢出")?;
+        let next = size.checked_add(n as u64).context("文件大小溢出")?;
         ensure!(
-            size <= asset.size && size <= ASSET_LIMIT,
+            next <= asset.size && next <= ASSET_LIMIT,
             "下载字节数超过发行声明"
         );
-        hasher.update(&buffer[..n]);
         output
             .write_all(&buffer[..n])
             .context("写入临时下载文件失败")?;
+        hasher.update(&buffer[..n]);
+        *size = next;
+        progress.store(next, Ordering::Relaxed);
     }
     cancelled(flag)?;
-    ensure!(
-        size == asset.size,
-        "下载不完整：期望 {} 字节，收到 {size}",
-        asset.size
-    );
-    Ok((size, format!("{:x}", hasher.finalize())))
+    Ok(())
 }
-
-pub(super) fn download(root: &Path, asset: Asset, flag: &AtomicBool) -> Result<PathBuf> {
+#[cfg(test)]
+fn stream_hash(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    asset: &Asset,
+    flag: &AtomicBool,
+) -> Result<(u64, String)> {
+    let mut size = 0;
+    let mut hash = Sha256::new();
+    append_stream(
+        input,
+        output,
+        asset,
+        flag,
+        &AtomicU64::new(0),
+        &mut size,
+        &mut hash,
+        Instant::now(),
+    )?;
+    ensure!(size == asset.size, "下载不完整");
+    Ok((size, format!("{:x}", hash.finalize())))
+}
+struct Transfer {
+    start: u64,
+    reader: Box<dyn Read>,
+}
+fn expected_range(value: &str, offset: u64, total: u64) -> bool {
+    offset < total && value == format!("bytes {offset}-{}/{total}", total - 1)
+}
+fn fetch_transfer(asset: &Asset, offset: u64, flag: &AtomicBool) -> Result<Transfer> {
+    cancelled(flag)?;
+    let http = client()?;
+    let parsed = Url::parse(&asset.url).context("发行地址无效")?;
+    ensure!(allowed_https(&parsed), "拒绝非官方 HTTPS 地址");
+    let mut request = http
+        .get(parsed)
+        .header("Accept", "application/octet-stream")
+        .header("Accept-Encoding", "identity");
+    if offset > 0 {
+        request = request.header("Range", format!("bytes={offset}-"));
+    }
+    let response = request
+        .send()
+        .map_err(|e| anyhow::anyhow!("HTTPS 下载失败：{}", e.without_url()))?;
     cancelled(flag)?;
     ensure!(
-        asset.name != "SHA256SUMS.txt"
-            && asset.url == asset_url(asset.target, &asset.tag, &asset.name)?,
-        "拒绝非发行资产"
+        response
+            .headers()
+            .get("content-encoding")
+            .is_none_or(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("identity"))),
+        "发行资产使用了不受支持的内容编码"
     );
+    let start = match response.status().as_u16() {
+        200 => 0, // Server ignored Range: safely restart using the complete response.
+        206 if offset > 0 => {
+            let range = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            ensure!(
+                expected_range(range, offset, asset.size),
+                "服务器续传范围与发行声明不符；请从头重试"
+            );
+            offset
+        }
+        status => anyhow::bail!("资产下载 HTTP {status}"),
+    };
     ensure!(
-        valid_hex(&asset.digest, 64) && asset.size > 0 && asset.size <= ASSET_LIMIT,
-        "发行资产校验信息无效"
+        response
+            .content_length()
+            .is_none_or(|n| n == asset.size - start),
+        "服务器文件大小与发行声明不同"
     );
-    let dir = safe_download_dir(root, &asset)?;
+    Ok(Transfer {
+        start,
+        reader: Box::new(response),
+    })
+}
+fn partial_path(dir: &Path, asset: &Asset) -> PathBuf {
+    // Reserved, inert filename tied to an official digest. No filename ever
+    // receives the MSI/ZIP executable extension before verification.
+    dir.join(format!(".{}.{}.part", asset.name, asset.digest))
+}
+fn retain_partial(
+    mut tmp: tempfile::NamedTempFile,
+    dir: &Path,
+    partial: &Path,
+    asset: &Asset,
+) -> Result<()> {
+    let size = tmp.as_file().metadata()?.len();
+    if size == 0 {
+        return Ok(());
+    }
+    ensure!(
+        size <= asset.size && dir.canonicalize()? == dir,
+        "无法安全保留部分下载"
+    );
+    // Never write in place through a partial file (possibly linked/tampered).
+    // The reserved path is replaced atomically with our own temporary file.
+    let _ = file_present(partial)?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(partial)
+        .context("无法保存继续下载所需的临时部分")?;
+    Ok(())
+}
+fn cleanup_partial(partial: &Path) {
+    if file_present(partial).unwrap_or(false) {
+        let _ = fs::remove_file(partial);
+    }
+}
+fn download_with(
+    root: &Path,
+    asset: &Asset,
+    flag: &AtomicBool,
+    progress: &AtomicU64,
+    fresh: bool,
+    fetch: impl FnOnce(u64) -> Result<Transfer>,
+) -> Result<PathBuf> {
+    cancelled(flag)?;
+    validate_download_asset(asset)?;
+    progress.store(0, Ordering::Relaxed);
+    let dir = safe_download_dir(root, asset)?;
     let final_path = dir.join(&asset.name);
-    if final_path.try_exists()? {
-        hash_file(&final_path, &asset, flag)
+    if file_present(&final_path)? {
+        hash_file_progress(&final_path, asset, flag, progress)
             .context("已有同名文件不是该发行资产；不会覆盖，请移出后重试")?;
         return Ok(final_path);
     }
-    let mut response = get(&client()?, &asset.url, "application/octet-stream")?;
-    ensure!(
-        response.status().is_success(),
-        "资产下载 HTTP {}",
-        response.status()
-    );
-    ensure!(
-        response.content_length().is_none_or(|n| n == asset.size),
-        "服务器文件大小与发行声明不同"
-    );
+    let part = partial_path(&dir, asset);
     let mut tmp = tempfile::NamedTempFile::new_in(&dir).context("无法创建下载临时文件")?;
-    let (_, actual) = stream_hash(&mut response, tmp.as_file_mut(), &asset, flag)?;
-    ensure!(actual == asset.digest, "SHA-256 不匹配；已拒绝该下载");
+    let started = Instant::now();
+    let mut size = 0;
+    let mut hasher = Sha256::new();
+    if !fresh && file_present(&part)? {
+        let len = regular_metadata(&part, false)?.len();
+        ensure!(len <= asset.size, "部分下载大小无效；请从头重试");
+        let mut input = fs::File::open(&part)?;
+        append_stream(
+            &mut input,
+            tmp.as_file_mut(),
+            asset,
+            flag,
+            progress,
+            &mut size,
+            &mut hasher,
+            started,
+        )?;
+        ensure!(size == len, "部分下载在读取期间已改变；请从头重试");
+    }
+    if size < asset.size {
+        let mut transfer = fetch(size)?;
+        ensure!(
+            transfer.start == size || transfer.start == 0,
+            "无法确认继续下载的起点"
+        );
+        if transfer.start == 0 && size > 0 {
+            // Range unsupported: discard our private copy, start at byte zero.
+            tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            size = 0;
+            hasher = Sha256::new();
+            progress.store(0, Ordering::Relaxed);
+        }
+        // On interruption retain only our own inert partial; it is always
+        // rehashed from byte zero with the eventual complete file.
+        let result = append_stream(
+            &mut transfer.reader,
+            tmp.as_file_mut(),
+            asset,
+            flag,
+            progress,
+            &mut size,
+            &mut hasher,
+            started,
+        )
+        .and_then(|_| {
+            ensure!(
+                size == asset.size,
+                "下载不完整：期望 {} 字节，收到 {size}",
+                asset.size
+            );
+            Ok(())
+        });
+        if let Err(error) = result {
+            if let Err(keep) = retain_partial(tmp, &dir, &part, asset) {
+                anyhow::bail!("{error:#}；未能保留部分下载：{keep:#}")
+            }
+            return Err(error).context("未完成下载；可继续或从头重试");
+        }
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    ensure!(
+        size == asset.size && actual == asset.digest,
+        "SHA-256 或大小不匹配；未发布文件，请从头重试"
+    );
     tmp.as_file_mut().flush()?;
-    tmp.as_file().sync_all()?;
-    cancelled(flag)?;
+    tmp.as_file_mut().sync_all()?;
+    if flag.load(Ordering::Relaxed) {
+        retain_partial(tmp, &dir, &part, asset)?;
+        anyhow::bail!("下载已取消；部分文件保留，继续时会重新校验")
+    }
     ensure!(dir.canonicalize()? == dir, "下载目录发生变化");
-    // Atomic publication without overwriting an existing artifact. The name only
-    // appears after bytes, size and SHA-256 have all been verified.
     tmp.persist_noclobber(&final_path)
         .context("无法保存已校验的下载（可能已有同名文件）")?;
+    cleanup_partial(&part);
     Ok(final_path)
+}
+pub(super) fn download(
+    root: &Path,
+    asset: Asset,
+    flag: &AtomicBool,
+    progress: &AtomicU64,
+    fresh: bool,
+) -> Result<PathBuf> {
+    download_with(root, &asset, flag, progress, fresh, |offset| {
+        fetch_transfer(&asset, offset, flag)
+    })
+}
+
+/// Verified local artifact -> directory only. Never shell-execute MSI/ZIP/EXE.
+/// Re-hash at the user's confirmed request; do not trust a path or prior badge.
+fn verified_directory(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+) -> Result<PathBuf> {
+    validate_download_asset(asset)?;
+    let dir = download_dir(root, asset, false)?;
+    ensure!(
+        path == dir.join(&asset.name),
+        "下载文件路径与此次已验证资产不一致"
+    );
+    hash_file_progress(path, asset, flag, &AtomicU64::new(0))?;
+    cancelled(flag)?;
+    ensure!(dir.canonicalize()? == dir, "已验证文件所在目录发生变化");
+    Ok(dir)
+}
+#[cfg(test)]
+fn reveal_with(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+    opener: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let dir = verified_directory(root, asset, path, flag)?;
+    opener(&dir)
+}
+pub(super) fn user_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(p) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", p);
+        }
+        if let Some(p) = s.strip_prefix(r"\\?\") {
+            return p.to_owned();
+        }
+    }
+    s
+}
+#[cfg(windows)]
+fn open_file_manager(dir: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is a writable UTF-16 buffer of the declared capacity.
+    let n = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    ensure!(n > 0 && n < buffer.len(), "无法定位 Windows 系统文件管理器");
+    let explorer = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])).join("explorer.exe");
+    ensure!(explorer.is_absolute(), "Windows 文件管理器路径无效");
+    regular_metadata(&explorer, false)?;
+    // Explorer does not reliably accept the Win32 verbatim prefix produced by
+    // canonicalize; only strip the prefix of the already-verified path.
+    ensure!(dir.to_str().is_some(), "下载目录无法表示为 Windows 路径");
+    let folder = PathBuf::from(user_path(dir));
+    std::process::Command::new(explorer)
+        .arg(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("无法打开 Windows 文件管理器")?;
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+fn open_file_manager(dir: &Path) -> Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("无法请求 Finder 打开目录")?;
+    Ok(())
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_file_manager(dir: &Path) -> Result<()> {
+    let program = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .context("系统没有 xdg-open；请复制文件路径")?;
+    std::process::Command::new(program)
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("无法请求系统文件管理器打开目录")?;
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
+fn open_file_manager(_: &Path) -> Result<()> {
+    anyhow::bail!("此系统不支持自动打开目录，请复制路径")
+}
+pub(super) fn reveal_download(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+) -> Result<Result<()>> {
+    let dir = verified_directory(root, asset, path, flag)?;
+    // Inner failure means bytes did verify but the OS could not launch a
+    // directory handler. Keep the copy-path fallback rather than lie.
+    Ok(open_file_manager(&dir))
 }
 
 #[cfg(test)]
@@ -675,10 +1074,143 @@ mod tests {
         let path = dir.join(&asset.name);
         fs::write(&path, b"hello").unwrap();
         let flag = AtomicBool::new(false);
-        assert_eq!(download(root.path(), asset.clone(), &flag).unwrap(), path);
+        assert_eq!(
+            download(root.path(), asset.clone(), &flag, &AtomicU64::new(0), false).unwrap(),
+            path
+        );
         fs::write(&path, b"wrong").unwrap();
-        assert!(download(root.path(), asset, &flag).is_err());
+        assert!(download(root.path(), asset, &flag, &AtomicU64::new(0), false).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"wrong");
+    }
+    fn fixture_asset(content: &[u8]) -> Asset {
+        validated_asset(
+            Target::StudioStable,
+            "v0.1.1",
+            &raw(
+                Target::StudioStable,
+                "v0.1.1",
+                "OMP-Studio-Windows-x64.zip",
+                content,
+            ),
+        )
+        .unwrap()
+    }
+    struct Interrupted {
+        prefix: Option<Vec<u8>>,
+    }
+    impl Read for Interrupted {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(prefix) = self.prefix.take() {
+                output[..prefix.len()].copy_from_slice(&prefix);
+                Ok(prefix.len())
+            } else {
+                Err(std::io::Error::other("mock interrupted stream"))
+            }
+        }
+    }
+    #[test]
+    fn resume_interrupted_transfer_and_publish_only_verified_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let asset = fixture_asset(b"hello world");
+        let flag = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        let result = download_with(root.path(), &asset, &flag, &progress, false, |offset| {
+            assert_eq!(offset, 0);
+            Ok(Transfer {
+                start: 0,
+                reader: Box::new(Interrupted {
+                    prefix: Some(b"hello ".to_vec()),
+                }),
+            })
+        });
+        assert!(result.is_err());
+        let dir = safe_download_dir(root.path(), &asset).unwrap();
+        let part = partial_path(&dir, &asset);
+        assert_eq!(fs::read(&part).unwrap(), b"hello ");
+        assert!(!dir.join(&asset.name).exists());
+        let verified = download_with(root.path(), &asset, &flag, &progress, false, |offset| {
+            assert_eq!(offset, 6);
+            Ok(Transfer {
+                start: 6,
+                reader: Box::new(std::io::Cursor::new(b"world".to_vec())),
+            })
+        })
+        .unwrap();
+        assert_eq!(fs::read(verified).unwrap(), b"hello world");
+        assert_eq!(progress.load(Ordering::Relaxed), 11);
+        assert!(!part.exists());
+    }
+    #[test]
+    fn rejected_partial_hash_and_full_response_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let asset = fixture_asset(b"hello");
+        let flag = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        let dir = safe_download_dir(root.path(), &asset).unwrap();
+        let part = partial_path(&dir, &asset);
+        fs::write(&part, b"xx").unwrap();
+        assert!(
+            download_with(root.path(), &asset, &flag, &progress, false, |offset| {
+                assert_eq!(offset, 2);
+                Ok(Transfer {
+                    start: 2,
+                    reader: Box::new(std::io::Cursor::new(b"llo".to_vec())),
+                })
+            })
+            .is_err()
+        );
+        assert!(!dir.join(&asset.name).exists());
+        // A server ignoring Range permits a clean full restart, not concatenation.
+        let path = download_with(root.path(), &asset, &flag, &progress, false, |offset| {
+            assert_eq!(offset, 2);
+            Ok(Transfer {
+                start: 0,
+                reader: Box::new(std::io::Cursor::new(b"hello".to_vec())),
+            })
+        })
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"hello");
+        assert!(expected_range("bytes 2-4/5", 2, 5));
+        assert!(!expected_range("bytes 2-5/5", 2, 5));
+        assert!(!expected_range("bytes 0-4/5", 2, 5));
+    }
+    #[test]
+    fn reveal_rehashes_and_only_calls_directory_handler_on_match() {
+        let root = tempfile::tempdir().unwrap();
+        let asset = fixture_asset(b"hello");
+        let flag = AtomicBool::new(false);
+        let dir = safe_download_dir(root.path(), &asset).unwrap();
+        let path = dir.join(&asset.name);
+        fs::write(&path, b"hello").unwrap();
+        let called = std::cell::Cell::new(false);
+        reveal_with(root.path(), &asset, &path, &flag, |folder| {
+            assert_eq!(folder, dir);
+            assert!(folder.is_dir());
+            called.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(called.get());
+        called.set(false);
+        fs::write(&path, b"wrong").unwrap();
+        assert!(
+            reveal_with(root.path(), &asset, &path, &flag, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        assert!(
+            reveal_with(root.path(), &asset, &dir.join("other.zip"), &flag, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        flag.store(true, Ordering::Relaxed);
+        assert!(check(Target::StudioStable, &flag).is_err()); // cancelled before any HTTP
     }
     #[cfg(unix)]
     #[test]
@@ -702,7 +1234,7 @@ mod tests {
     #[test]
     #[ignore = "live public API metadata check; network access required; no download"]
     fn public_runtime_release() {
-        let release = check(Target::RuntimeStable)
+        let release = check(Target::RuntimeStable, &AtomicBool::new(false))
             .unwrap()
             .expect("public stable Runtime");
         assert!(release.version().is_some());
