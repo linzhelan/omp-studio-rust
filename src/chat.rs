@@ -705,7 +705,7 @@ impl Studio {
                                 s.store.sessions[i].messages[message_idx].role = "发送失败".into();
                                 s.store.sessions[i].messages[message_idx]
                                     .text
-                                    .push_str(&format!("\n快照失败：{error:#}。任务未发送。请检查 Git 程序、项目路径与权限，或在设置中明确关闭任务前快照后重试。"));
+                                    .push_str(&format!("\n快照失败：{error:#}。任务未发送。请检查项目路径与权限（Git 仓库还需 Git 程序），或在设置中明确关闭任务前快照后重试。"));
                                 s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error.context("任务未发送：代码快照需要可用的 Git 确认目录类型并比较文本；请检查 Git 与路径权限，或明确关闭任务前快照")));
