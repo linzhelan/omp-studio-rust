@@ -1478,6 +1478,27 @@ impl Render for Studio {
             .child(div().h_4().w(px(1.)).bg(rgb(LINE)))
             .child(title(label).when(compact_header, |d| d.text_size(px(14.))))
             .child(spacer())
+            .when(self.has_new_update(), |d| {
+                d.child(
+                    click(cx, "studio-update-notice", |s, w, cx| {
+                        s.open_update_settings(w, cx)
+                    })
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(TINT))
+                    .text_color(rgb(BLUE))
+                    .flex_shrink_0()
+                    .child(icon(I::ArrowUp))
+                    .child(
+                        hint(if compact_header {
+                            "更新"
+                        } else {
+                            "有新版本"
+                        })
+                        .text_color(rgb(BLUE)),
+                    ),
+                )
+            })
             .when(self.pending > self.quiet_pending && !compact_header, |d| {
                 d.child(hint("处理中…"))
             })

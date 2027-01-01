@@ -493,6 +493,190 @@ pub(super) fn check(target: Target, flag: &AtomicBool) -> Result<Option<Release>
     check_cancelled(flag)?;
     Ok(Some(result))
 }
+// Background checks intentionally use a different client and source from the
+// verified asset workflow above. There is no manifest, CDN, archive, installer,
+// credential, model or OMP access through this path.
+struct WatchMetadataSource {
+    http: Client,
+}
+fn metadata_client() -> Result<Client> {
+    Ok(Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(Policy::none())
+        .user_agent(concat!(
+            "OMP-Studio-Rust/",
+            env!("CARGO_PKG_VERSION"),
+            " release-metadata"
+        ))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| anyhow::anyhow!("无法初始化发行元数据 HTTPS：{}", e.without_url()))?)
+}
+#[derive(Deserialize)]
+struct MetadataRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    published_at: Option<String>,
+}
+impl MetadataRelease {
+    fn published(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.published_at
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+    }
+}
+impl crate::update_watch::MetadataSource for WatchMetadataSource {
+    fn latest(
+        &mut self,
+        channel: crate::update_watch::Channel,
+        cancel: &AtomicBool,
+    ) -> Result<Option<crate::update_watch::Publication>> {
+        use crate::update_watch::{Channel, Publication};
+        check_cancelled(cancel)?;
+        let target = match channel {
+            Channel::Preview => Target::StudioPreview,
+            Channel::Stable => Target::StudioStable,
+        };
+        // Never accept a repository or API address from configuration or release contents.
+        let selected = if target == Target::StudioPreview {
+            let value = api_json(
+                &self.http,
+                &format!("repos/{STUDIO_REPO}/releases?per_page=30"),
+                cancel,
+            )?;
+            let rows: Vec<MetadataRelease> =
+                serde_json::from_value(value).context("发行元数据格式无效")?;
+            rows.into_iter()
+                .filter(|r| {
+                    !r.draft
+                        && r.prerelease
+                        && target.accepts_tag(&r.tag_name)
+                        && r.published().is_some()
+                })
+                .max_by_key(MetadataRelease::published)
+        } else {
+            let response = get(
+                &self.http,
+                &format!("https://api.github.com/repos/{STUDIO_REPO}/releases/latest"),
+                "application/vnd.github+json",
+            )?;
+            check_cancelled(cancel)?;
+            if response.status().as_u16() == 404 {
+                return Ok(None);
+            }
+            let r: MetadataRelease =
+                serde_json::from_slice(&read_bounded(response, JSON_LIMIT, cancel)?)
+                    .context("稳定发行元数据格式无效")?;
+            ensure!(
+                !r.draft
+                    && !r.prerelease
+                    && target.accepts_tag(&r.tag_name)
+                    && r.published().is_some(),
+                "稳定发行标签或发布时间无效"
+            );
+            Some(r)
+        };
+        check_cancelled(cancel)?;
+        let Some(release) = selected else {
+            return Ok(None);
+        };
+        let mut publication = Publication {
+            tag: release.tag_name,
+            published: release.published_at.unwrap_or_default(),
+            commit: None,
+            note: String::new(),
+        };
+        if target == Target::StudioPreview {
+            match verified_commit(&self.http, target, &publication.tag, cancel) {
+                Ok(commit) => publication.commit = Some(commit),
+                Err(error) => {
+                    check_cancelled(cancel)?;
+                    publication.note = format!(
+                        "预览发布存在，但标签指向的提交无法验证：{error:#}。不作升级提醒。"
+                    );
+                }
+            }
+        }
+        check_cancelled(cancel)?;
+        Ok(Some(publication))
+    }
+    fn compare(
+        &mut self,
+        base: &str,
+        head: &str,
+        cancel: &AtomicBool,
+    ) -> Result<crate::update_watch::Relation> {
+        check_cancelled(cancel)?;
+        ensure!(
+            valid_hex(base, 40) && valid_hex(head, 40),
+            "无法比较不完整的提交摘要"
+        );
+        let value = api_json(
+            &self.http,
+            &format!("repos/{STUDIO_REPO}/compare/{base}...{head}?per_page=1"),
+            cancel,
+        )?;
+        check_cancelled(cancel)?;
+        Ok(parse_watch_relationship(&value, base, head))
+    }
+}
+fn parse_watch_relationship(
+    value: &serde_json::Value,
+    base: &str,
+    head: &str,
+) -> crate::update_watch::Relation {
+    use crate::update_watch::Relation;
+    if !valid_hex(base, 40)
+        || !valid_hex(head, 40)
+        || value["base_commit"]["sha"].as_str() != Some(base)
+    {
+        return Relation::Unknown;
+    }
+    let Some(merge) = value["merge_base_commit"]["sha"]
+        .as_str()
+        .filter(|sha| valid_hex(sha, 40))
+    else {
+        return Relation::Unknown;
+    };
+    let (Some(ahead), Some(behind)) = (value["ahead_by"].as_u64(), value["behind_by"].as_u64())
+    else {
+        return Relation::Unknown;
+    };
+    match value["status"].as_str() {
+        Some("ahead") if base != head && ahead > 0 && behind == 0 && merge == base => {
+            Relation::Ahead
+        }
+        Some("behind") if base != head && behind > 0 && ahead == 0 && merge == head => {
+            Relation::Behind
+        }
+        Some("diverged")
+            if base != head && ahead > 0 && behind > 0 && merge != base && merge != head =>
+        {
+            Relation::Diverged
+        }
+        Some("identical") if base == head && ahead == 0 && behind == 0 && merge == base => {
+            Relation::Identical
+        }
+        _ => Relation::Unknown,
+    }
+}
+pub(super) fn watch_metadata(
+    attempt: &crate::update_watch::Attempt,
+    cancel: &AtomicBool,
+) -> crate::update_watch::Outcome {
+    use crate::update_watch::{Outcome, check_with};
+    if cancel.load(Ordering::Acquire) {
+        return Outcome::cancelled("取消了版本元数据检查。");
+    }
+    match metadata_client() {
+        Ok(http) => check_with(&mut WatchMetadataSource { http }, attempt, cancel),
+        Err(error) => Outcome::failed(&format!("{error:#}")),
+    }
+}
+
 fn check_cancelled(flag: &AtomicBool) -> Result<()> {
     ensure!(!flag.load(Ordering::Relaxed), "发行检查已取消");
     Ok(())
@@ -981,6 +1165,48 @@ mod tests {
             browser_download_url: asset_url(target, tag, name).unwrap(),
             state: "uploaded".into(),
         }
+    }
+    #[test]
+    fn automatic_preview_requires_consistent_official_ancestor_fields() {
+        use crate::update_watch::Relation;
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let merge = "c".repeat(40);
+        let result = |status: &str, ahead: u64, behind: u64, merge: &str| {
+            serde_json::json!({
+                "status":status,"ahead_by":ahead,"behind_by":behind,
+                "base_commit":{"sha":base},"merge_base_commit":{"sha":merge}
+            })
+        };
+        assert_eq!(
+            parse_watch_relationship(&result("ahead", 5, 0, &base), &base, &head),
+            Relation::Ahead
+        );
+        assert_eq!(
+            parse_watch_relationship(&result("ahead", 5, 0, &merge), &base, &head),
+            Relation::Unknown
+        );
+        assert_eq!(
+            parse_watch_relationship(&result("ahead", 5, 1, &base), &base, &head),
+            Relation::Unknown
+        );
+        assert_eq!(
+            parse_watch_relationship(&result("behind", 0, 5, &head), &base, &head),
+            Relation::Behind
+        );
+        assert_eq!(
+            parse_watch_relationship(&result("diverged", 2, 3, &merge), &base, &head),
+            Relation::Diverged
+        );
+        let wrong = serde_json::json!({"status":"ahead","ahead_by":5,"behind_by":0,"base_commit":{"sha":head},"merge_base_commit":{"sha":base}});
+        assert_eq!(
+            parse_watch_relationship(&wrong, &base, &head),
+            Relation::Unknown
+        );
+        assert_eq!(
+            parse_watch_relationship(&serde_json::json!({"status":"ahead"}), &base, &head),
+            Relation::Unknown
+        );
     }
     #[test]
     fn official_paths_only_and_strict_tags() {

@@ -13,6 +13,7 @@ mod settings;
 mod timeline;
 mod tools;
 mod ui;
+mod update_watch;
 mod workspace;
 
 use anyhow::{Context as _, Result, ensure};
@@ -460,6 +461,7 @@ impl Studio {
                         return false;
                     }
                     studio.keep_draft(cx);
+                    studio.stop_update_watch_on_close();
                     studio.flush_save();
                     true
                 })
@@ -678,6 +680,7 @@ impl Studio {
         if Instant::now() >= self.next_maintenance {
             self.next_maintenance = Instant::now() + Duration::from_secs(1);
             let now = chrono::Local::now().timestamp();
+            redraw |= self.poll_update_watch(now);
             for i in 0..self.store.sessions.len() {
                 if !self.store.sessions[i].deleted
                     && !self.store.sessions[i].archived
@@ -1508,6 +1511,7 @@ impl Studio {
 }
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.stop_update_watch_on_close();
         for i in self.pending_snapshots.keys().copied().collect::<Vec<_>>() {
             self.invalidate_snapshot(i, "应用关闭，任务未确认结束");
         }
