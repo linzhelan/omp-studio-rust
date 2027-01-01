@@ -1,0 +1,86 @@
+name: Experimental Studio-managed vault lifecycle audit (negative evidence)
+on:
+  push:
+    branches: [phase5-managed-vault-audit]
+    paths:
+      - 'experiments/studio-managed-vault-audit/**'
+      - '.github/workflows/experimental-managed-vault-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: experimental-managed-vault-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-lifecycle:
+    if: github.ref == 'refs/heads/phase5-managed-vault-audit'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: ${{ !cancelled() }}
+        with:
+          bun-version: '1.5.0'
+      - name: Exact source and Windows native addon preparation
+        id: win_source
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exp = "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-vault-bootstrap"
+          $upstream = "$env:RUNNER_TEMP/omp-vault-source"
+          $inputs = "$env:RUNNER_TEMP/omp-vault-source-fake"
+          New-Item -ItemType Directory -Force $upstream,$inputs | Out-Null
+          foreach ($part in @('home','config','data','cache','tmp','agent','natives','addon')) { New-Item -ItemType Directory -Force "$inputs/$part" | Out-Null }
+          git -C $upstream init -q
+          git -C $upstream config core.autocrlf false
+          git -C $upstream config core.longpaths true
+          git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          git -C $upstream checkout --detach FETCH_HEAD
+          if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
+          if ((Get-FileHash "$exp/required-encryption-bootstrap.patch").Hash.ToLowerInvariant() -ne '7d92cdd4114ef2472106c7c2385a719d4db653fe9e8132597e7c7dfa894106e1') { throw 'Wrong patch' }
+          git -C $upstream apply --check "$exp/required-encryption-bootstrap.patch"
+          git -C $upstream apply "$exp/required-encryption-bootstrap.patch"
+          if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }
+          $env:HOME = "$inputs/home"
+          $env:USERPROFILE = "$inputs/home"
+          $env:APPDATA = "$inputs/config"
+          $env:LOCALAPPDATA = "$inputs/data"
+          $env:XDG_CONFIG_HOME = "$inputs/config"
+          $env:XDG_DATA_HOME = "$inputs/data"
+          $env:XDG_CACHE_HOME = "$inputs/cache"
+          $env:TEMP = "$inputs/tmp"
+          $env:TMP = "$inputs/tmp"
+          $env:PI_CODING_AGENT_DIR = "$inputs/agent"
+          $env:PI_NATIVES_DIR = "$inputs/natives"
+          $env:NODE_ENV = 'test'
+          $env:BUN_ENV = 'test'
+          $env:CI = '1'
+          Set-Location $upstream
+          bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+          Set-Location $inputs
+          $env:npm_config_cache = "$inputs/cache/npm"
+          npm pack --ignore-scripts --registry=https://registry.npmjs.org '@oh-my-pi/pi-natives-win32-x64@19.9.2'
+          $tarball = "$inputs/oh-my-pi-pi-natives-win32-x64-19.9.2.tgz"
+          if ((Get-FileHash $tarball).Hash.ToLowerInvariant() -ne '99289bcca8eac6e7a31c903059ab9f49d7bbfc8f9a8dfda893d75e1ff4d72876') { throw 'Wrong native package' }
+          tar -xzf $tarball -C "$inputs/addon"
+          Copy-Item "$inputs/addon/package/pi_natives.win32-x64.node" "$upstream/packages/natives/native/pi_natives.win32-x64.node"
+          if ((Get-FileHash "$upstream/packages/natives/native/pi_natives.win32-x64.node").Hash.ToLowerInvariant() -ne '08514656ad0887a7f3726446534e8eedbe5fd3fe4db7b03a73a294176555636f') { throw 'Wrong native addon' }
+          Copy-Item "$env:GITHUB_WORKSPACE/experiments/studio-managed-vault-audit/studio-managed-vault-audit.test.ts" "$upstream/packages/coding-agent/test/studio-managed-vault-audit.test.ts"
+      - name: Reproduce four lifecycle security boundaries with isolated synthetic data
+        if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inputs = "$env:RUNNER_TEMP/omp-vault-source-fake"
+          $env:HOME = "$inputs/home"; $env:USERPROFILE = "$inputs/home"; $env:APPDATA = "$inputs/config"; $env:LOCALAPPDATA = "$inputs/data"
+          $env:XDG_CONFIG_HOME = "$inputs/config"; $env:XDG_DATA_HOME = "$inputs/data"; $env:XDG_CACHE_HOME = "$inputs/cache"
+          $env:TEMP = "$inputs/tmp"; $env:TMP = "$inputs/tmp"; $env:PI_CODING_AGENT_DIR = "$inputs/agent"; $env:PI_NATIVES_DIR = "$inputs/natives"
+          $env:NODE_ENV = 'test'; $env:BUN_ENV = 'test'; $env:CI = '1'
+          Set-Location "$env:RUNNER_TEMP/omp-vault-source"
+          bun --no-env-file test packages/coding-agent/test/studio-managed-vault-audit.test.ts
