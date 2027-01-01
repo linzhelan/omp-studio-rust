@@ -1,0 +1,17 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="338" height="172" viewBox="0 0 338 172">
+<defs>
+<linearGradient id="blue" x2=".9" y2="1"><stop stop-color="#63a3ff"/><stop offset="1" stop-color="#1c54ee"/></linearGradient>
+<linearGradient id="glass" x2=".7" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#d6e6ff"/></linearGradient>
+<pattern id="grid" width="60" height="30" patternUnits="userSpaceOnUse"><path d="M0 15L30 0L60 15L30 30Z" fill="none" stroke="#cedfff" stroke-width=".7"/></pattern>
+<path id="tile" d="M-71 -5L-10 -36Q0 -41 10 -36L71 -5Q81 0 71 5L10 36Q0 41 -10 36L-71 5Q-81 0 -71 -5Z"/>
+</defs>
+<rect x="30" width="308" height="172" fill="url(#grid)"/>
+<g transform="translate(180 107)" stroke="#a6c5ff">
+<use xlink:href="#tile" y="8" fill="#bfd7ff"/><use xlink:href="#tile" fill="url(#glass)"/>
+<use xlink:href="#tile" y="-13" fill="#97bdff"/><use xlink:href="#tile" y="-20" fill="url(#glass)"/>
+<use xlink:href="#tile" y="-38" fill="#1246d7" stroke="#1246d7"/><use xlink:href="#tile" y="-47" fill="url(#blue)" stroke="#377cff"/>
+<path d="M-18 -70L3 -65L-4 -53M4 -48L25 -58" stroke="white" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</g>
+<g fill="none" stroke="#669dff" stroke-width="1.4"><path d="M134 101L90 123L60 108M236 71L282 48V27M240 119L267 132L303 114"/><g fill="white"><circle cx="60" cy="108" r="4"/><circle cx="282" cy="27" r="4"/><circle cx="303" cy="114" r="4"/></g></g>
+<g fill="#77aaff"><path d="M76 51h12v2H76zm5 -5h2v12h-2zM258 83h10v2h-10zm4 -4h2v10h-2z"/><circle cx="107" cy="24" r="3"/><circle cx="106" cy="145" r="3"/></g>
+</svg>
