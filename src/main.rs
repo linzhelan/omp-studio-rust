@@ -88,6 +88,7 @@ struct Studio {
     save_thread: Option<thread::JoinHandle<Result<()>>>,
     save_retry_after: Option<Instant>,
     next_maintenance: Instant,
+    media_revision: u64,
     next_workspace_poll: Instant,
     next_workspace_deep: Instant,
     dirty: bool,
@@ -217,6 +218,7 @@ impl Studio {
             save_thread: None,
             save_retry_after: None,
             next_maintenance: Instant::now(),
+            media_revision: 0,
             next_workspace_poll: Instant::now() + Duration::from_secs(2),
             next_workspace_deep: Instant::now() + Duration::from_secs(30),
             dirty: true,
@@ -480,16 +482,28 @@ impl Studio {
             }));
         });
     }
-    fn image_budget(&self)->media::Budget {
-        let mut budget=self.store.image_budget();
-        for (_,image) in self.agents.values().flat_map(|agent|&agent.state.partial_images) {budget.account(image);}
+    fn image_budget(&self) -> media::Budget {
+        let mut budget = self.store.image_budget();
+        for (_, image) in self
+            .agents
+            .values()
+            .flat_map(|agent| &agent.state.partial_images)
+        {
+            budget.account(image);
+        }
         budget
     }
-    fn record_user_images(&mut self,i:usize,j:usize,blocks:&V) {
-        let mut budget=self.image_budget();
-        let (images,omitted)=media::collect(blocks,&mut budget);
-        if let Some(message)=self.store.sessions.get_mut(i).and_then(|s|s.messages.get_mut(j)){
-            message.images=images;message.images_omitted=omitted;
+    fn record_user_images(&mut self, i: usize, j: usize, blocks: &V) {
+        let mut budget = self.image_budget();
+        let (images, omitted) = media::collect(blocks, &mut budget);
+        if let Some(message) = self
+            .store
+            .sessions
+            .get_mut(i)
+            .and_then(|s| s.messages.get_mut(j))
+        {
+            message.images = images;
+            message.images_omitted = omitted;
         }
     }
     fn poll(&mut self, cx: &mut C) {
@@ -499,14 +513,24 @@ impl Studio {
             update(self);
             redraw = true;
         }
-        let mut image_budget=self.image_budget();
+        let media_revision = media::revision();
+        if self.media_revision != media_revision {
+            self.media_revision = media_revision;
+            // The worker has no access to GUI or session state. Refresh panels
+            // here and purge invalid inert persisted bytes on the owning thread.
+            if self.store.prune_failed_media() {
+                self.dirty = true;
+            }
+            redraw = true;
+        }
+        let mut image_budget = self.image_budget();
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
             let before = self.agents[&i].state.settled_count;
             let result = self
                 .agents
                 .get_mut(&i)
                 .unwrap()
-                .poll_with_budget(&mut self.store.sessions[i],&mut image_budget);
+                .poll_with_budget(&mut self.store.sessions[i], &mut image_budget);
             match result {
                 Ok(false) => continue,
                 Ok(true) => {

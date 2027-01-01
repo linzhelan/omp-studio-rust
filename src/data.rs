@@ -386,8 +386,16 @@ impl Session {
         self.messages
             .iter()
             .map(|m| {
-                let media=if m.images.is_empty() && m.images_omitted==0 { String::new() } else {format!("\n[{} 张本地图片，{} 张未显示；导出文本不包含图片数据]",m.images.len(),m.images_omitted)};
-                format!("### {} · {}\n\n{}{}\n\n", m.role, m.time, m.text,media)
+                let media = if m.images.is_empty() && m.images_omitted == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "\n[{} 张本地图片，{} 张未显示；导出文本不包含图片数据]",
+                        m.images.len(),
+                        m.images_omitted
+                    )
+                };
+                format!("### {} · {}\n\n{}{}\n\n", m.role, m.time, m.text, media)
             })
             .collect()
     }
@@ -434,7 +442,9 @@ impl Store {
         let mut image_budget = crate::media::Budget::default();
         for session in &mut store.sessions {
             for message in &mut session.messages {
-                message.images_omitted = message.images_omitted.saturating_add(crate::media::restore(&mut message.images, &mut image_budget));
+                message.images_omitted = message.images_omitted.saturating_add(
+                    crate::media::restore(&mut message.images, &mut image_budget),
+                );
             }
         }
         store.layout.normalize();
@@ -443,9 +453,27 @@ impl Store {
         }
         Ok(store)
     }
+    pub fn prune_failed_media(&mut self) -> bool {
+        let mut changed = false;
+        for message in self.sessions.iter_mut().flat_map(|s| &mut s.messages) {
+            let old = message.images.len();
+            message.images.retain(|image| !image.failed());
+            let removed = old - message.images.len();
+            if removed > 0 {
+                message.images_omitted = message.images_omitted.saturating_add(removed);
+                changed = true;
+            }
+        }
+        changed
+    }
     pub fn image_budget(&self) -> crate::media::Budget {
         let mut budget = crate::media::Budget::default();
-        for image in self.sessions.iter().flat_map(|s| &s.messages).flat_map(|m| &m.images) {
+        for image in self
+            .sessions
+            .iter()
+            .flat_map(|s| &s.messages)
+            .flat_map(|m| &m.images)
+        {
             budget.account(image);
         }
         budget

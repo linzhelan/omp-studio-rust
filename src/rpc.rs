@@ -2,7 +2,10 @@
 //! Wire reference: can1357/oh-my-pi v19.9.2 docs/rpc.md and wire/{commands,events,frames,state}.ts.
 #[path = "rpc/workers.rs"]
 mod workers;
-use crate::{data::Session, media::{self, Budget, InlineImage}};
+use crate::{
+    data::Session,
+    media::{self, Budget, InlineImage},
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as V, json};
@@ -657,13 +660,17 @@ impl Agent {
     }
 
     #[cfg(test)]
-    pub fn poll(&mut self,s:&mut Session)->Result<bool> {
-        let mut budget=Budget::default();
-        for image in s.messages.iter().flat_map(|m|&m.images) {budget.account(image);}
-        for (_,image) in &self.state.partial_images {budget.account(image);}
-        self.poll_with_budget(s,&mut budget)
+    pub fn poll(&mut self, s: &mut Session) -> Result<bool> {
+        let mut budget = Budget::default();
+        for image in s.messages.iter().flat_map(|m| &m.images) {
+            budget.account(image);
+        }
+        for (_, image) in &self.state.partial_images {
+            budget.account(image);
+        }
+        self.poll_with_budget(s, &mut budget)
     }
-    pub fn poll_with_budget(&mut self, s: &mut Session, budget:&mut Budget) -> Result<bool> {
+    pub fn poll_with_budget(&mut self, s: &mut Session, budget: &mut Budget) -> Result<bool> {
         let mut changed = false;
         for _ in 0..256 {
             match self.rx.try_recv() {
@@ -689,7 +696,7 @@ impl Agent {
                         return self
                             .fail(s, "OMP 待处理交互过多，已断开；未自动提交任何审批".into());
                     }
-                    let refresh = self.state.apply_with_budget(s, v,budget);
+                    let refresh = self.state.apply_with_budget(s, v, budget);
                     if let Some(reply) = refresh {
                         if let Err(e) = self.refresh(string(&reply["type"])) {
                             // A full input queue should not discard user commands; refresh later.
@@ -1054,7 +1061,7 @@ fn error_text(v: &V) -> String {
 }
 fn redact(v: &V) -> V {
     // Avoid cloning or exposing large base64/URL/provider file descriptors in diagnostics.
-    if v["type"]=="image" {
+    if v["type"] == "image" {
         return json!({"type":"image","data":"[图片内容已省略]"});
     }
     match v {
@@ -1285,17 +1292,23 @@ impl Live {
         self.session_id == s.id
     }
 
-    fn clear_partial_images(&mut self,budget:&mut Budget){
-        for (_,image) in self.partial_images.drain(..) {budget.refund(&image);}
+    fn clear_partial_images(&mut self, budget: &mut Budget) {
+        for (_, image) in self.partial_images.drain(..) {
+            budget.refund(&image);
+        }
     }
     #[cfg(test)]
-    pub fn apply(&mut self, s:&mut Session, v:V)->Option<V> {
-        let mut budget=Budget::default();
-        for image in s.messages.iter().flat_map(|m|&m.images) {budget.account(image);}
-        for (_,image) in &self.partial_images {budget.account(image);}
-        self.apply_with_budget(s,v,&mut budget)
+    pub fn apply(&mut self, s: &mut Session, v: V) -> Option<V> {
+        let mut budget = Budget::default();
+        for image in s.messages.iter().flat_map(|m| &m.images) {
+            budget.account(image);
+        }
+        for (_, image) in &self.partial_images {
+            budget.account(image);
+        }
+        self.apply_with_budget(s, v, &mut budget)
     }
-    pub fn apply_with_budget(&mut self, s: &mut Session, v: V, budget:&mut Budget) -> Option<V> {
+    pub fn apply_with_budget(&mut self, s: &mut Session, v: V, budget: &mut Budget) -> Option<V> {
         self.worker_parent_event(&v);
         let d = &v["data"];
         let mut refresh = None;
@@ -1543,15 +1556,25 @@ impl Live {
                 match string(&e["type"]) {
                     "text_delta" => append_text(&mut self.partial, string(&e["delta"])),
                     "thinking_delta" => append_text(&mut self.thinking, string(&e["delta"])),
-                    "image_end" if v["message"]["role"]=="assistant" => {
-                        if let Some(index)=e["contentIndex"].as_u64() {
-                            let block=&e["content"];
-                            if !self.partial_images.iter().any(|(i,img)|*i==index && img.matches(block)) {
-                                if let Some(old)=self.partial_images.iter().position(|(i,_)|*i==index) {
-                                    let (_,img)=self.partial_images.remove(old); budget.refund(&img);
+                    "image_end" if v["message"]["role"] == "assistant" => {
+                        if let Some(index) = e["contentIndex"].as_u64() {
+                            let block = &e["content"];
+                            if !self
+                                .partial_images
+                                .iter()
+                                .any(|(i, img)| *i == index && img.matches(block))
+                            {
+                                if let Some(old) =
+                                    self.partial_images.iter().position(|(i, _)| *i == index)
+                                {
+                                    let (_, img) = self.partial_images.remove(old);
+                                    budget.refund(&img);
                                 }
-                                if self.partial_images.len()<media::MAX_MESSAGE_IMAGES {
-                                    if let Ok(img)=InlineImage::from_block(block,budget) { self.partial_images.push((index,img)); self.partial_images.sort_by_key(|(i,_)|*i); }
+                                if self.partial_images.len() < media::MAX_MESSAGE_IMAGES {
+                                    if let Ok(img) = InlineImage::from_block(block, budget) {
+                                        self.partial_images.push((index, img));
+                                        self.partial_images.sort_by_key(|(i, _)| *i);
+                                    }
                                 }
                             }
                         }
@@ -1575,9 +1598,15 @@ impl Live {
                     text = std::mem::take(&mut self.partial);
                 }
                 self.partial.clear();
-                // The final message is authoritative. Drop the transient copy first.
-                self.clear_partial_images(budget);
-                let (images, images_omitted)=media::collect(&m["content"],budget);
+                // The final message is authoritative. Reuse any exactly matching
+                // image_end work rather than enqueueing or decoding it a second time.
+                let mut previous = Vec::new();
+                for (_, image) in self.partial_images.drain(..) {
+                    budget.refund(&image);
+                    previous.push(image);
+                }
+                let (images, images_omitted) =
+                    media::collect_reusing(&m["content"], budget, previous);
                 let mut reasoning = m["content"]
                     .as_array()
                     .into_iter()
@@ -1611,7 +1640,12 @@ impl Live {
                 if let Some(cost) = usage_cost {
                     s.cost = (s.cost + cost).min(f64::MAX);
                 }
-                if !text.is_empty() || usage_tokens.is_some() || usage_cost.is_some() || !images.is_empty() || images_omitted>0 {
+                if !text.is_empty()
+                    || usage_tokens.is_some()
+                    || usage_cost.is_some()
+                    || !images.is_empty()
+                    || images_omitted > 0
+                {
                     s.add("OMP", text);
                     if let Some(last) = s.messages.last_mut() {
                         last.images = images;
@@ -1663,8 +1697,8 @@ impl Live {
                 self.active_tools
                     .retain(|t| t["toolCallId"].as_str() != Some(id));
                 let result = content(&v["result"]["content"]);
-                let (images, images_omitted)=media::collect(&v["result"]["content"],budget);
-                let has_media=!images.is_empty() || images_omitted>0;
+                let (images, images_omitted) = media::collect(&v["result"]["content"], budget);
+                let has_media = !images.is_empty() || images_omitted > 0;
                 if v["isError"] == true {
                     self.turn_failed = true;
                 }
@@ -1680,7 +1714,10 @@ impl Live {
                         result
                     },
                 );
-                if let Some(last)=s.messages.last_mut(){last.images=images; last.images_omitted=images_omitted;}
+                if let Some(last) = s.messages.last_mut() {
+                    last.images = images;
+                    last.images_omitted = images_omitted;
+                }
             }
             "queue_update" => {
                 self.steering_messages = strings(&v["steering"]);
@@ -1861,26 +1898,32 @@ mod tests {
     }
     #[test]
     fn native_image_events_are_inline_and_final_message_is_authoritative() {
-        let mut l=Live::default();
-        let mut s=session();
-        let mut png=std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(3,2).write_to(&mut png,image::ImageFormat::Png).unwrap();
-        let image=json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png.into_inner())});
-        l.apply(&mut s,json!({"type":"message_start","messageId":"im1","message":{"role":"assistant"}}));
-        let delta=json!({"type":"message_update","messageId":"im1","message":{"role":"assistant"},"assistantMessageEvent":{"type":"image_end","contentIndex":0,"content":image.clone()}});
-        l.apply(&mut s,delta.clone());
-        l.apply(&mut s,delta);
-        assert_eq!(l.partial_images.len(),1);
-        let end=json!({"type":"message_end","messageId":"im1","message":{"role":"assistant","content":[image.clone()]}});
-        l.apply(&mut s,end.clone());
-        l.apply(&mut s,end);
-        assert_eq!(s.messages.len(),1);
+        let mut l = Live::default();
+        let mut s = session();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(3, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image =
+            json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png.into_inner())});
+        l.apply(
+            &mut s,
+            json!({"type":"message_start","messageId":"im1","message":{"role":"assistant"}}),
+        );
+        let delta = json!({"type":"message_update","messageId":"im1","message":{"role":"assistant"},"assistantMessageEvent":{"type":"image_end","contentIndex":0,"content":image.clone()}});
+        l.apply(&mut s, delta.clone());
+        l.apply(&mut s, delta);
+        assert_eq!(l.partial_images.len(), 1);
+        let end = json!({"type":"message_end","messageId":"im1","message":{"role":"assistant","content":[image.clone()]}});
+        l.apply(&mut s, end.clone());
+        l.apply(&mut s, end);
+        assert_eq!(s.messages.len(), 1);
         assert!(l.partial_images.is_empty());
-        assert_eq!(s.messages[0].images.len(),1);
+        assert_eq!(s.messages[0].images.len(), 1);
         assert!(s.messages[0].text.is_empty());
         l.apply(&mut s,json!({"type":"tool_execution_end","toolCallId":"t1","result":{"content":[image,{"type":"image","mimeType":"image/png","url":"https://example.invalid/never-fetch.png"}]}}));
-        assert_eq!(s.messages[1].images.len(),1);
-        assert_eq!(s.messages[1].images_omitted,1);
+        assert_eq!(s.messages[1].images.len(), 1);
+        assert_eq!(s.messages[1].images_omitted, 1);
         assert!(s.messages[1].text.is_empty());
     }
     #[test]
