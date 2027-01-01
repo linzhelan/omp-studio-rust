@@ -486,6 +486,11 @@ impl Studio {
                                 ),
                             );
                             menu = menu.child(
+                                click(cx, format!("native-entry-fork-{j}"), move |s,w,cx| {
+                                    s.open_entry_fork(j,w,cx)
+                                }).h_8().px_2().child("从原生消息节点分支"),
+                            );
+                            menu = menu.child(
                                 click(cx, format!("archive-{j}"), move |s, _, _| {
                                     s.archive_session(j)
                                 })
@@ -1458,7 +1463,7 @@ impl Render for Studio {
             .iter()
             .find(|v| v.0 == self.page)
             .map(|v| v.2)
-            .unwrap_or("代码快照");
+            .unwrap_or(if self.page==NativeEntries{"原生历史节点"}else{"代码快照"});
         let header = row()
             .h(px(58.))
             .when(compact_header, |d| d.px_3().gap_2())
@@ -1542,6 +1547,7 @@ impl Render for Studio {
             }
             Chat => self.chat(w, cx).into_any_element(),
             Timeline => self.timeline(w, cx).into_any_element(),
+            NativeEntries => self.entry_fork_view(cx).into_any_element(),
             History => self.history(cx).into_any_element(),
             Agents => self.agents_page(cx).into_any_element(),
             Files => self.file_page(cx).into_any_element(),

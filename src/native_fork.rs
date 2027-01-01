@@ -4,10 +4,18 @@ use super::*;
 pub(crate) fn branch_session(source: &data::Session, fork: rpc::VerifiedFork) -> data::Session {
     let parent = source.id.clone();
     let title: String = source.title.chars().take(100).collect();
+    let entry_id = fork.entry_id.clone();
     let mut branch = data::Session {
         id: fork.id,
         project: source.project.clone(),
-        title: format!("{title} · 分支"),
+        title: format!(
+            "{title} · {}",
+            if entry_id.is_some() {
+                "节点分支"
+            } else {
+                "分支"
+            }
+        ),
         created: data::now(),
         updated: data::now(),
         readonly: source.readonly,
@@ -22,15 +30,28 @@ pub(crate) fn branch_session(source: &data::Session, fork: rpc::VerifiedFork) ->
             inherited_cost: fork.inherited_cost,
             recorded_tokens: 0,
             recorded_cost: 0.,
+            entry_id: fork.entry_id,
+            parent_reference: fork.parent_reference,
         }),
         ..Default::default()
     };
-    branch.add("通知",format!("已创建原生 OMP 分支，来源：{title}。OMP 已保留原会话上下文；Studio 从这个分支点记录新消息，旧消息、快照、草稿和费用仍在原会话中。可通过会话菜单查看来源。"));
+    if let Some(id) = entry_id {
+        branch.add("通知",format!("已从 {title} 的原生消息节点 {id} 创建 OMP 分支。OMP 保留该节点及其原生祖先，不重放后续消息；必要工具结果可随同保留。Studio 从分支点记录新消息和费用；原会话历史、草稿、快照保持独立。"));
+    } else {
+        branch.add("通知",format!("已创建原生 OMP 分支，来源：{title}。OMP 已保留原会话上下文；Studio 从这个分支点记录新消息，旧消息、快照、草稿和费用仍在原会话中。可通过会话菜单查看来源。"));
+    }
     branch
 }
 
 impl Studio {
     pub fn start_native_fork(&mut self, i: usize) -> Result<()> {
+        self.start_native_fork_at(i, None)
+    }
+    pub(crate) fn start_native_fork_at(
+        &mut self,
+        i: usize,
+        selection: Option<rpc::EntrySelection>,
+    ) -> Result<()> {
         ensure!(self.save_enabled, "历史记录只读，不能创建分支");
         self.ensure_idle_session(i)?;
         let source = self.store.sessions.get(i).context("找不到原会话")?;
@@ -59,6 +80,7 @@ impl Studio {
             "请等待该项目的其他操作完成"
         );
         if !self.agents.contains_key(&i) {
+            ensure!(selection.is_none(), "原生连接已关闭，请重新连接和选择节点");
             // This click only connects. No automatic fork after startup: the
             // next click rechecks pending requests, queue and actual journal.
             self.agent(i)?;
@@ -79,7 +101,7 @@ impl Studio {
         self.job(
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    agent.fork_native(&id, &project)
+                    agent.fork_native_at(&id, &project, selection.as_ref())
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("原生分支结果未知，未创建本地分支")));
                 Ok((i, id, project, ticket, result))
@@ -153,6 +175,8 @@ mod tests {
                 inherited_cost: 0.3,
                 model: "studio/test".into(),
                 thinking: "off".into(),
+                entry_id: None,
+                parent_reference: None,
             },
         );
         assert_eq!(branch.id, id);
