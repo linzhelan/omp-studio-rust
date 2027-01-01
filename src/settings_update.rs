@@ -1120,7 +1120,12 @@ impl Studio {
             d = d
                 .child(pill("独立安装完成 · 尚不代表已选用"))
                 .child(hint(release::user_path(installed.path())))
-                .child(hint(format!("官方版本：{}", installed.tag())));
+                .child(hint(format!(
+                    "官方版本：{} · {:.1} MiB",
+                    installed.tag(),
+                    installed.size() as f64 / 1048576.0
+                )))
+                .child(mono(installed.digest().to_owned()));
             if !p.runtime_busy() {
                 d = d.child(action(
                     cx,

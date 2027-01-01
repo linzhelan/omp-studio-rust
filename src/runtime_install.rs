@@ -357,7 +357,7 @@ pub(super) fn install(
 fn isolated_version_command(path: &Path, profile: &Path) -> std::process::Command {
     let mut cmd = crate::rpc::command(path);
     cmd.arg("--version")
-        .cwd(profile)
+        .current_dir(profile)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
