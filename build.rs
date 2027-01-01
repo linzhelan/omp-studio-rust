@@ -3,6 +3,16 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    let sha = env::var("GITHUB_SHA")
+        .ok()
+        .filter(|s| {
+            s.len() == 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=OMP_STUDIO_BUILD_SHA={sha}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

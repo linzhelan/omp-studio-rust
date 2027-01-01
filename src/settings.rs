@@ -4,6 +4,8 @@
 mod native;
 #[path = "settings_probe.rs"]
 mod probe;
+#[path = "settings_update.rs"]
+mod updates;
 use super::*;
 use native::{
     Auth, Inventory, McpEdit, McpRow, ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow,
@@ -26,6 +28,7 @@ enum Section {
 }
 #[derive(Default)]
 pub struct Panel {
+    updates: updates::Panel,
     section: Section,
     scope: Scope,
     inventory: Option<Inventory>,
@@ -814,10 +817,11 @@ impl Studio {
                     .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,w,cx|s.settings_terminal("OMP 登录",&["login"],w,cx)))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
                 .child(row()
-                    .child(btn(cx,"检查更新",I::Redo2,|s,w,cx|s.settings_terminal("OMP 更新",&["update"],w,cx)))
+                    .child(btn(cx,"官方渠道检查（不安装）",I::Redo2,|s,w,cx|s.settings_terminal("OMP 官方更新检查",&["update","--check"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
                 .child(hint("官方登录支持 OAuth 和提供商实际支持的密钥输入；请在 OMP 中完成。Vault 加密是否启用由 OMP 配置与操作系统决定。")))
             .child(self.accounts_settings(cx))
+            .child(self.runtime_update_card(cx))
     }
     fn models_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
@@ -1445,32 +1449,7 @@ impl Studio {
             Section::Mcp => self.mcp_settings(cx),
             Section::Skills => self.skills_settings(cx),
             Section::Runtime => self.runtime_settings(cx),
-            Section::About => col().child(
-                card()
-                    .child(title(format!("OMP Studio · {}", env!("CARGO_PKG_VERSION"))))
-                    .child(hint(format!(
-                        "Studio 会话和编辑备份存储于 {}；账号凭据由 OMP 管理。",
-                        home().display()
-                    )))
-                    .child(
-                        row()
-                            .child(btn(cx, "项目主页", I::GitHub, |_, _, cx| {
-                                cx.open_url("https://github.com/linzhelan/omp-studio-rust");
-                                Ok(())
-                            }))
-                            .child(btn(
-                                cx,
-                                "查看更新 / 下载",
-                                I::ExternalLink,
-                                |_, _, cx| {
-                                    cx.open_url(
-                                        "https://github.com/linzhelan/omp-studio-rust/releases",
-                                    );
-                                    Ok(())
-                                },
-                            )),
-                    ),
-            ),
+            Section::About => self.studio_update_view(cx),
         };
         let mut content = col().flex_1().min_w_0().gap_3();
         if state.busy {

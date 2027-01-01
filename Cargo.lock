@@ -3974,13 +3974,16 @@ dependencies = [
  "markup5ever_rcdom",
  "portable-pty",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "url",
  "uuid",
  "vt100",
+ "zed-reqwest",
 ]
 
 [[package]]
@@ -7753,6 +7756,7 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
