@@ -17,7 +17,7 @@ use transcript::{Pager, Position};
 pub struct TranscriptView {
     pub timeline: Pager,
     search: Pager,
-    search_query: String,
+    search_index: transcript::SearchIndex,
     search_scroll: ScrollHandle,
 }
 
@@ -96,6 +96,14 @@ impl Studio {
             true
         } else {
             false
+        }
+    }
+
+    /// Call after changing an already-recorded message's searchable role/text.
+    /// New appends are detected automatically; this updates only the suffix.
+    pub fn invalidate_transcript_search(&mut self, i: usize, j: usize) {
+        if let Some(view) = self.transcripts.get_mut(&i) {
+            view.search_index.invalidate_from(j);
         }
     }
 
@@ -674,6 +682,7 @@ impl Studio {
                                 s.store.sessions[i].messages[message_idx]
                                     .text
                                     .push_str(&format!("\n快照失败：{error:#}"));
+                                s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error));
                             s.dirty = true;
@@ -708,6 +717,7 @@ impl Studio {
                             let msg = &mut session.messages[message_idx];
                             msg.role = "你".into();
                             msg.snapshot = Some(snapshot);
+                            s.invalidate_transcript_search(i, message_idx);
                             if s.follow_transcript(i) {
                                 s.scroll.scroll_to_bottom();
                             }
@@ -723,6 +733,7 @@ impl Studio {
                                 let msg = &mut s.store.sessions[i].messages[message_idx];
                                 msg.role = "发送失败".into();
                                 msg.text.push_str(&format!("\n{error:#}"));
+                                s.invalidate_transcript_search(i, message_idx);
                             }
                             s.report(Err(error));
                         }
@@ -1864,50 +1875,56 @@ impl Studio {
         } else {
             String::new()
         };
-        // The normal path is O(PAGE_SIZE), not O(history length). Search still
-        // examines the complete history to preserve matches, but only mounts one
-        // bounded result page and retains a separate reading position.
+        // Normal rendering touches at most one page. Search indexes the full
+        // history once per query, then scans only new records or an edited suffix.
         let searching = !search_query.is_empty();
-        let matched: Vec<usize> = if searching {
-            session
-                .messages
-                .iter()
-                .enumerate()
-                .filter_map(|(j, m)| message_matches(m, &search_query).then_some(j))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let matching = if searching {
-            matched.len()
-        } else {
-            session.messages.len()
-        };
-        let (range, view_scroll, tail, following) = {
+        let (range, view_scroll, tail, following, matching, shown) = {
             let view = self.transcripts.entry(i).or_default();
-            if searching && view.search_query != search_query {
-                view.search_query = search_query.clone();
-                view.search.latest();
-                view.search_scroll = ScrollHandle::new();
-                view.search_scroll.scroll_to_bottom();
-            }
-            let (pager, handle) = if searching {
-                (&mut view.search, view.search_scroll.clone())
+            if searching {
+                if view.search_index.query() != search_query {
+                    view.search.latest();
+                    view.search_scroll = ScrollHandle::new();
+                    view.search_scroll.scroll_to_bottom();
+                }
+                let matches =
+                    view.search_index
+                        .refresh(&search_query, session.messages.len(), |j| {
+                            message_matches(&session.messages[j], &search_query)
+                        });
+                let matching = matches.len();
+                let handle = view.search_scroll.clone();
+                let range = view.search.range(matching, transcript_position(&handle));
+                let following = view.search.following();
+                if following && !transcript_position(&handle).at_bottom() {
+                    handle.scroll_to_bottom();
+                }
+                let shown = matches[range.clone()].to_vec();
+                (
+                    range,
+                    handle,
+                    view.search.is_tail(),
+                    following,
+                    matching,
+                    shown,
+                )
             } else {
-                (&mut view.timeline, self.scroll.clone())
-            };
-            let range = pager.range(matching, transcript_position(&handle));
-            let tail = pager.is_tail();
-            let following = pager.following();
-            if following && !transcript_position(&handle).at_bottom() {
-                handle.scroll_to_bottom();
+                let matching = session.messages.len();
+                let handle = self.scroll.clone();
+                let range = view.timeline.range(matching, transcript_position(&handle));
+                let following = view.timeline.following();
+                if following && !transcript_position(&handle).at_bottom() {
+                    handle.scroll_to_bottom();
+                }
+                let shown = range.clone().collect::<Vec<_>>();
+                (
+                    range,
+                    handle,
+                    view.timeline.is_tail(),
+                    following,
+                    matching,
+                    shown,
+                )
             }
-            (range, handle, tail, following)
-        };
-        let shown: Vec<usize> = if searching {
-            matched[range.clone()].to_vec()
-        } else {
-            range.clone().collect()
         };
         let show_live = !searching && tail;
         if self.chat_panel == Some(ChatPanel::Search) {
