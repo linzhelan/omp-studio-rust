@@ -9,6 +9,19 @@ struct Popout {
 }
 pub fn open(i: usize, cx: &mut C) -> Result<()> {
     let studio = cx.entity();
+    // Opening a window renders it synchronously. Wait until the main view's
+    // click handler releases its mutable borrow of Studio.
+    App::defer(cx, move |cx| {
+        if let Err(error) = open_window(i, studio.clone(), cx) {
+            studio.update(cx, |s, cx| {
+                s.report(Err(error));
+                cx.notify();
+            });
+        }
+    });
+    Ok(())
+}
+fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
     let bounds = Bounds::centered(None, size(px(640.), px(740.)), cx);
     cx.open_window(
         WindowOptions {
