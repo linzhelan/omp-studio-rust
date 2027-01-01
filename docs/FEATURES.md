@@ -63,4 +63,12 @@
 
 - `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline` 全部成功（Clippy 有建议警告）。
 - `cargo test --locked --offline`：33 通过、0 失败、1 个需要外部 Runtime 的测试默认忽略。随后启动独立的真实 OMP 19.9.2 和本地测试模型，单独执行 `rpc::tests::local_omp --ignored`：1 通过。
-- 原生桌面 Linux 链接/实机、Windows release 构建和安装尚未最终验收。
+- Linux 调试构建成功；Windows release 构建和安装尚未最终验收。
+
+### 原生桌面实机回归（Linux X11 + 软件 Vulkan）
+
+- 真实 GPUI 程序启动、打开隔离 Git 项目、创建对话、选择/显示本地模型、实际 AI 回复成功。通过启动的程序发现并修复重复 hover 样式的 panic；重跑原生桌面成功。
+- 打开文件/Git/终端/Agent/常规/模型/MCP/Skills 设置页。终端输入命令，实机取得 OMP_GUI_TERMINAL_OK。
+- 切换工具模式，真实 OMP 调用 write 新增 written.txt；聊天显示工具结果，快照准确识别新增 1 行，查看 Diff，用户确认恢复后删除该新增文件，磁盘已验证恢复备份存在。
+- [工作台](workbench.png)、[对话](chat.png)、[Diff](review.png)、[模型设置](models.png)、[终端](terminal.png) 均取自实际运行程序；不是设计图。
+- 仍未实测 Windows DPI/IME、真实商业模型、MCP 连接及 Skills 执行、多会话并行与完整更新流程。

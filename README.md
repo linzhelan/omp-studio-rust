@@ -2,7 +2,7 @@
 
 用中文操作的原生桌面编程工作台。界面使用 Rust 和 GPUI，AI 由 [oh-my-pi](https://github.com/can1357/oh-my-pi) 独立运行。参考 [OMP Studio](https://github.com/the-snowpear/omp-studio/tree/2cd5449)，沿用上游 MIT 许可。这是持续开发的原生重写预览版。当前进度和验证状态见 [功能完成表](docs/FEATURES.md) 与 [路线图](docs/ROADMAP.md)。
 
-![原有版本工作台实机截图（新版截图待实际运行后更新）](docs/workbench.png)
+![原生 GPUI 工作台实机截图（Linux 测试桌面）](docs/workbench.png)
 
 ## Windows 快速开始
 
@@ -24,7 +24,13 @@
 
 「设置 → 任务前代码快照」开启后，Git 项目在 AI 任务前后记录有界文本清单，包含受支持的已跟踪和未忽略文件。可审查新增、修改、删除和行级差异，按文件或批量恢复已审核状态，先比较当前内容并创建备份；发现并行任务或用户改动冲突则拒绝自动恢复。快照排除敏感凭证、二进制和大于 2 MB 的文件，5000 文件、32 MB 文本限制，并设存储清理边界。外部编辑无法可靠判定来源，建议恢复前确认 Diff。
 
-![原有版本对话页实机截图，使用本地测试模型](docs/chat.png)
+![原生 GPUI 对话页实机截图，官方 OMP 与本地测试模型](docs/chat.png)
+
+![本轮新增文件的真实 Diff，恢复前已确认](docs/review.png)
+
+![原生模型服务商设置](docs/models.png)
+
+![终端真实命令输出](docs/terminal.png)
 
 ## 当前边界
 
