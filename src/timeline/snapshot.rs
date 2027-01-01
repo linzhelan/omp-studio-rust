@@ -84,11 +84,58 @@ impl State {
 fn valid(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| match c {
         Component::Normal(s) => s.to_str().is_some_and(|s| {
-            !s.eq_ignore_ascii_case(".git") && !s.contains(':') && !s.contains('\\')
+            let lower = s.to_ascii_lowercase();
+            // Reject components that can alias a different filesystem path
+            // through Windows trailing dots/spaces, device or short names.
+            let unaliased = s.trim_end_matches(['.', ' ']) == s
+                && lower != ".git"
+                && !lower.trim_start_matches('.').strip_prefix("git~").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let basename = lower.split('.').next().unwrap_or("");
+            let reserved = cfg!(windows) && (matches!(basename, "con" | "prn" | "aux" | "nul")
+                || basename.strip_prefix("com").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+                || basename.strip_prefix("lpt").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")));
+            unaliased && !reserved && !s.contains(':') && !s.contains('\\')
         }),
         _ => false,
     })
 }
+
+// Names of commonly credential-bearing local configuration and private key
+// files are excluded even when explicitly tracked. Samples and docs/code named
+// auth are not blanket-excluded. This is defense in depth, not secret detection.
+fn sensitive(path: &Path) -> bool {
+    let components: Vec<_> = path.components().filter_map(|c| match c {
+        Component::Normal(s) => s.to_str().map(str::to_ascii_lowercase),
+        _ => None,
+    }).collect();
+    let Some(name) = components.last().map(String::as_str) else { return false; };
+    if components.iter().any(|p| matches!(p.as_str(), ".ssh" | ".aws" | ".gnupg" | ".credentials" | ".secrets" | ".tokens")) {
+        return true;
+    }
+    if name == ".env" || name.starts_with(".env.") {
+        return ![".example", ".sample", ".template"].iter().any(|suffix| name.ends_with(*suffix));
+    }
+    if matches!(name, ".npmrc" | ".pypirc" | ".netrc" | ".git-credentials" |
+        ".auth" | ".credentials" | ".token" | "auth" | "credentials" |
+        "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa" |
+        "application_default_credentials.json" | "service-account.json" |
+        "serviceaccountkey.json" | "auth_tokens.json" | "access_tokens.json") {
+        return true;
+    }
+    let extension = name.rsplit_once('.').map(|(stem, ext)| (stem, ext));
+    if let Some((stem, ext)) = extension {
+        if matches!(ext, "pem" | "key" | "pfx" | "p12") { return true; }
+        if matches!(stem, "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa") && ext != "pub" { return true; }
+        if matches!(stem, "auth" | "credentials" | "credential" | "tokens" |
+            "token" | "secrets" | "secret" | "auth_token" | "access_token" | "refresh_token")
+            && matches!(ext, "json" | "yaml" | "yml" | "toml" | "ini" | "txt" | "xml" | "cfg") {
+            return true;
+        }
+    }
+    name == "config.json" && components.iter().any(|p| p == ".docker")
+}
+const SENSITIVE_REASON: &str = "可能含凭据的路径，不记录文本";
+
 fn is_link(meta: &Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
     #[cfg(windows)] {
@@ -118,7 +165,12 @@ fn checked_target(root: &Path, relative: &Path) -> Result<PathBuf> {
                 ensure!(!is_link(&meta), "路径包含符号链接或重解析点：{}", relative.display());
                 ensure!(cursor == full || meta.is_dir(),
                         "父路径不是普通目录：{}", relative.display());
-                ensure!(cursor.canonicalize()?.starts_with(root), "路径已离开项目");
+                let canonical = cursor.canonicalize()?;
+                ensure!(canonical.starts_with(root), "路径已离开项目");
+                #[cfg(windows)]
+                ensure!(canonical.to_string_lossy().to_lowercase() == cursor.to_string_lossy().to_lowercase(),
+                        "Windows 路径短名称或别名不安全");
+                ensure!(!sensitive(canonical.strip_prefix(root)?), "{SENSITIVE_REASON}");
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(e.into()),
@@ -128,6 +180,7 @@ fn checked_target(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 fn read_state(root: &Path, path: &Path) -> Result<State> {
+    ensure!(!sensitive(path), "{SENSITIVE_REASON}");
     let full = checked_target(root, path)?;
     let meta = match fs::symlink_metadata(&full) {
         Ok(meta) => meta,
@@ -136,12 +189,16 @@ fn read_state(root: &Path, path: &Path) -> Result<State> {
     };
     ensure!(!is_link(&meta) && meta.is_file(), "不是普通文件");
     ensure!(meta.len() <= MAX_TEXT, "文件超过 2 MB");
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(meta.permissions().mode() & 0o7000 == 0, "文件具有特殊权限，不读取或恢复");
+    }
     let mut bytes = Vec::new();
     File::open(&full)?.take(MAX_TEXT + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_TEXT, "读取时文件超出限制");
     checked_target(root, path)?;
     let after = fs::symlink_metadata(&full)?;
-    ensure!(!is_link(&after) && after.is_file() && meta.len() == after.len()
+    ensure!(!is_link(&after) && after.is_file() && meta.len() == after.len() && meta.len() == bytes.len() as u64
         && meta.modified().ok() == after.modified().ok() && Mode::from_meta(&meta) == Mode::from_meta(&after),
         "文件在读取过程中发生变化");
     let contents = String::from_utf8(bytes).context("不是 UTF-8 文本")?;
@@ -163,14 +220,15 @@ struct Manifest {
 }
 impl Manifest {
     fn state(&self, path: &Path) -> State {
+        if sensitive(path) { return State::unknown(SENSITIVE_REASON); }
         if let Some(state) = self.entries.get(path) { return state.clone(); }
         let aliases_existing = self.entries.keys().any(|p| p != path &&
-            p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+            p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase());
         let unknown_ancestor = path.ancestors().skip(1).any(|p| {
             matches!(self.entries.get(p), Some(State::Unknown { .. }))
         });
         if !self.new_paths_known || aliases_existing || unknown_ancestor ||
-            self.ignored.iter().any(|p| path.ancestors().any(|a| a.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))) {
+            self.ignored.iter().any(|p| path.ancestors().any(|a| a.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase())) {
             State::unknown("此前未纳入快照范围，无法确认原本不存在")
         } else {
             State::Missing
@@ -331,7 +389,8 @@ impl Snapshot {
         Ok(id)
     }
     pub fn load(root: &Path, dir: &Path, id: &str) -> Result<Self> {
-        let (final_path, pending) = snapshot_paths(dir, id)?;
+        let dir = store_dir(dir)?;
+        let (final_path, pending) = snapshot_paths(&dir, id)?;
         let mut snap = read_snapshot(if regular(&final_path)? { &final_path } else { &pending })?;
         ensure!(snap.project == root.canonicalize()?, "快照不属于当前项目");
         if snap.version == 0 {
@@ -345,6 +404,15 @@ impl Snapshot {
             snap.invalid_reason = Some("旧快照没有任务结束时的记录，只能比较/复制".into());
         } else {
             ensure!(snap.version == 1, "不支持的快照版本");
+        }
+        // Older snapshots may already contain sensitive text. Never expose it
+        // in review/copy/recovery through the new UI (old on-disk files still
+        // require explicit cleanup or will age out under the retention cap).
+        for manifest in std::iter::once(&mut snap.before).chain(snap.after.iter_mut()) {
+            for (path, state) in &mut manifest.entries {
+                if sensitive(path) { *state = State::unknown(SENSITIVE_REASON); }
+                if !valid(path) { *state = State::unknown("不安全的历史路径"); }
+            }
         }
         ensure!(snap.before.entries.len() <= MAX_ENTRIES &&
             snap.after.as_ref().is_none_or(|a| a.entries.len() <= MAX_ENTRIES),
@@ -615,7 +683,7 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
     let mut seen = BTreeSet::new();
     let mut changes = vec![];
     for path in paths {
-        ensure!(valid(path) && seen.insert(path.to_string_lossy().to_lowercase()),
+        ensure!(valid(path) && !sensitive(path) && seen.insert(path.to_string_lossy().to_lowercase()),
             "恢复列表含重复或不安全路径");
         let change = data.changes.iter().find(|c| &c.path == path).context("未记录的文件")?;
         ensure!(change.before.restorable() && change.after.restorable(),
@@ -727,6 +795,53 @@ mod tests {
         assert_eq!(c.current, Current::ReadOnly);
         assert!(recover(&review, &[c.path.clone()], &temp.path().join("backup")).is_err());
         assert_eq!(fs::read_to_string(root.join("private/user")).unwrap(), "secret");
+    }
+    #[test]
+    fn credential_paths_are_not_stored_or_reviewed() {
+        let (_temp, root, store) = repo();
+        let private = [".env", ".env.local", ".npmrc", ".pypirc", ".ssh/id_ed25519",
+            "keys/private.pem", "auth.json", "credentials.toml", ".docker/config.json"];
+        for path in private {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, "SECRET_SNAPSHOT_DO_NOT_STORE").unwrap();
+        }
+        for path in [".env.example", ".env.production.sample", "src/auth.rs", "docs/auth.md"] {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, "public text").unwrap();
+        }
+        crate::workspace::git(&root, &["add", "."]).unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        let (_, pending) = snapshot_paths(&store, &id).unwrap();
+        assert!(!fs::read_to_string(&pending).unwrap().contains("SECRET_SNAPSHOT_DO_NOT_STORE"));
+        let snap = Snapshot::load(&root, &store, &id).unwrap();
+        for path in private {
+            assert!(matches!(snap.before.state(Path::new(path)), State::Unknown { .. }));
+        }
+        for path in [".env.example", ".env.production.sample", "src/auth.rs", "docs/auth.md"] {
+            assert_eq!(snap.before.state(Path::new(path)).text(), Some("public text"));
+        }
+        fs::write(root.join(".env"), "SECRET_SNAPSHOT_DO_NOT_STORE_CHANGED").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let (final_path, _) = snapshot_paths(&store, &id).unwrap();
+        assert!(!fs::read_to_string(final_path).unwrap().contains("SECRET_SNAPSHOT_DO_NOT_STORE"));
+        assert!(ReviewData::load(&root, &store, &id).unwrap().changes.iter().all(|c| c.path != Path::new(".env")));
+
+        // Existing v0 disk records are redacted when read by the new review UI.
+        let legacy_id = Uuid::new_v4().to_string();
+        fs::write(store.join(&legacy_id), serde_json::to_vec(&serde_json::json!({
+            "project": root, "entries": [[".env", "old secret"]]
+        })).unwrap()).unwrap();
+        let legacy = Snapshot::load(&root, &store, &legacy_id).unwrap();
+        assert!(matches!(legacy.before.state(Path::new(".env")), State::Unknown { .. }));
+        assert!(!valid(Path::new(".git/objects/file")));
+        assert!(!valid(Path::new(".git./objects/file")));
+        assert!(!valid(Path::new("../file")));
+        assert!(!valid(Path::new("GIT~2/objects")));
+        let mut manifest = Manifest { new_paths_known: true, ..Manifest::default() };
+        manifest.entries.insert(PathBuf::from("File"), State::Missing);
+        assert!(matches!(manifest.state(Path::new("file")), State::Unknown { .. }));
     }
     #[cfg(unix)]
     #[test]
