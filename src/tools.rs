@@ -795,13 +795,23 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .gap_4()
-            .when(self.snapshot.as_ref().is_some_and(|r| r.project == self.project), |d| {
-                // Returning to the review leaves the current editor/draft in
-                // place. Recovery still requires the normal unsaved-draft check.
-                d.child(row().flex_wrap()
-                    .child(btn(cx, "返回代码审查", I::ArrowLeft, |s, w, cx| s.go(Timeline, w, cx)))
-                    .child(hint("保留当前编辑草稿")))
-            })
+            .when(
+                self.snapshot
+                    .as_ref()
+                    .is_some_and(|r| r.project == self.project),
+                |d| {
+                    // Returning to the review leaves the current editor/draft in
+                    // place. Recovery still requires the normal unsaved-draft check.
+                    d.child(
+                        row()
+                            .flex_wrap()
+                            .child(btn(cx, "返回代码审查", I::ArrowLeft, |s, w, cx| {
+                                s.go(Timeline, w, cx)
+                            }))
+                            .child(hint("保留当前编辑草稿")),
+                    )
+                },
+            )
             .child(
                 row()
                     .child(

@@ -885,7 +885,12 @@ pub fn patch(change: &Change) -> Result<String> {
     let raw = String::from_utf8(raw)?;
     // Display paths cannot inject hunk markers, even if a Unix filename contains
     // tabs or newlines. Git compared synthetic safe filenames above.
-    let path: String = change.path.to_string_lossy().chars().flat_map(char::escape_debug).collect();
+    let path: String = change
+        .path
+        .to_string_lossy()
+        .chars()
+        .flat_map(char::escape_debug)
+        .collect();
     let mut result = format!(
         "--- {}\n+++ {}\n",
         if matches!(change.before, State::Missing) {
@@ -901,7 +906,10 @@ pub fn patch(change: &Change) -> Result<String> {
     );
     // Retain CR characters in CRLF source lines and show a bounded prefix of
     // an unusually long line. Recovery always uses the full immutable snapshot.
-    let mut lines = raw.split_terminator('\n').skip_while(|line| !line.starts_with("@@")).peekable();
+    let mut lines = raw
+        .split_terminator('\n')
+        .skip_while(|line| !line.starts_with("@@"))
+        .peekable();
     let has_hunks = lines.peek().is_some();
     for line in lines.by_ref().take(PATCH_LINES) {
         let remaining = PATCH_BYTES.saturating_sub(result.len() + 1);

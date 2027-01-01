@@ -60,7 +60,12 @@ impl Range {
         let number = self.next;
         self.next = self.next.checked_add(1).ok_or("差异行号过大")?;
         self.left -= 1;
-        Ok(CodeLine { number, text: text.to_owned(), mark, no_newline: false })
+        Ok(CodeLine {
+            number,
+            text: text.to_owned(),
+            mark,
+            no_newline: false,
+        })
     }
 }
 
@@ -103,7 +108,10 @@ fn flush_block(
     // replacement lines. Pair the ordered removed/added rows in that block;
     // unmatched lines are represented by genuinely empty cells.
     while !old.is_empty() || !new.is_empty() {
-        rows.push(DiffRow::Pair { old: old.pop_front(), new: new.pop_front() });
+        rows.push(DiffRow::Pair {
+            old: old.pop_front(),
+            new: new.pop_front(),
+        });
     }
 }
 
@@ -136,7 +144,10 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
                 flush_block(&mut rows, &mut removed, &mut added);
                 let old = cursor.old.take(content, Mark::Context)?;
                 let new = cursor.new.take(content, Mark::Context)?;
-                rows.push(DiffRow::Pair { old: Some(old), new: Some(new) });
+                rows.push(DiffRow::Pair {
+                    old: Some(old),
+                    new: Some(new),
+                });
                 last = Last::Context;
             } else if let Some(content) = line.strip_prefix('-') {
                 // A new removal after an addition belongs to a new changed block
@@ -163,8 +174,12 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
                         let Some(DiffRow::Pair { old, new }) = rows.last_mut() else {
                             return Err("无对应的上下文行");
                         };
-                        if let Some(old) = old { old.no_newline = true; }
-                        if let Some(new) = new { new.no_newline = true; }
+                        if let Some(old) = old {
+                            old.no_newline = true;
+                        }
+                        if let Some(new) = new {
+                            new.no_newline = true;
+                        }
                     }
                     Last::None => return Err("无对应的文件行"),
                 }
@@ -201,11 +216,17 @@ fn first_new_line(rows: &[DiffRow]) -> Option<usize> {
                 return new.as_ref().map(|l| l.number);
             }
             if old.as_ref().is_some_and(|l| l.mark == Mark::Removed) {
-                return new.as_ref().map(|l| l.number)
-                    .or_else(|| rows[i + 1..].iter().find_map(|r| match r {
-                        DiffRow::Pair { new: Some(line), .. } => Some(line.number),
-                        _ => None,
-                    }))
+                return new
+                    .as_ref()
+                    .map(|l| l.number)
+                    .or_else(|| {
+                        rows[i + 1..].iter().find_map(|r| match r {
+                            DiffRow::Pair {
+                                new: Some(line), ..
+                            } => Some(line.number),
+                            _ => None,
+                        })
+                    })
                     .or(previous);
             }
             if let Some(new) = new {
@@ -222,7 +243,12 @@ impl DiffPreview {
             Ok(rows) => {
                 let first_new_line = first_new_line(&rows);
                 let aligned = rows.iter().any(|r| matches!(r, DiffRow::Pair { .. }));
-                Self { unified, rows, aligned, first_new_line }
+                Self {
+                    unified,
+                    rows,
+                    aligned,
+                    first_new_line,
+                }
             }
             Err(reason) => Self {
                 unified,
@@ -258,13 +284,21 @@ mod tests {
     use super::*;
 
     fn pairs(view: &DiffPreview) -> Vec<(Option<&CodeLine>, Option<&CodeLine>)> {
-        view.rows.iter().filter_map(|row| match row {
-            DiffRow::Pair { old, new } => Some((old.as_ref(), new.as_ref())),
-            _ => None,
-        }).collect()
+        view.rows
+            .iter()
+            .filter_map(|row| match row {
+                DiffRow::Pair { old, new } => Some((old.as_ref(), new.as_ref())),
+                _ => None,
+            })
+            .collect()
     }
-    fn numbers(pairs: &[(Option<&CodeLine>, Option<&CodeLine>)]) -> Vec<(Option<usize>, Option<usize>)> {
-        pairs.iter().map(|(old, new)| (old.map(|l| l.number), new.map(|l| l.number))).collect()
+    fn numbers(
+        pairs: &[(Option<&CodeLine>, Option<&CodeLine>)],
+    ) -> Vec<(Option<usize>, Option<usize>)> {
+        pairs
+            .iter()
+            .map(|(old, new)| (old.map(|l| l.number), new.map(|l| l.number)))
+            .collect()
     }
 
     #[test]
@@ -274,10 +308,16 @@ mod tests {
         );
         assert!(view.aligned);
         let result = pairs(&view);
-        assert_eq!(numbers(&result), vec![
-            (Some(10), Some(20)), (Some(11), Some(21)), (Some(12), Some(22)),
-            (None, Some(23)), (Some(13), Some(24)),
-        ]);
+        assert_eq!(
+            numbers(&result),
+            vec![
+                (Some(10), Some(20)),
+                (Some(11), Some(21)),
+                (Some(12), Some(22)),
+                (None, Some(23)),
+                (Some(13), Some(24)),
+            ]
+        );
         assert_eq!(result[1].0.unwrap().text, "old one");
         assert_eq!(result[1].1.unwrap().text, "new one");
         assert_eq!(result[3].1.unwrap().mark, Mark::Added);
@@ -290,10 +330,17 @@ mod tests {
             "--- a/example\n+++ b/example\n@@ -1,2 +1,3 @@\n first\n+insert\n second\n@@ -12,3 +13,2 @@\n left\n-delete\n right\n".into()
         );
         let result = pairs(&view);
-        assert_eq!(numbers(&result), vec![
-            (Some(1), Some(1)), (None, Some(2)), (Some(2), Some(3)),
-            (Some(12), Some(13)), (Some(13), None), (Some(14), Some(14)),
-        ]);
+        assert_eq!(
+            numbers(&result),
+            vec![
+                (Some(1), Some(1)),
+                (None, Some(2)),
+                (Some(2), Some(3)),
+                (Some(12), Some(13)),
+                (Some(13), None),
+                (Some(14), Some(14)),
+            ]
+        );
         assert_eq!(view.first_new_line, Some(2));
     }
 
@@ -303,24 +350,26 @@ mod tests {
             "--- /dev/null\n+++ b/file\n@@ -0,0 +1,2 @@\n+first\n+last\n\\ No newline at end of file\n".into()
         );
         let result = pairs(&added);
-        assert_eq!(numbers(&result), vec![(None,Some(1)), (None,Some(2))]);
+        assert_eq!(numbers(&result), vec![(None, Some(1)), (None, Some(2))]);
         assert!(result[1].1.unwrap().no_newline);
         let deleted = DiffPreview::new(
             "--- a/file\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-first\n-last\n\\ No newline at end of file\n".into()
         );
         let result = pairs(&deleted);
-        assert_eq!(numbers(&result), vec![(Some(1),None), (Some(2),None)]);
+        assert_eq!(numbers(&result), vec![(Some(1), None), (Some(2), None)]);
         assert!(result[1].0.unwrap().no_newline);
         assert_eq!(deleted.first_new_line, None);
     }
 
     #[test]
     fn blank_lines_and_content_that_looks_like_headers() {
-        let view = DiffPreview::new(
-            "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n \n---\n+++\n end\n".into()
-        );
+        let view =
+            DiffPreview::new("--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n \n---\n+++\n end\n".into());
         let result = pairs(&view);
-        assert_eq!(numbers(&result), vec![(Some(1),Some(1)), (Some(2),Some(2)), (Some(3),Some(3))]);
+        assert_eq!(
+            numbers(&result),
+            vec![(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+        );
         assert_eq!(result[0].0.unwrap().text, "");
         assert_eq!(result[1].0.unwrap().text, "--");
         assert_eq!(result[1].1.unwrap().text, "++");
@@ -332,7 +381,10 @@ mod tests {
             "--- a/file\n+++ b/file\n@@ -1,5 +1,5 @@\n old\n-old\n… 差异显示已截短，恢复仍使用完整快照。\n".into()
         );
         assert!(view.aligned);
-        assert_eq!(numbers(&pairs(&view)), vec![(Some(1),Some(1)),(Some(2),None)]);
+        assert_eq!(
+            numbers(&pairs(&view)),
+            vec![(Some(1), Some(1)), (Some(2), None)]
+        );
         assert!(matches!(view.rows.last(), Some(DiffRow::Notice(_))));
         assert!(visible_cell(&"中".repeat(1000)).chars().count() <= MAX_CELL_CHARS + 2);
         assert_eq!(visible_cell("x\r\t"), "x␍⇥   ");
@@ -340,30 +392,66 @@ mod tests {
 
     #[test]
     fn parses_real_git_diff_with_crlf_and_insertions() {
-        let unique = format!("omp-diff-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let unique = format!(
+            "omp-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir(&dir).unwrap();
         struct Temp(std::path::PathBuf);
         impl Drop for Temp {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let dir = Temp(dir);
         std::fs::write(dir.0.join("old"), b"head\r\nold\r\ntail\r\n").unwrap();
         std::fs::write(dir.0.join("new"), b"head\r\nnew\r\ninsert\r\ntail\r\n").unwrap();
-        let output = std::process::Command::new("git").current_dir(&dir.0)
-            .args(["--no-pager", "-c", "color.ui=false", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "diff", "--no-index",
-                "--no-ext-diff", "--no-textconv", "--text", "--unified=3", "--", "old", "new"])
-            .output().unwrap();
+        let output = std::process::Command::new("git")
+            .current_dir(&dir.0)
+            .args([
+                "--no-pager",
+                "-c",
+                "color.ui=false",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "diff",
+                "--no-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--text",
+                "--unified=3",
+                "--",
+                "old",
+                "new",
+            ])
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1));
         let raw = String::from_utf8(output.stdout).unwrap();
-        let hunks = raw.split_terminator('\n').skip_while(|line| !line.starts_with("@@"))
-            .collect::<Vec<_>>().join("\n");
+        let hunks = raw
+            .split_terminator('\n')
+            .skip_while(|line| !line.starts_with("@@"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let view = DiffPreview::new(format!("--- a/file\n+++ b/file\n{hunks}\n"));
         assert!(view.aligned);
         let result = pairs(&view);
-        assert_eq!(numbers(&result), vec![(Some(1),Some(1)), (Some(2),Some(2)),
-            (None,Some(3)), (Some(3),Some(4))]);
+        assert_eq!(
+            numbers(&result),
+            vec![
+                (Some(1), Some(1)),
+                (Some(2), Some(2)),
+                (None, Some(3)),
+                (Some(3), Some(4))
+            ]
+        );
         assert_eq!(result[1].0.unwrap().text, "old\r");
         assert_eq!(result[2].1.unwrap().text, "insert\r");
         assert_eq!(view.first_new_line, Some(2));

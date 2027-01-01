@@ -1,11 +1,11 @@
 // Native GPUI task-change review, with explicit confirmation for verified
 // single-file and batch recovery. The engine is independent of the UI.
-mod snapshot;
 mod diff;
+mod snapshot;
 use super::*;
+use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
 pub use snapshot::Snapshot;
 use snapshot::{Change, Current, ReviewData, State};
-use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use uuid::Uuid;
@@ -26,9 +26,18 @@ impl ChangeFilter {
     fn matches(self, change: &Change) -> bool {
         match self {
             Self::All => true,
-            Self::Added => matches!((&change.before, &change.after), (State::Missing, State::Text { .. })),
-            Self::Modified => matches!((&change.before, &change.after), (State::Text { .. }, State::Text { .. })),
-            Self::Removed => matches!((&change.before, &change.after), (State::Text { .. }, State::Missing)),
+            Self::Added => matches!(
+                (&change.before, &change.after),
+                (State::Missing, State::Text { .. })
+            ),
+            Self::Modified => matches!(
+                (&change.before, &change.after),
+                (State::Text { .. }, State::Text { .. })
+            ),
+            Self::Removed => matches!(
+                (&change.before, &change.after),
+                (State::Text { .. }, State::Missing)
+            ),
             Self::Other => !change.before.restorable() || !change.after.restorable(),
         }
     }
@@ -42,39 +51,124 @@ fn diff_cell(line: Option<&CodeLine>, left: bool, wrap: bool) -> Div {
                 Mark::Added => ("+", GREEN, 0xeaf8ee, 0xd3f4df),
                 Mark::Context => (" ", INK, 0xffffff, GRAY),
             };
-            (line.number.to_string(), sign, visible_cell(&line.text), line.no_newline, fg, bg, gutter)
+            (
+                line.number.to_string(),
+                sign,
+                visible_cell(&line.text),
+                line.no_newline,
+                fg,
+                bg,
+                gutter,
+            )
         }
-        None => (String::new(), " ", String::new(), false, DIM, 0xf7f8fa, 0xf0f2f5),
+        None => (
+            String::new(),
+            " ",
+            String::new(),
+            false,
+            DIM,
+            0xf7f8fa,
+            0xf0f2f5,
+        ),
     };
-    row().gap_0().items_start().flex_1().min_w_0().min_h(px(23.)).bg(rgb(bg))
+    row()
+        .gap_0()
+        .items_start()
+        .flex_1()
+        .min_w_0()
+        .min_h(px(23.))
+        .bg(rgb(bg))
         .when(left, |d| d.border_r_1().border_color(rgb(LINE)))
-        .child(mono(number).text_size(px(11.)).text_right().w(px(45.)).h_full()
-            .flex_shrink_0().pr_2().bg(rgb(gutter)).text_color(rgb(DIM)))
-        .child(mono(sign).w(px(16.)).flex_shrink_0().text_center().text_color(rgb(fg)))
-        .child(mono(content).min_w_0().flex_1().pr_2().text_color(rgb(fg))
-            .when(wrap, |d| d.whitespace_normal().line_clamp(8))
-            .when(!wrap, |d| d.truncate()))
-        .when(no_newline, |d| d.child(hint("无换行").text_size(px(10.)).pr_1().flex_shrink_0()))
+        .child(
+            mono(number)
+                .text_size(px(11.))
+                .text_right()
+                .w(px(45.))
+                .h_full()
+                .flex_shrink_0()
+                .pr_2()
+                .bg(rgb(gutter))
+                .text_color(rgb(DIM)),
+        )
+        .child(
+            mono(sign)
+                .w(px(16.))
+                .flex_shrink_0()
+                .text_center()
+                .text_color(rgb(fg)),
+        )
+        .child(
+            mono(content)
+                .min_w_0()
+                .flex_1()
+                .pr_2()
+                .text_color(rgb(fg))
+                .when(wrap, |d| d.whitespace_normal().line_clamp(8))
+                .when(!wrap, |d| d.truncate()),
+        )
+        .when(no_newline, |d| {
+            d.child(hint("无换行").text_size(px(10.)).pr_1().flex_shrink_0())
+        })
 }
 
 fn split_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
     let mut panel = col().gap_0().min_w_0().border_1().border_color(rgb(LINE));
-    panel = panel.child(row().gap_0().bg(rgb(GRAY))
-        .child(title("旧 · 任务开始前").text_size(px(13.)).flex_1().min_w_0()
-            .px_3().py_2().border_r_1().border_color(rgb(LINE)))
-        .child(title("新 · 对照版本").text_size(px(13.)).flex_1().min_w_0().px_3().py_2()));
+    panel = panel.child(
+        row()
+            .gap_0()
+            .bg(rgb(GRAY))
+            .child(
+                title("旧 · 任务开始前")
+                    .text_size(px(13.))
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .border_r_1()
+                    .border_color(rgb(LINE)),
+            )
+            .child(
+                title("新 · 对照版本")
+                    .text_size(px(13.))
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_2(),
+            ),
+    );
     let start = page * DIFF_PAGE_SIZE;
     if start > 0 && !matches!(preview.rows.get(start), Some(DiffRow::Hunk(_))) {
-        if let Some(DiffRow::Hunk(header)) = preview.rows[..start].iter().rev().find(|r| matches!(r, DiffRow::Hunk(_))) {
-            panel = panel.child(mono(format!("续 {header}")).px_2().py_1().bg(rgb(TINT)).text_color(rgb(BLUE)).truncate());
+        if let Some(DiffRow::Hunk(header)) = preview.rows[..start]
+            .iter()
+            .rev()
+            .find(|r| matches!(r, DiffRow::Hunk(_)))
+        {
+            panel = panel.child(
+                mono(format!("续 {header}"))
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(TINT))
+                    .text_color(rgb(BLUE))
+                    .truncate(),
+            );
         }
     }
     for line in preview.rows.iter().skip(start).take(DIFF_PAGE_SIZE) {
         panel = panel.child(match line {
-            DiffRow::Hunk(header) => mono(header).px_2().py_1().bg(rgb(TINT)).text_color(rgb(BLUE)).truncate(),
+            DiffRow::Hunk(header) => mono(header)
+                .px_2()
+                .py_1()
+                .bg(rgb(TINT))
+                .text_color(rgb(BLUE))
+                .truncate(),
             DiffRow::Notice(note) => hint(note).px_2().py_2().bg(rgb(GRAY)),
-            DiffRow::Pair { old, new } => row().gap_0().min_w_0()
-                .map(|mut d| { d.style().align_items = Some(AlignItems::Stretch); d })
+            DiffRow::Pair { old, new } => row()
+                .gap_0()
+                .min_w_0()
+                .map(|mut d| {
+                    d.style().align_items = Some(AlignItems::Stretch);
+                    d
+                })
                 .child(diff_cell(old.as_ref(), true, wrap))
                 .child(diff_cell(new.as_ref(), false, wrap)),
         });
@@ -83,18 +177,33 @@ fn split_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
 }
 
 fn unified_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
-    col().gap_0().min_w_0().border_1().border_color(rgb(LINE))
-        .children(preview.unified.split_terminator('\n').skip(page * DIFF_PAGE_SIZE).take(DIFF_PAGE_SIZE).map(|line| {
-            let (fg, bg) = match line.chars().next() {
-                Some('+') => (GREEN, 0xeaf8ee),
-                Some('-') => (RED, 0xffeff0),
-                Some('@') => (BLUE, TINT),
-                _ => (INK, 0xffffff),
-            };
-            mono(visible_cell(line)).px_2().min_w_0().bg(rgb(bg)).text_color(rgb(fg))
-                .when(wrap, |d| d.whitespace_normal().line_clamp(8))
-                .when(!wrap, |d| d.truncate())
-        }))
+    col()
+        .gap_0()
+        .min_w_0()
+        .border_1()
+        .border_color(rgb(LINE))
+        .children(
+            preview
+                .unified
+                .split_terminator('\n')
+                .skip(page * DIFF_PAGE_SIZE)
+                .take(DIFF_PAGE_SIZE)
+                .map(|line| {
+                    let (fg, bg) = match line.chars().next() {
+                        Some('+') => (GREEN, 0xeaf8ee),
+                        Some('-') => (RED, 0xffeff0),
+                        Some('@') => (BLUE, TINT),
+                        _ => (INK, 0xffffff),
+                    };
+                    mono(visible_cell(line))
+                        .px_2()
+                        .min_w_0()
+                        .bg(rgb(bg))
+                        .text_color(rgb(fg))
+                        .when(wrap, |d| d.whitespace_normal().line_clamp(8))
+                        .when(!wrap, |d| d.truncate())
+                }),
+        )
 }
 
 pub struct Review {
@@ -231,12 +340,16 @@ impl Studio {
         review.patch_error = None;
         review.diff_page = 0;
         self.job(
-            move || Ok(catch_unwind(AssertUnwindSafe(|| {
-                snapshot::patch(&change).map(DiffPreview::new)
-            })).unwrap_or_else(|_| Err(anyhow::anyhow!("差异生成任务异常终止")))),
+            move || {
+                Ok(catch_unwind(AssertUnwindSafe(|| {
+                    snapshot::patch(&change).map(DiffPreview::new)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("差异生成任务异常终止"))))
+            },
             move |s, result| {
                 if let Some(review) = s.snapshot.as_mut() {
-                    if review.request == request && review.patch_path.as_ref() == Some(&path)
+                    if review.request == request
+                        && review.patch_path.as_ref() == Some(&path)
                         && review.patch_request == Some(patch_request)
                     {
                         match result {
@@ -254,12 +367,24 @@ impl Studio {
         ensure!(!self.project_io_busy(&self.project), "等待项目后台操作完成");
         let review = self.snapshot.as_ref().context("没有快照")?;
         ensure!(review.project == self.project, "项目已切换");
-        let change = review.changes.iter().find(|c| c.path == path).context("找不到关联文件")?;
-        ensure!(change.before.text().is_some() || change.after.text().is_some(),
-            "此文件没有可浏览的文本记录");
+        let change = review
+            .changes
+            .iter()
+            .find(|c| c.path == path)
+            .context("找不到关联文件")?;
+        ensure!(
+            change.before.text().is_some() || change.after.text().is_some(),
+            "此文件没有可浏览的文本记录"
+        );
         let line = if review.patch_path.as_deref() == Some(path) {
-            review.patch.as_ref().and_then(|p| p.first_new_line).unwrap_or(0)
-        } else { 0 };
+            review
+                .patch
+                .as_ref()
+                .and_then(|p| p.first_new_line)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         // The existing editor performs unsaved-draft, project confinement, and
         // symlink checks before replacing the editor state. The actual current
         // disk file is opened, not historical text; its line may have moved.
@@ -268,57 +393,106 @@ impl Studio {
     }
 
     fn snapshot_origin(&self, id: &str) -> Option<(usize, usize)> {
-        self.store.sessions.iter().enumerate()
+        self.store
+            .sessions
+            .iter()
+            .enumerate()
             .filter(|(_, s)| !s.deleted && s.project == self.project)
-            .find_map(|(i, s)| s.messages.iter().position(|m| m.snapshot.as_deref() == Some(id))
-                .map(|j| (i, j)))
+            .find_map(|(i, s)| {
+                s.messages
+                    .iter()
+                    .position(|m| m.snapshot.as_deref() == Some(id))
+                    .map(|j| (i, j))
+            })
     }
 
     fn turn_selector(&self, review: &Review, cx: &C) -> Div {
         let source = self.snapshot_origin(&review.id);
         let active_session = source.map(|(i, _)| i).or(self.session);
-        let mut panel = card().p_3().gap_2()
-            .child(row().flex_wrap()
-                .child(group()
-                    .child(tab(cx, "本会话轮次", !review.all_sessions, |s, _, _| {
-                        s.snapshot.as_mut().context("没有快照")?.all_sessions = false;
-                        Ok(())
-                    }))
-                    .child(tab(cx, "项目内会话", review.all_sessions, |s, _, _| {
-                        s.snapshot.as_mut().context("没有快照")?.all_sessions = true;
-                        Ok(())
-                    })))
+        let mut panel = card().p_3().gap_2().child(
+            row()
+                .flex_wrap()
+                .child(
+                    group()
+                        .child(tab(
+                            cx,
+                            "本会话轮次",
+                            !review.all_sessions,
+                            |s, _, _| {
+                                s.snapshot.as_mut().context("没有快照")?.all_sessions = false;
+                                Ok(())
+                            },
+                        ))
+                        .child(tab(
+                            cx,
+                            "项目内会话",
+                            review.all_sessions,
+                            |s, _, _| {
+                                s.snapshot.as_mut().context("没有快照")?.all_sessions = true;
+                                Ok(())
+                            },
+                        )),
+                )
                 .child(spacer())
-                .child(hint("最近 24 个本地快照；旧记录可能已按容量清理")));
+                .child(hint("最近 24 个本地快照；旧记录可能已按容量清理")),
+        );
         let mut shown = 0usize;
         'sessions: for (i, session) in self.store.sessions.iter().enumerate().rev() {
-            if session.deleted || session.project != self.project
-                || (!review.all_sessions && Some(i) != active_session) { continue; }
+            if session.deleted
+                || session.project != self.project
+                || (!review.all_sessions && Some(i) != active_session)
+            {
+                continue;
+            }
             let mut turn = session.messages.iter().filter(|m| m.role == "你").count();
             for (j, message) in session.messages.iter().enumerate().rev() {
                 if let Some(id) = message.snapshot.as_deref() {
                     let active = id == review.id;
-                    let snippet = message.original_prompt.as_deref().unwrap_or(&message.text)
-                        .lines().next().unwrap_or("").chars().take(48).collect::<String>();
+                    let snippet = message
+                        .original_prompt
+                        .as_deref()
+                        .unwrap_or(&message.text)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(48)
+                        .collect::<String>();
                     let heading = if message.role == "你" {
                         format!("{} · 第 {} 轮", session.title, turn)
                     } else {
                         format!("{} · 快照记录", session.title)
                     };
-                    panel = panel.child(click(cx, format!("review-turn-{i}-{j}"), move |s, _, _| s.show_snapshot(i, j))
-                        .py_2().px_2().when(active, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+                    panel = panel.child(
+                        click(cx, format!("review-turn-{i}-{j}"), move |s, _, _| {
+                            s.show_snapshot(i, j)
+                        })
+                        .py_2()
+                        .px_2()
+                        .when(active, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
                         .child(icon(I::File))
-                        .child(col().flex_1().min_w_0()
-                            .child(text(heading).truncate())
-                            .child(hint(format!("{} · {snippet}", message.time)).truncate()))
-                        .child(icon(I::ArrowRight)));
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(heading).truncate())
+                                .child(hint(format!("{} · {snippet}", message.time)).truncate()),
+                        )
+                        .child(icon(I::ArrowRight)),
+                    );
                     shown += 1;
-                    if shown >= TURN_LIMIT { break 'sessions; }
+                    if shown >= TURN_LIMIT {
+                        break 'sessions;
+                    }
                 }
-                if message.role == "你" { turn = turn.saturating_sub(1); }
+                if message.role == "你" {
+                    turn = turn.saturating_sub(1);
+                }
             }
         }
-        if shown == 0 { panel = panel.child(hint("没有找到此范围的本地快照")); }
+        if shown == 0 {
+            panel = panel.child(hint("没有找到此范围的本地快照"));
+        }
         panel
     }
 
@@ -330,55 +504,96 @@ impl Studio {
             return hint("正在生成差异…");
         };
         let split = wide && review.split && preview.aligned;
-        let len = if split { preview.rows.len() } else { preview.unified.split_terminator('\n').count() };
+        let len = if split {
+            preview.rows.len()
+        } else {
+            preview.unified.split_terminator('\n').count()
+        };
         let pages = len.div_ceil(DIFF_PAGE_SIZE).max(1);
         let page = review.diff_page.min(pages - 1);
         let mut controls = row().flex_wrap();
         if wide && preview.aligned {
-            controls = controls.child(group()
-                .child(tab(cx, "左右对照", review.split, |s, _, _| {
-                    let r = s.snapshot.as_mut().context("没有快照")?;
-                    r.split = true; r.diff_page = 0; Ok(())
-                }))
-                .child(tab(cx, "统一差异", !review.split, |s, _, _| {
-                    let r = s.snapshot.as_mut().context("没有快照")?;
-                    r.split = false; r.diff_page = 0; Ok(())
-                })));
+            controls = controls.child(
+                group()
+                    .child(tab(cx, "左右对照", review.split, |s, _, _| {
+                        let r = s.snapshot.as_mut().context("没有快照")?;
+                        r.split = true;
+                        r.diff_page = 0;
+                        Ok(())
+                    }))
+                    .child(tab(cx, "统一差异", !review.split, |s, _, _| {
+                        let r = s.snapshot.as_mut().context("没有快照")?;
+                        r.split = false;
+                        r.diff_page = 0;
+                        Ok(())
+                    })),
+            );
         } else if !wide && preview.aligned {
             controls = controls.child(hint("窗口较窄，自动使用统一差异；放大后可左右对照。"));
         } else if !preview.aligned {
             controls = controls.child(hint("此记录无可对齐的完整文本区段，显示统一差异。"));
         }
-        controls = controls.child(click(cx, "snapshot-wrap-lines", |s, _, _| {
-            let r = s.snapshot.as_mut().context("没有快照")?;
-            r.wrap_lines = !r.wrap_lines;
-            Ok(())
-        }).px_2().py_1().text_color(rgb(BLUE)).child(if review.wrap_lines { "关闭换行" } else { "显示长行" }))
-        .child(spacer())
-        .child(click(cx, "snapshot-copy-diff", |s, _, cx| {
-            let preview = s.snapshot.as_ref().context("没有快照")?.patch.as_ref().context("没有差异")?;
-            cx.write_to_clipboard(ClipboardItem::new_string(preview.unified.clone()));
-            s.info("已复制当前差异（显示上限内）");
-            Ok(())
-        }).px_2().py_1().text_color(rgb(BLUE)).child("复制差异"));
+        controls = controls
+            .child(
+                click(cx, "snapshot-wrap-lines", |s, _, _| {
+                    let r = s.snapshot.as_mut().context("没有快照")?;
+                    r.wrap_lines = !r.wrap_lines;
+                    Ok(())
+                })
+                .px_2()
+                .py_1()
+                .text_color(rgb(BLUE))
+                .child(if review.wrap_lines {
+                    "关闭换行"
+                } else {
+                    "显示长行"
+                }),
+            )
+            .child(spacer())
+            .child(
+                click(cx, "snapshot-copy-diff", |s, _, cx| {
+                    let preview = s
+                        .snapshot
+                        .as_ref()
+                        .context("没有快照")?
+                        .patch
+                        .as_ref()
+                        .context("没有差异")?;
+                    cx.write_to_clipboard(ClipboardItem::new_string(preview.unified.clone()));
+                    s.info("已复制当前差异（显示上限内）");
+                    Ok(())
+                })
+                .px_2()
+                .py_1()
+                .text_color(rgb(BLUE))
+                .child("复制差异"),
+            );
         let mut panel = col().gap_2().min_w_0().child(controls);
         panel = panel.child(if split {
             split_diff(preview, page, review.wrap_lines)
         } else {
             unified_diff(preview, page, review.wrap_lines)
         });
-        panel = panel.child(hint("单行最多显示 512 字符；长行可换行查看或复制有界差异。恢复仍使用完整快照。"));
+        panel = panel.child(hint(
+            "单行最多显示 512 字符；长行可换行查看或复制有界差异。恢复仍使用完整快照。",
+        ));
         if pages > 1 {
-            panel = panel.child(row()
-                .when(page > 0, |d| d.child(btn(cx, "上一段", I::ArrowLeft, move |s, _, _| {
-                    s.snapshot.as_mut().context("没有快照")?.diff_page = page - 1;
-                    Ok(())
-                })))
-                .child(hint(format!("第 {} / {} 段", page + 1, pages)))
-                .when(page + 1 < pages, |d| d.child(btn(cx, "下一段", I::ArrowRight, move |s, _, _| {
-                    s.snapshot.as_mut().context("没有快照")?.diff_page = page + 1;
-                    Ok(())
-                }))));
+            panel = panel.child(
+                row()
+                    .when(page > 0, |d| {
+                        d.child(btn(cx, "上一段", I::ArrowLeft, move |s, _, _| {
+                            s.snapshot.as_mut().context("没有快照")?.diff_page = page - 1;
+                            Ok(())
+                        }))
+                    })
+                    .child(hint(format!("第 {} / {} 段", page + 1, pages)))
+                    .when(page + 1 < pages, |d| {
+                        d.child(btn(cx, "下一段", I::ArrowRight, move |s, _, _| {
+                            s.snapshot.as_mut().context("没有快照")?.diff_page = page + 1;
+                            Ok(())
+                        }))
+                    }),
+            );
         }
         panel
     }
@@ -506,8 +721,13 @@ impl Studio {
     pub fn timeline(&self, w: &Window, cx: &C) -> Stateful<Div> {
         // Same content-area calculation as the workbench; timeline has no right sidebar.
         let viewport = f32::from(w.viewport_size().width);
-        let sidebar = if self.collapsed { 64. } else {
-            self.store.layout.left_width.min((viewport - 580.).max(190.))
+        let sidebar = if self.collapsed {
+            64.
+        } else {
+            self.store
+                .layout
+                .left_width
+                .min((viewport - 580.).max(190.))
         };
         let wide = viewport - sidebar - 40. >= 680.;
         let mut d = scroll_list("timeline").child(
@@ -543,13 +763,23 @@ impl Studio {
         if let Some(label) = source_label {
             source_row = source_row.child(hint(label).min_w_0().flex_1().truncate());
         }
-        d = d.child(source_row.child(spacer())
-            .child(btn(cx, if review.show_turns { "收起轮次" } else { "切换快照轮次" }, I::File, |s, _, _| {
+        d = d.child(source_row.child(spacer()).child(btn(
+            cx,
+            if review.show_turns {
+                "收起轮次"
+            } else {
+                "切换快照轮次"
+            },
+            I::File,
+            |s, _, _| {
                 let r = s.snapshot.as_mut().context("没有快照")?;
                 r.show_turns = !r.show_turns;
                 Ok(())
-            })));
-        if review.show_turns { d = d.child(self.turn_selector(review, cx)); }
+            },
+        )));
+        if review.show_turns {
+            d = d.child(self.turn_selector(review, cx));
+        }
         let (files, adds, dels) = review.counts();
         let ready = review
             .changes
@@ -578,16 +808,21 @@ impl Studio {
                 .when(review.completed && ready > 0, |d| {
                     d.child(
                         row()
-                            .child(btn(cx, "全选可恢复（全部）", I::Check, |s, _, _| {
-                                let r = s.snapshot.as_mut().context("没有快照")?;
-                                r.selected = r
-                                    .changes
-                                    .iter()
-                                    .filter(|c| c.current == Current::Ready)
-                                    .map(|c| c.path.clone())
-                                    .collect();
-                                Ok(())
-                            }))
+                            .child(btn(
+                                cx,
+                                "全选可恢复（全部）",
+                                I::Check,
+                                |s, _, _| {
+                                    let r = s.snapshot.as_mut().context("没有快照")?;
+                                    r.selected = r
+                                        .changes
+                                        .iter()
+                                        .filter(|c| c.current == Current::Ready)
+                                        .map(|c| c.path.clone())
+                                        .collect();
+                                    Ok(())
+                                },
+                            ))
                             .child(btn(cx, "清除选择", I::Close, |s, _, _| {
                                 s.snapshot.as_mut().context("没有快照")?.selected.clear();
                                 Ok(())
@@ -669,14 +904,32 @@ impl Studio {
                 Ok(())
             }));
         }
-        d = d.child(row().flex_wrap().child(filters).child(spacer())
-            .child(hint(format!("已选 {} 项（包含全部分页）", review.selected.len()))));
-        let filtered: Vec<_> = review.changes.iter().enumerate()
-            .filter(|(_, change)| review.filter.matches(change)).collect();
-        if filtered.is_empty() { return d.child(hint("此筛选没有匹配的文件")); }
+        d = d.child(
+            row()
+                .flex_wrap()
+                .child(filters)
+                .child(spacer())
+                .child(hint(format!(
+                    "已选 {} 项（包含全部分页）",
+                    review.selected.len()
+                ))),
+        );
+        let filtered: Vec<_> = review
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, change)| review.filter.matches(change))
+            .collect();
+        if filtered.is_empty() {
+            return d.child(hint("此筛选没有匹配的文件"));
+        }
         let pages = filtered.len().div_ceil(FILE_PAGE_SIZE).max(1);
         let page = review.file_page.min(pages - 1);
-        for (n, change) in filtered.into_iter().skip(page * FILE_PAGE_SIZE).take(FILE_PAGE_SIZE) {
+        for (n, change) in filtered
+            .into_iter()
+            .skip(page * FILE_PAGE_SIZE)
+            .take(FILE_PAGE_SIZE)
+        {
             let mut item = card().p_3().gap_2();
             let path = &change.path;
             let selected = review.selected.contains(path);
@@ -768,9 +1021,15 @@ impl Studio {
                     && matches!(change.current, Current::Ready | Current::ReadOnly))
             {
                 let p = path.clone();
-                actions = actions.child(click(cx, format!("snapshot-open-file-{n}"), move |s, w, cx| {
-                    s.open_review_file(&p, w, cx)
-                }).p_1().text_color(rgb(BLUE)).child("打开当前文件").child(icon(I::ArrowRight)));
+                actions = actions.child(
+                    click(cx, format!("snapshot-open-file-{n}"), move |s, w, cx| {
+                        s.open_review_file(&p, w, cx)
+                    })
+                    .p_1()
+                    .text_color(rgb(BLUE))
+                    .child("打开当前文件")
+                    .child(icon(I::ArrowRight)),
+                );
             } else if matches!(change.after, State::Missing) {
                 actions = actions.child(hint("当前文件不存在时可复制历史内容或恢复"));
             }
@@ -793,16 +1052,22 @@ impl Studio {
             d = d.child(item);
         }
         if pages > 1 {
-            d = d.child(row()
-                .when(page > 0, |d| d.child(btn(cx, "上一页文件", I::ArrowLeft, move |s, _, _| {
-                    s.snapshot.as_mut().context("没有快照")?.file_page = page - 1;
-                    Ok(())
-                })))
-                .child(hint(format!("文件第 {} / {} 页", page + 1, pages)))
-                .when(page + 1 < pages, |d| d.child(btn(cx, "下一页文件", I::ArrowRight, move |s, _, _| {
-                    s.snapshot.as_mut().context("没有快照")?.file_page = page + 1;
-                    Ok(())
-                }))));
+            d = d.child(
+                row()
+                    .when(page > 0, |d| {
+                        d.child(btn(cx, "上一页文件", I::ArrowLeft, move |s, _, _| {
+                            s.snapshot.as_mut().context("没有快照")?.file_page = page - 1;
+                            Ok(())
+                        }))
+                    })
+                    .child(hint(format!("文件第 {} / {} 页", page + 1, pages)))
+                    .when(page + 1 < pages, |d| {
+                        d.child(btn(cx, "下一页文件", I::ArrowRight, move |s, _, _| {
+                            s.snapshot.as_mut().context("没有快照")?.file_page = page + 1;
+                            Ok(())
+                        }))
+                    }),
+            );
         }
         d
     }

@@ -1568,7 +1568,6 @@ impl Render for Studio {
                 self.usage_page(fit.center - 40., &usage, cx)
                     .into_any_element()
             }
-
         };
         let main_body = row()
             .flex_1()

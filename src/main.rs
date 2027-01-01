@@ -540,7 +540,9 @@ impl Studio {
         if Instant::now() >= self.next_workspace_poll {
             self.next_workspace_poll = Instant::now() + Duration::from_secs(2);
             let deep = Instant::now() >= self.next_workspace_deep;
-            if deep { self.next_workspace_deep = Instant::now() + Duration::from_secs(30); }
+            if deep {
+                self.next_workspace_deep = Instant::now() + Duration::from_secs(30);
+            }
             self.poll_workspace(cx, deep);
         }
         if Instant::now() >= self.next_maintenance {
@@ -1324,7 +1326,9 @@ impl Studio {
             }
             ("j", false) => self.toggle_terminal(w, cx),
             ("s", false) if self.page == Files && self.doc.is_some() => self.save_document(cx),
-            ("s", true) if self.page == Files && !self.editor_order.is_empty() => self.save_all_documents(cx),
+            ("s", true) if self.page == Files && !self.editor_order.is_empty() => {
+                self.save_all_documents(cx)
+            }
             ("w", false) if self.page == Files && self.doc.is_some() => {
                 let path = self.doc.as_ref().unwrap().path.clone();
                 self.request_close_document(&path, cx)
