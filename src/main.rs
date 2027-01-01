@@ -30,6 +30,17 @@ use std::{
 use ui::*;
 use workspace::{Repo, Terminal};
 
+gpui::actions!(studio, [SendPrompt]);
+
+/// Leave an active IME composition untouched. The platform may consume Enter
+/// before it reaches GPUI while the candidate window is open; this is an
+/// additional guard for the marked-text path.
+fn composer_is_composing(input: &Field, w: &mut Window, cx: &mut App) -> bool {
+    input.update(cx, |state, cx| {
+        gpui::EntityInputHandler::marked_text_range(state, w, cx).is_some()
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
@@ -1133,6 +1144,16 @@ impl Drop for Studio {
 fn main() {
     Application::new().with_assets(StudioAssets).run(|cx| {
         gpui_component::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("enter", SendPrompt, Some("StudioPrompt > Input")),
+            KeyBinding::new("ctrl-enter", SendPrompt, Some("StudioPrompt > Input")),
+            KeyBinding::new("cmd-enter", SendPrompt, Some("StudioPrompt > Input")),
+            KeyBinding::new(
+                "shift-enter",
+                gpui_component::input::Enter { secondary: false },
+                Some("StudioPrompt > Input"),
+            ),
+        ]);
         Theme::change(ThemeMode::Light, None, cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(770.)), cx);
         cx.open_window(

@@ -305,6 +305,10 @@ impl Agent {
             .args(["--mode", "rpc-ui", "--session-id", &s.id]);
         if s.readonly {
             c.arg("--no-tools").arg("--untrusted-project");
+        } else if !s.follow_runtime_approval {
+            // The supported official OMP mode requests approval for actionable tools.
+            // Never downgrade automatically if an older runtime rejects the option.
+            c.args(["--approval-mode", "always-ask"]);
         }
         if !s.model.is_empty() {
             c.args(["--model", &s.model]);

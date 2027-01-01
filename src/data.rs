@@ -59,6 +59,8 @@ pub struct Store {
     pub model: String,
     pub thinking: String,
     pub readonly: bool,
+    /// When false, request OMP native always-ask mode (never auto-approve).
+    pub follow_runtime_approval: bool,
     pub hosts: Vec<String>,
     pub bookmarks: Vec<String>,
     pub model_favorites: Vec<String>,
@@ -78,6 +80,7 @@ impl Default for Store {
             model: String::new(),
             thinking: String::new(),
             readonly: true,
+            follow_runtime_approval: false,
             hosts: Vec::new(),
             bookmarks: Vec::new(),
             model_favorites: Vec::new(),
@@ -106,6 +109,8 @@ pub struct Session {
     pub popout_draft: String,
     pub archived: bool,
     pub readonly: bool,
+    /// When false, request OMP native always-ask mode (never auto-approve).
+    pub follow_runtime_approval: bool,
     pub model: String,
     pub thinking: String,
     pub tokens: u64,
@@ -280,6 +285,7 @@ impl Store {
             created: now(),
             updated: now(),
             readonly: self.readonly,
+            follow_runtime_approval: self.follow_runtime_approval,
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             ..Default::default()

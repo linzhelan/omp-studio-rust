@@ -1105,8 +1105,17 @@ impl Studio {
                                 },
                             )),
                     )
+                    .when(!session.readonly, |d| d.child(row().child(hint("工具审批")).child(spacer()).child(
+                        btn(cx, if session.follow_runtime_approval {"切换每次询问"} else {"当前：每次询问（切换遵循 OMP）"}, I::Check, move |s,_,_| {
+                            ensure!(s.save_enabled, "历史记录目前只读");
+                            ensure!(!s.agents.get(&i).is_some_and(|a| a.state.busy || !a.state.requests.is_empty() || a.state.queued_count > 0), "请先结束当前任务、队列和审批");
+                            s.agents.remove(&i);
+                            s.store.sessions[i].follow_runtime_approval = !s.store.sessions[i].follow_runtime_approval;
+                            s.info("工具审批策略将在下次连接 OMP 时生效"); Ok(())
+                        })
+                    )))
                     .child(hint(
-                        "仅在信任该项目时启用工具；工具审批仍由 OMP 处理，工作台不会绕过确认。",
+                        "仅在信任该项目时启用工具；默认每次询问，工具审批由 OMP 处理，工作台不会绕过确认。",
                     ))
                     .child(row().child(self.input("attached")).child(btn(
                         cx,
@@ -1358,10 +1367,21 @@ impl Studio {
                     })),
             );
         }
-        let mut composer = card()
-            .p_3()
-            .border_color(rgb(0xb9ccef))
-            .child(self.input("prompt").appearance(false));
+        let mut composer = card().p_3().border_color(rgb(0xb9ccef)).child(
+            div()
+                .key_context("StudioPrompt")
+                .on_action(cx.listener(|s, _: &SendPrompt, w, cx| {
+                    if composer_is_composing(&s.fields["prompt"], w, cx) {
+                        return;
+                    }
+                    if s.session.is_some() {
+                        let result = s.submit(w, cx);
+                        s.report(result);
+                        cx.notify();
+                    }
+                }))
+                .child(self.input("prompt").appearance(false)),
+        );
         if self.attachments.get(&i).is_some_and(|p| !p.is_empty()) {
             let bytes = self.attachments[&i]
                 .iter()
@@ -1463,7 +1483,7 @@ impl Studio {
                 )),
         );
         body.child(composer)
-            .child(hint("Enter 换行 · Ctrl/Cmd+Enter 发送"))
+            .child(hint("Enter 发送 · Shift+Enter 换行"))
     }
     fn queue_view(&self, i: usize, l: &rpc::Live, cx: &C) -> Div {
         let mut list = col()

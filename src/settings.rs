@@ -433,7 +433,14 @@ impl Studio {
             .child(field(self,"model","模型标识（提供商/模型 ID，留空由 OMP 选择）"))
             .child(row().child(hint("思考强度")).child(levels))
             .child(row().child(hint("工作模式")).child(access))
-            .child(hint("启用工具后，OMP 依照运行时权限机制读写文件与执行命令。Studio 不替代或跳过审批。"))
+            .child(row().child(hint("工具审批")).child(group()
+                .child(tab(cx,"每次询问",!self.store.follow_runtime_approval,|s,_,_|{
+                    s.store.follow_runtime_approval=false;s.save();Ok(())
+                }))
+                .child(tab(cx,"遵循 OMP 设置",self.store.follow_runtime_approval,|s,_,_|{
+                    s.store.follow_runtime_approval=true;s.save();Ok(())
+                }))))
+            .child(hint("默认使用 OMP 原生 always-ask；选择遵循 OMP 设置则由既有运行时策略决定。新会话生效，Studio 从不自动同意。"))
             .child(primary_btn(cx,"保存默认设置",I::Check,|s,_,cx|{
                 s.store.model=s.val("model",cx).trim().into();
                 s.save();s.info("默认设置已保存");Ok(())

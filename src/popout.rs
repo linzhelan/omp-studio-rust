@@ -303,7 +303,7 @@ impl Render for Popout {
             msgs = msgs.child(self.question(q, cx));
         }
         let mut actions = row()
-            .child(hint("Enter 换行 · Ctrl/Cmd+Enter 发送"))
+            .child(hint("Enter 发送 · Shift+Enter 换行"))
             .child(spacer());
         if busy {
             actions = actions
@@ -370,7 +370,16 @@ impl Render for Popout {
             )
             .child(msgs)
             .child(text(&self.error).text_color(rgb(RED)))
-            .child(Input::new(&self.input))
+            .child(
+                div()
+                    .key_context("StudioPrompt")
+                    .on_action(cx.listener(|p, _: &SendPrompt, w, cx| {
+                        if !composer_is_composing(&p.input, w, cx) {
+                            p.send(w, cx);
+                        }
+                    }))
+                    .child(Input::new(&self.input)),
+            )
             .child(actions)
     }
 }
