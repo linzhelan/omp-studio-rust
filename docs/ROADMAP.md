@@ -71,3 +71,7 @@ cargo build --release --locked
 ### 第二轮交付与继续开发
 
 第二版 Windows 已发布（[构建](https://github.com/linzhelan/omp-studio-rust/actions/runs/53202225579)、[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c)）。五项门禁和发布校验通过；默认设置离线读取修复已验证。实际 Windows 桌面安装、不同 DPI/IME 尚无验证环境。下一轮优先：真实消息图片、长聊天有界展示、原生指令/Agent 引用、展开式文件树、可审查的 Git AI 提交说明、设置安全边界；Windows 安装/卸载与 Linux 自动门禁继续完善。所有模块须通过新增测试和主分支集成验收，不伪造未支持的原生会话或凭据能力。
+
+### 第三轮集成验收
+
+0.1.1 已集成原生有界聊天（100003 条历史实际分页、搜索与原文定位）、图片独立预览、实际文件目录展开、原生输入补全、带明确确认的 Git AI 说明、本地加密偏好与 Skill 备份恢复。Linux 全目标/Clippy/102 项常规测试及两项实际官方 OMP 本地烟测通过，第三轮自动发布门禁继续进行。下一轮按原生协议严格补齐会话分支及 Agent Hub 子任务真实交互，完善安全和模型/权限/终端/文件操作细节，实际 Windows DPI/IME 仍需合适设备。不要将合成历史或 localhost fixture 当作生产服务商验证。

@@ -132,3 +132,25 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 源码 `5908d27c8b29628d0e66ec7e041a3d053b7ece66`，[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53202225579) 两个任务全部成功；fmt、all-targets、Clippy、test --locked 和 release build --locked 五项全过。Windows 单测 71 通过、0 失败、2 个外部烟测默认忽略（此前在 Linux 分别运行成功）。
 - [第二版发布](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 实际发布 ZIP（207928452 字节）、MSI（204288000 字节）、SHA256SUMS；下载清单的 SHA256 与 GitHub API 一致，ZIP/MSI 清单摘要与发布 API 一致。
 - 纯本地设置修复已经包含在第二版。尚未实际执行 Windows MSI 安装/卸载或 Windows 桌面 DPI/IME 回归。首版和第二版 MSI 产品版本相同，已安装首版者建议先卸载旧应用或改用新目录的 ZIP。下一轮将递增版本并增加实际安装/卸载门禁。
+
+## 第三轮：原生交互、性能与安全验收
+
+集成版 0.1.1（Windows 和 Linux 门禁将在发布提交运行）。
+
+| 模块 | 本轮实际改进及限制 |
+|---|---|
+| 对话 | 主、独立对话每页最多挂载 40 条记录，允许更早/更新/最新及搜索原文定位；固定阅读位置、增量搜索，长消息可展开，复制和导出保留已有本地记录。原有单条文本/RPC 帧安全限制仍在，不夸大为无限历史。 |
+| 图片 | 支持真实原生 RPC assistant image_end/message_end、工具 result.content 和已发送用户图片。PNG/JPEG/WebP 有界后台校验、缩略图、点击独立适屏预览；不解析远程/文件 URL，Markdown 自动媒体和原始 HTML 以占位代替；文本、链接、代码保留。每条最多 8 张，全局 16 MB 有界预留。超限或损坏显示占位。 |
+| 输入 | 使用 OMP 当前会话实际指令/别名/子命令目录，Tab 或选择补全，不自动执行；@Agent 仅实际原生 ID，保留 @ 文件路径且防止跨草稿或过期异步结果替换。IME 组合态不误发送，Windows 中文输入法仍需实机。 |
+| 文件 | 两个文件面板共用真实目录层级异步按需加载，逐层展开/折叠，拒绝迟到结果、符号链接越界、限制可见行与刷新量；全局检索、多标签编辑、Git 标记保留。 |
+| Git | AI 说明仅预览真实暂存 diff，严格限制和疑似敏感内容拦截；显式确认后用选中的真实 OMP 模型，核对准确 provider/model 和空闲无工具状态。建议仅手动填入，不自动提交或推送；不能保证检测全部秘密。 |
+| 设置/Skills | 本地显示原生加密偏好，不读取密钥、数据库或启动 OMP；二次确认仅写 true 偏好，不能证明 vault 实际加密。Skills 本地已验证备份恢复、二次审查、恢复版本默认禁用；原版本和当前备份保留。真实 GUI 安全 API Key 录入仍受 OMP 回退明文限制。 |
+| 交付 | 版本递增为 0.1.1 供 MSI 正常升级。新增 Windows CI 核对解压与安装 payload、真实 per-user MSI 安装/卸载及快捷方式/版本；尝试独立 profile 原生窗体并明确记录结果。新增 Linux 五项 locked 门禁。未在用户 Windows 桌面实际验证 DPI/IME。 |
+
+### 第三轮 Linux 集成实测
+
+- `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline` 全过；`cargo test --locked --offline` 执行 105 项，102 通过、0 失败、3 项外部烟测默认忽略。随后实际校验官方 OMP 19.9.2 Linux x64 发布二进制 SHA256，使用仅 localhost 本地模型和独立 HOME/Profile，单独执行 `git_ai::tests::official_omp_commit_loopback`、`rpc::tests::local_omp`：各 1 通过；公共运行时 metadata 测试此前单独通过，本轮未重复。另运行 `scripts/rpc-smoke.py` 实际通过握手、流式、读取、写入、拒绝命令、同 UUID 会话恢复、退出。
+- Git AI 本地模型烟测断言模型收到实际暂存行，未收到未暂存/未跟踪的测试哨兵，未提供工具；未使用真实密钥或商业模型。真实原生 GUI `AI 生成提交说明 · 先预览` 展示实际暂存 diff 和确认按钮；另一个仅有一份 staged 文件、未暂存修改和未跟踪 .env 的隔离仓库中，确认发送至 localhost 的真实 OMP 模型，实际收到固定建议，核对暂存区并手动填入；Git 状态仍为 AM fixture.txt / ?? .env，HEAD 不存在，确认未提交或推送。
+- Linux debug 原生程序编译成功，使用 X11 与软件 Vulkan 运行。可重复造数：`python3 scripts/gui-fixture.py /新建的测试目录 --messages 100003`，以该目录下的 profile 作为 OMP_STUDIO_HOME；无模型调用。实际打开 100003 条合成历史（仅显示 99964–100003）、展开两层真实目录到 sample.rs、浏览 99924–99963、查找第 3 条唯一结果、点击原文定位到 1–40；独立对话窗仍保持最新页，实际内嵌图像与外部图片占位清晰可见。点击实际缩略图打开 240×120 合成图片的独立适屏预览，并关闭回到对话。
+- 截图均取自正在运行的实际 GPUI 程序（隔离测试项目/合成内容）：[10 万条历史与文件树](transcript-100k.png)、[旧页](transcript-older.png)、[搜索](transcript-search.png)、[原文定位](transcript-located.png)、[独立窗口](transcript-popout.png)、[图片预览](image-preview.png)、[Git AI 暂存差异](git-ai-preview.png)、[本地模型真实建议](git-ai-suggested.png)、[明确填入但未提交](git-ai-filled.png)。
+- 待验收：第三轮 Linux release 与 Windows 门禁及安装脚本，Windows 真实桌面 DPI/IME、实际商业模型/系统密钥库、原生分支/工具和 Skills/MCP 更多实机交互、多子 Agent 真实工作流。明确区分本地合成模型和商用服务。
