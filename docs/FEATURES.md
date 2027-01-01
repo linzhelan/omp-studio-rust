@@ -77,3 +77,15 @@
 
 - 输入框实际操作验证 Enter 发送、Shift+Enter 插入换行；消息存档正确保留两行。使用 GPUI 标记文本检查防止组合态发送，Windows 中文输入法仍需实机确认。
 - 在工具模式中，原生 OMP 自身默认策略允许某些命令运行；新增默认 `--approval-mode always-ask`，由官方运行时真正要求审批。可显式选择遵循现有 OMP 设置；新会话继承默认值，单会话修改在重新连接后生效。工作台不自动同意，不在不支持的旧版本上偷偷降级。Linux 全目标编译通过；该新增默认策略的实际 GUI 审批回归进行中。
+
+### Release 构建及原生审批复验
+
+Linux 真实优化版 `cargo build --release --locked --offline` 成功（约 47 MB 主程序；不含独立 OMP）。最终集成的 fmt、check、Clippy、33 条常规测试通过；真实 OMP 客户端烟测另 1 条通过。首次 Windows 上一轮门禁已通过 fmt/check/clippy/test，但发布任务为包含新审批默认值的最新提交重新运行，Windows 安装包尚未验证完成。
+
+在 Linux **release** 二进制实际 GUI 中（独立 profile、官方 OMP 19.9.2、本地测试模型）：
+
+- Enter 发送、多行消息保留正确（调试构建）；release 再发消息成功。
+- 运行时真实发来命令权限确认；选择 **Deny**，确认 `denied.txt` 不存在，历史记载真实工具拒绝结果。
+- 运行时真实发来文件写入权限确认；选择单次 **Approve**，确认新文件写入，文件树自动更新、工具结果展示正确。
+- 查看独立轮次新增 1 行的 Diff，明确确认恢复，验证新增文件已删除、恢复备份存在。
+- [原生审批截图](approval.png)、[对话与文件树](chat.png)、[恢复差异](review.png)。未测试 Windows 中文输入法和 DPI，不将软件 Vulkan Linux 回归等同为 Windows 实机。

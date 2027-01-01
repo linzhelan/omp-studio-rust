@@ -26,6 +26,8 @@
 
 ![原生 GPUI 对话页实机截图，官方 OMP 与本地测试模型](docs/chat.png)
 
+![官方 OMP 原生写入权限确认（实际程序）](docs/approval.png)
+
 ![本轮新增文件的真实 Diff，恢复前已确认](docs/review.png)
 
 ![原生模型服务商设置](docs/models.png)
