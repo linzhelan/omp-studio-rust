@@ -9,7 +9,6 @@
     <Property Id="ARPPRODUCTICON" Value="StudioIcon"/>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="ProgramsFolder" Name="Programs">
           <Directory Id="INSTALLFOLDER" Name="OMP Studio Rust">
             <Component Id="Application" Guid="E3D1ABC7-8E05-4F72-8227-51B1A22A7334" Win64="yes">
               <File Id="StudioExe" Source="$(var.SourceDir)\omp-studio.exe"/>
@@ -21,7 +20,6 @@
               <RegistryValue Root="HKCU" Key="Software\OMP Studio Rust" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
             </Component>
           </Directory>
-        </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
         <Directory Id="StudioStartMenu" Name="OMP Studio Rust">
