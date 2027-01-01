@@ -602,22 +602,30 @@ mod tests {
         assert_eq!(runtime_version(&info.version), stable_version("v19.9.2"));
         assert_eq!(&info.path, installed.path());
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(windows, all(target_os = "linux", not(target_env = "musl")))
+    ))]
     #[test]
-    #[ignore = "requires the pinned official v19.9.2 Linux x64 binary and enough space for one verified copy"]
-    fn official_linux_fixture_install_and_diagnose() {
+    #[ignore = "requires the pinned official v19.9.2 native x64 binary and enough space for one verified copy"]
+    fn official_native_fixture_install_and_diagnose() {
         let source = std::env::var_os("OMP_STUDIO_RUNTIME_TEST_BINARY")
-            .expect("official pinned Linux x64 source");
+            .expect("official pinned native x64 source");
         let parent = std::env::var_os("OMP_STUDIO_RUNTIME_TEST_ROOT")
             .expect("same-filesystem isolated test root");
         let root = tempfile::tempdir_in(parent).unwrap();
         let asset = Asset {
             target: Target::RuntimeStable,
             tag: "v19.9.2".into(),
-            name: "omp-linux-x64".into(),
-            size: 394013200,
-            digest: "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f".into(),
-            url: super::super::asset_url(Target::RuntimeStable, "v19.9.2", "omp-linux-x64")
+            name: native_asset().expect("official native x64 name").into(),
+            size: if cfg!(windows) { 394484480 } else { 394013200 },
+            digest: if cfg!(windows) {
+                "0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04"
+            } else {
+                "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f"
+            }
+            .into(),
+            url: super::super::asset_url(Target::RuntimeStable, "v19.9.2", native_asset().unwrap())
                 .unwrap(),
         };
         let path = super::super::safe_download_dir(root.path(), &asset)

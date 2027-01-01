@@ -26,7 +26,9 @@
 ```sh
 OMP_STUDIO_RUNTIME_TEST_BINARY=/absolute/path/to/omp-linux-x64 \
 OMP_STUDIO_RUNTIME_TEST_ROOT=/absolute/path/to/isolated-test-parent \
-cargo test --locked official_linux_fixture_install_and_diagnose -- --ignored --nocapture
+cargo test --locked official_native_fixture_install_and_diagnose -- --ignored --nocapture
 ```
 
 测试在独立临时根中链接下载源，仅复制一份受管理副本，确认原资产 inode 与权限不变；结束清理临时目录。
+
+Windows x64 CI 可在打包并验证 `dist/omp.exe` 后设置 `OMP_STUDIO_RUNTIME_TEST_BINARY` 为该程序的绝对路径、`OMP_STUDIO_RUNTIME_TEST_ROOT` 为同盘测试根，再运行同一个忽略测试。测试按目标平台选用固定官方大小及摘要；未经 CI 实际通过不视为 Windows 已实测。
