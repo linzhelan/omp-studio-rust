@@ -195,8 +195,12 @@ pub(super) fn build_sha() -> Option<&'static str> {
     option_env!("OMP_STUDIO_BUILD_SHA").filter(|s| valid_hex(s, 40))
 }
 pub(super) fn runtime_version(raw: &str) -> Option<Version> {
-    raw.split_whitespace()
-        .find_map(|part| Version::parse(part.trim_start_matches('v')).ok())
+    raw.split_whitespace().find_map(|part| {
+        // Native OMP v19.9.2 reports the exact form `omp/19.9.2`.
+        // Accept the existing bare semantic version and official prefix.
+        let part = part.strip_prefix("omp/").unwrap_or(part);
+        Version::parse(part.strip_prefix('v').unwrap_or(part)).ok()
+    })
 }
 pub(super) fn bundled_runtime(runtime: &str) -> bool {
     let Ok(current) = std::env::current_exe() else {

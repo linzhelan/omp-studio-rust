@@ -589,7 +589,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("version-ran");
         let script = format!(
-            "#!/bin/sh\nprintf 'executed' > '{}'\nprintf 'omp 19.9.2\\n'\n",
+            "#!/bin/sh\nprintf 'executed' > '{}'\nprintf 'omp/19.9.2\\n'\n",
             marker.display()
         );
         let asset = asset(script.as_bytes());
