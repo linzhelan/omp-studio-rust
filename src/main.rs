@@ -3,6 +3,7 @@
 mod chat;
 mod data;
 mod editor_find;
+mod git_ai;
 mod popout;
 mod rpc;
 mod settings;
@@ -142,6 +143,7 @@ struct Studio {
     git_busy: bool,
     git_selection: String,
     git_detail: String,
+    git_ai: git_ai::Panel,
     terminals: Vec<Terminal>,
     term: usize,
     focus: FocusHandle,
@@ -269,6 +271,7 @@ impl Studio {
             git_busy: false,
             git_selection: String::new(),
             git_detail: String::new(),
+            git_ai: git_ai::Panel::default(),
             attachments: HashMap::new(),
             chat_approvals: HashMap::new(),
             chat_mode: HashMap::new(),
@@ -729,6 +732,7 @@ impl Studio {
         ensure!(p.is_dir(), "找不到项目文件夹");
         self.keep_draft(cx);
         self.project = p.canonicalize()?;
+        self.git_ai.reset();
         self.store.visit(self.project.clone());
         self.store.last_session = None;
         self.session = None;
@@ -986,6 +990,7 @@ impl Studio {
             self.session = None;
             self.store.last_session = None;
             self.project = PathBuf::new();
+            self.git_ai.reset();
             self.clear_editor_tabs();
             self.files.clear();
             self.file_dirs.clear();

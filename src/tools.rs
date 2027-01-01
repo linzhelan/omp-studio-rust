@@ -1251,6 +1251,7 @@ impl Studio {
         if self.git_busy {
             return;
         }
+        self.git_ai.reset();
         self.patch.clear();
         self.git_detail.clear();
         self.git_selection.clear();
@@ -1283,6 +1284,7 @@ impl Studio {
         ensure!(!self.git_busy, "已有 Git 操作正在进行");
         let project = self.project.clone();
         let ticket = self.begin_project_io(&project, "Git 操作")?;
+        self.git_ai.reset();
         self.invalidate_project_snapshots(&project, "任务期间手动执行 Git 操作");
         self.git_busy = true;
         self.git_generation = self.git_generation.wrapping_add(1);
@@ -1323,6 +1325,7 @@ impl Studio {
         })
     }
     fn select_git_file(&mut self, file: String, status: String) {
+        self.git_ai.reset();
         let p = self.project.clone();
         let generation = self.git_generation;
         self.git_selection = file.clone();
@@ -1412,6 +1415,7 @@ impl Studio {
             .enumerate()
         {
             tabs = tabs.child(tab(cx, label, self.git_tab == n, move |s, _, _| {
+                s.git_ai.reset();
                 s.git_tab = n;
                 s.git_selection.clear();
                 s.patch.clear();
@@ -1672,6 +1676,9 @@ impl Studio {
                         ))
                         .child(changes)
                         .child(self.input("commit"))
+                        .child(btn(cx, "AI 生成提交说明 · 先预览", I::Search, |s, _, _| {
+                            s.start_git_ai_preview()
+                        }))
                         .child(primary_btn(
                             cx,
                             "提交已暂存的改动",
@@ -1684,11 +1691,13 @@ impl Studio {
                             },
                         )),
                 )
-                .child(card().p_3().flex_1().min_w_0().child(patch_view(
-                    "patch",
-                    &self.patch,
-                    "选择左侧文件查看改动",
-                ))),
+                .child(card().p_3().flex_1().min_w_0().map(|d| {
+                    if self.git_ai_active() {
+                        d.child(self.git_ai_view(cx))
+                    } else {
+                        d.child(patch_view("patch", &self.patch, "选择左侧文件查看改动"))
+                    }
+                })),
         )
     }
     pub fn terminal(&mut self, host: &str, w: &mut Window) -> Result<()> {

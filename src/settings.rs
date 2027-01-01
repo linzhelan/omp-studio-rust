@@ -3,7 +3,7 @@
 #[path = "settings_native.rs"]
 mod native;
 #[path = "settings_probe.rs"]
-mod probe;
+pub(crate) mod probe;
 #[path = "settings_update.rs"]
 mod updates;
 use super::*;
