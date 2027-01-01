@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="OMP Studio Rust" Language="1033" Version="$(var.ProductVersion)"
+           Manufacturer="OMP Studio contributors" UpgradeCode="0F55D312-0B62-4A24-AD2B-D65BF6E0601F">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of OMP Studio Rust is already installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="StudioIcon" SourceFile="assets/app-icon.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="StudioIcon"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="OMP Studio Rust">
+            <Component Id="Application" Guid="E3D1ABC7-8E05-4F72-8227-51B1A22A7334" Win64="yes">
+              <File Id="StudioExe" Source="$(var.SourceDir)\omp-studio.exe"/>
+              <File Id="RuntimeExe" Source="$(var.SourceDir)\omp.exe"/>
+              <File Id="StudioLicense" Source="$(var.SourceDir)\LICENSE"/>
+              <File Id="RuntimeLicense" Source="$(var.SourceDir)\LICENSE-OMP"/>
+              <File Id="Readme" Source="$(var.SourceDir)\README.md"/>
+              <RemoveFolder Id="RemoveInstallFolder" On="uninstall"/>
+              <RegistryValue Root="HKCU" Key="Software\OMP Studio Rust" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="StudioStartMenu" Name="OMP Studio Rust">
+          <Component Id="StartMenuLink" Guid="E29BA82F-4D84-4935-9AEB-8676837C9A55" Win64="yes">
+            <Shortcut Id="LaunchStudio" Name="OMP Studio Rust" Target="[#StudioExe]" WorkingDirectory="INSTALLFOLDER" Icon="StudioIcon"/>
+            <RemoveFolder Id="RemoveStartMenu" On="uninstall"/>
+            <RegistryValue Root="HKCU" Key="Software\OMP Studio Rust" Name="StartMenu" Type="integer" Value="1" KeyPath="yes"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Complete" Title="OMP Studio Rust" Level="1">
+      <ComponentRef Id="Application"/>
+      <ComponentRef Id="StartMenuLink"/>
+    </Feature>
+  </Product>
+</Wix>
