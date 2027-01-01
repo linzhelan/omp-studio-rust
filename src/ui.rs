@@ -480,7 +480,11 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut C) -> impl IntoElement {
-        let label = NAV.iter().find(|v| v.0 == self.page).unwrap().2;
+        let label = NAV
+            .iter()
+            .find(|v| v.0 == self.page)
+            .map(|v| v.2)
+            .unwrap_or("代码快照");
         let header = row()
             .h(px(58.))
             .px_6()
@@ -536,6 +540,7 @@ impl Render for Studio {
         let body = match self.page {
             Home => self.dashboard(cx).into_any_element(),
             Chat => self.chat(w, cx).into_any_element(),
+            Timeline => self.timeline(cx).into_any_element(),
             History => self.history(cx).into_any_element(),
             Agents => self.agents_page(cx).into_any_element(),
             Files => self.file_page(cx).into_any_element(),

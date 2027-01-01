@@ -77,6 +77,12 @@ pub struct Repo {
 }
 impl Repo {
     pub fn read(root: &Path) -> Result<Self> {
+        ensure!(
+            git(root, &["rev-parse", "--show-prefix"])?
+                .trim()
+                .is_empty(),
+            "请打开 Git 仓库根目录以查看变更"
+        );
         let raw = git(
             root,
             &[
@@ -146,12 +152,6 @@ pub struct Terminal {
 }
 impl Terminal {
     pub fn start(project: &Path, host: &str) -> Result<Self> {
-        let pair = native_pty_system().openpty(PtySize {
-            rows: 28,
-            cols: 90,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
         let mut c = if host == "WSL" {
             CommandBuilder::new("wsl.exe")
         } else if !host.is_empty() {
@@ -168,6 +168,25 @@ impl Terminal {
             CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
         };
         c.cwd(project);
+        Self::spawn(project, host, c)
+    }
+    pub fn omp(project: &Path, runtime: &str, label: &str, args: &[&str]) -> Result<Self> {
+        let mut c = CommandBuilder::new(crate::rpc::binary(runtime));
+        c.args(args);
+        c.cwd(if project.is_dir() && args != ["login"] {
+            project.to_owned()
+        } else {
+            dirs::home_dir().unwrap_or_else(std::env::temp_dir)
+        });
+        Self::spawn(project, label, c)
+    }
+    fn spawn(project: &Path, host: &str, mut c: CommandBuilder) -> Result<Self> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 28,
+            cols: 90,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
         c.env("TERM", "xterm-256color");
         let child = pair.slave.spawn_command(c)?;
         let mut reader = pair.master.try_clone_reader()?;

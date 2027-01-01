@@ -3,6 +3,7 @@ mod chat;
 mod data;
 mod popout;
 mod rpc;
+mod timeline;
 mod tools;
 mod ui;
 mod workspace;
@@ -39,6 +40,7 @@ enum Page {
     Connect,
     Settings,
     Usage,
+    Timeline,
 }
 use Page::*;
 type C<'a> = Context<'a, Studio>;
@@ -63,6 +65,7 @@ struct Studio {
     expanded: HashSet<(usize, usize)>,
     archive: bool,
     period: usize,
+    snapshot: Option<(timeline::Snapshot, Vec<PathBuf>)>,
     files: Vec<PathBuf>,
     hits: Vec<(PathBuf, usize, String)>,
     content_search: bool,
@@ -127,6 +130,7 @@ impl Studio {
             expanded: HashSet::new(),
             archive: false,
             period: 7,
+            snapshot: None,
             files: vec![],
             hits: vec![],
             content_search: false,
@@ -308,7 +312,7 @@ impl Studio {
                     && !self.agents.get(&i).is_some_and(|a| a.state.busy)
                 {
                     let (_, text) = self.store.sessions[i].scheduled.take().unwrap();
-                    if let Err(e) = self.prompt(i, text.clone()) {
+                    if let Err(e) = self.dispatch(i, text.clone(), false) {
                         self.store.sessions[i].add("发送失败", format!("{e:#}\n{text}"));
                     }
                     self.dirty = true;
@@ -374,6 +378,7 @@ impl Studio {
         self.store.visit(self.project.clone());
         self.session = None;
         self.doc = None;
+        self.snapshot = None;
         self.files.clear();
         self.hits.clear();
         self.repo = Repo::default();
@@ -457,6 +462,8 @@ impl Studio {
         }
         self.keep_draft(cx);
         self.session = Some(i);
+        self.set("minutes", "", w, cx);
+        self.set("reply", "", w, cx);
         self.set("prompt", self.store.sessions[i].draft.clone(), w, cx);
         self.set("title", self.store.sessions[i].title.clone(), w, cx);
         self.show_options = false;

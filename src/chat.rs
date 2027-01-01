@@ -44,8 +44,23 @@ impl Studio {
         Ok(self.agents.get_mut(&i).unwrap())
     }
     pub fn prompt(&mut self, i: usize, text: String) -> Result<()> {
-        let paths = self.attachments.get(&i).cloned().unwrap_or_default();
+        self.dispatch(i, text, true)
+    }
+    pub fn dispatch(&mut self, i: usize, text: String, include_files: bool) -> Result<()> {
+        let paths = if include_files {
+            self.attachments.get(&i).cloned().unwrap_or_default()
+        } else {
+            vec![]
+        };
         let v = payload(&text, &paths)?;
+        let snapshot = if self.store.checkpoints {
+            Some(timeline::Snapshot::capture(
+                &self.store.sessions[i].project,
+                &home().join("snapshots"),
+            )?)
+        } else {
+            None
+        };
         let a = self.agent(i)?;
         a.send(v)?;
         a.state.busy = true;
@@ -57,8 +72,11 @@ impl Studio {
         for p in paths {
             msg.push_str(&format!("\n附件 · {}", name(&p)));
         }
-        self.attachments.remove(&i);
+        if include_files {
+            self.attachments.remove(&i);
+        }
         s.add("你", msg);
+        s.messages.last_mut().unwrap().snapshot = snapshot;
         self.dirty = true;
         self.scroll.scroll_to_bottom();
         Ok(())
@@ -353,6 +371,15 @@ impl Studio {
                                 .text_color(rgb(if m.role == "错误" { RED } else { BLUE })),
                         )
                         .child(hint(&m.time))
+                        .when(m.snapshot.is_some(), |d| {
+                            d.child(
+                                click(cx, format!("checkpoint-{j}"), move |s, _, _| {
+                                    s.show_snapshot(i, j)
+                                })
+                                .child(icon(I::Undo2))
+                                .child(hint("代码快照")),
+                            )
+                        })
                         .when(fold, |d| {
                             d.child(
                                 click(cx, format!("expand{j}"), move |s, _, _| {

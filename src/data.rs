@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Store {
+    pub checkpoints: bool,
     pub projects: Vec<PathBuf>,
     pub sessions: Vec<Session>,
     pub runtime: String,
@@ -41,6 +42,7 @@ pub struct Session {
 #[derive(Deserialize, Serialize, Clone, Default)]
 #[serde(default)]
 pub struct Message {
+    pub snapshot: Option<String>,
     pub role: String,
     pub text: String,
     pub time: String,
@@ -64,6 +66,7 @@ impl Session {
             text.push_str("\n… 已截短");
         }
         self.messages.push(Message {
+            snapshot: None,
             role: role.into(),
             text,
             time: now(),
