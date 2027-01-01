@@ -317,6 +317,7 @@ impl Studio {
             ("mcp_target", "命令路径或 HTTPS URL"),
             ("mcp_args", "JSON 字符串数组"),
             ("mcp_env", "JSON 环境变量引用映射"),
+            ("mcp_json_path", "本地 JSON 绝对路径"),
             ("skill_path", "本地目录或 HTTPS GitHub 地址"),
             ("skill_name", "技能安装目录名"),
             ("skill_search", "搜索技能"),

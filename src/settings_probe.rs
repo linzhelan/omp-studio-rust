@@ -340,11 +340,287 @@ pub fn logout(runtime: &str, provider: &str, account: &Account) -> Result<bool> 
     Ok(data.get("signOutError").is_some_and(|v| !v.is_null()))
 }
 
+#[derive(Clone, Debug)]
+pub struct McpTestResult {
+    pub elapsed_ms: u128,
+    pub count: usize,
+    pub tools: Vec<String>,
+}
+struct LocalRpc {
+    // Dropped last; kills the isolated process if a request fails/cancels.
+    child: Worker,
+    input: std::process::ChildStdin,
+    output: mpsc::Receiver<Result<V>>,
+    started: Instant,
+}
+impl LocalRpc {
+    fn start(mut command: Command) -> Result<Self> {
+        use std::io::BufRead;
+        let mut child = Worker(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("无法启动独立 OMP MCP 诊断")?,
+        );
+        let input = child.0.stdin.take().context("OMP 输入不可用")?;
+        let stdout = child.0.stdout.take().context("OMP 输出不可用")?;
+        let (tx, rx) = mpsc::sync_channel(24);
+        thread::spawn(move || {
+            // Bound total bytes and per-line allocation. Never include raw output in errors.
+            let mut reader = BufReader::new(stdout).take((LIMIT + 1) as u64);
+            loop {
+                let mut line = Vec::new();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line.len() <= LIMIT && line.last() == Some(&b'\n') => {
+                        let parsed = serde_json::from_slice(&line)
+                            .map_err(|_| anyhow::anyhow!("OMP 返回非标准 JSON 事件"));
+                        if tx.send(parsed).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let _ = tx.send(Err(anyhow::anyhow!("OMP MCP 输出无效或超过安全上限")));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            output: rx,
+            started: Instant::now(),
+        })
+    }
+    fn request(&mut self, mut frame: V, cancel: &AtomicBool) -> Result<(V, Vec<String>)> {
+        ensure!(!cancel.load(Ordering::Acquire), "MCP 测试已取消");
+        let id = uuid::Uuid::new_v4().to_string();
+        frame["id"] = json!(id);
+        let mut payload = serde_json::to_vec(&frame)?;
+        payload.push(b'\n');
+        self.input
+            .write_all(&payload)
+            .context("无法发送 OMP RPC 命令")?;
+        self.input.flush().context("无法发送 OMP RPC 命令")?;
+        let mut output = Vec::new();
+        loop {
+            ensure!(!cancel.load(Ordering::Acquire), "MCP 测试已取消");
+            ensure!(
+                self.started.elapsed() < Duration::from_secs(60),
+                "MCP 诊断超时"
+            );
+            match self.output.recv_timeout(Duration::from_millis(40)) {
+                Ok(Ok(row)) => {
+                    // Even a malformed/unsupported host must not be allowed to invoke
+                    // a model while handling what was intended as a local slash command.
+                    ensure!(
+                        row["type"] != "agent_start" && row["type"] != "tool_execution_start",
+                        "OMP 尝试启动 Agent 或调用工具，诊断已终止"
+                    );
+                    if row["type"] == "command_output" {
+                        if let Some(text) = row["text"].as_str() {
+                            output.push(text.to_owned());
+                        }
+                    }
+                    if row["type"] == "response"
+                        && row["id"] == id
+                        && row["command"] == frame["type"]
+                    {
+                        ensure!(
+                            row["success"] == true,
+                            "OMP MCP 命令失败，请在官方终端查看诊断"
+                        );
+                        if frame["type"] == "prompt" {
+                            ensure!(
+                                row["data"]["agentInvoked"] == false,
+                                "OMP 未将命令确认为本地操作"
+                            );
+                        }
+                        return Ok((row["data"].clone(), output));
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.child.0.try_wait()?.is_some() {
+                        bail!("OMP 诊断进程提前退出；请确认 OMP 已配置可用默认模型");
+                    }
+                }
+                Err(_) => bail!("OMP 诊断连接已关闭"),
+            }
+        }
+    }
+}
+fn scope_matches(output: &[String], name: &str, kind: &str, scope: &str, target: &str) -> bool {
+    // v19.9.2 handleListCommand: name | type | enabled | location [scope].
+    // OMP normalizes remote location, including omitting default ports.
+    let wanted_target = if kind == "http" || kind == "sse" {
+        let Ok(parsed) = url::Url::parse(target) else {
+            return false;
+        };
+        format!(
+            "{}{}",
+            parsed.origin().ascii_serialization(),
+            if parsed.path() == "/" {
+                ""
+            } else {
+                parsed.path()
+            }
+        )
+    } else {
+        target.to_owned()
+    };
+    let wanted = format!("{name} | {kind} | enabled | {wanted_target} [{scope}]");
+    output
+        .iter()
+        .flat_map(|s| s.lines())
+        .any(|line| line.trim() == wanted)
+}
+fn mcp_response(output: &[String], name: &str) -> Result<(usize, Vec<String>)> {
+    let prefix = format!("Server \"{name}\" connected (");
+    let suffix = " tools).";
+    for text in output {
+        let mut lines = text.lines();
+        let Some(first) = lines.next() else { continue };
+        let Some(n) = first
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        let count = n.parse::<usize>().context("MCP 工具数量格式无效")?;
+        ensure!(count <= 10000, "MCP 工具数量超过展示上限");
+        let names: Vec<_> = lines
+            .filter_map(|l| l.strip_prefix("  - "))
+            .filter(|n| {
+                !n.is_empty()
+                    && n.len() <= 128
+                    && n.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .take(200)
+            .map(str::to_owned)
+            .collect();
+        return Ok((count, names));
+    }
+    bail!("OMP 未确认此服务连接成功；请用所选服务的官方终端诊断")
+}
+pub fn test_mcp(
+    runtime: &str,
+    agent: &std::path::Path,
+    project: &std::path::Path,
+    selected: &super::native::McpRow,
+    cancel: &AtomicBool,
+) -> Result<McpTestResult> {
+    ensure!(provider_id(&selected.name), "MCP 服务名称无效");
+    let tmp = tempfile::tempdir().context("无法建立独立诊断目录")?;
+    let mut command = if selected.scope == super::native::Scope::User {
+        isolated(runtime, tmp.path())?
+    } else {
+        let mut c = rpc::command(rpc::resolve_binary(runtime)?);
+        c.current_dir(project.canonicalize().context("项目路径无效")?)
+            .args([
+                "--no-tools",
+                "--no-session",
+                "--no-extensions",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+                "--no-title",
+                "--no-prewalk",
+                "--no-lsp",
+            ]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        c
+    };
+    // --no-tools prevents automatic MCP startup. The explicit builtin
+    // /mcp test uses OMP's independent temporary connection only for the named
+    // server. --only-mcp is an additional startup allowlist, never an enable.
+    command.args(["--only-mcp", &selected.name, "--mode", "rpc", "--no-ui"]);
+    let started = Instant::now();
+    let mut worker = LocalRpc::start(command)?;
+    let (commands, _) = worker.request(json!({"type":"get_available_commands"}), cancel)?;
+    ensure!(
+        commands["commands"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v["source"] == "builtin"
+                && v["name"]
+                    .as_str()
+                    .is_some_and(|n| n.trim_start_matches('/') == "mcp"))),
+        "此 OMP 版本未宣告原生 MCP 命令，未执行测试"
+    );
+    let (_, list) = worker.request(json!({"type":"prompt","message":"/mcp list"}), cancel)?;
+    let scope = if selected.scope == super::native::Scope::User {
+        "user"
+    } else {
+        "project"
+    };
+    ensure!(
+        scope_matches(
+            &list,
+            &selected.name,
+            selected.transport.value(),
+            scope,
+            &selected.target
+        ),
+        "OMP 实际配置范围、目标或启用状态与选择不匹配；未执行测试"
+    );
+    super::native::verify_mcp_test(agent, project, selected)?;
+    let (_, output) = worker.request(
+        json!({"type":"prompt","message":format!("/mcp test {}",selected.name)}),
+        cancel,
+    )?;
+    let (count, tools) = mcp_response(&output, &selected.name)?;
+    Ok(McpTestResult {
+        elapsed_ms: started.elapsed().as_millis(),
+        count,
+        tools,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn msg(provider: &str, model: &str, stop: &str, content: V) -> V {
         json!({"type":"message_end","message":{"role":"assistant","provider":provider,"model":model,"stopReason":stop,"content":content}})
+    }
+    #[test]
+    fn mcp_test_accepts_only_exact_scope_and_authoritative_tool_list() {
+        let list = vec!["test | http | enabled | https://example.com/mcp [project]".into()];
+        assert!(scope_matches(
+            &list,
+            "test",
+            "http",
+            "project",
+            "https://example.com/mcp"
+        ));
+        assert!(!scope_matches(
+            &list,
+            "test",
+            "http",
+            "user",
+            "https://example.com/mcp"
+        ));
+        assert!(!scope_matches(
+            &list,
+            "test",
+            "http",
+            "project",
+            "https://other.example/mcp"
+        ));
+        let output =
+            vec!["Server \"test\" connected (2 tools).\n  - safe-tool\n  - unsafe name".into()];
+        let (count, tools) = mcp_response(&output, "test").unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(tools, vec!["safe-tool"]);
+        assert!(mcp_response(&output, "different").is_err());
+        assert!(mcp_response(&["Connection to \"test\" failed: secret".into()], "test").is_err());
     }
     #[test]
     fn model_test_distinguishes_actual_response_and_wrong_model() {

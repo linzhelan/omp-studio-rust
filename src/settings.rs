@@ -48,6 +48,10 @@ pub struct Panel {
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
     confirm_mcp: Option<(Scope, String)>,
+    mcp_test_pending: Option<McpRow>,
+    active_mcp: Option<ActiveProbe>,
+    mcp_result: Option<(String, String, Vec<String>, bool)>,
+    mcp_transfer: Option<(bool, Scope, String)>,
     preview: Option<SkillPreview>,
     skill_editing: bool,
     confirm_skill: Option<PathBuf>,
@@ -166,7 +170,10 @@ impl Studio {
         message: &'static str,
         work: impl FnOnce(&Path, &Path) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        ensure!(!self.settings_panel.busy, "请等待当前配置操作完成");
+        ensure!(
+            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
+            "请等待当前配置或 MCP 测试操作完成"
+        );
         let inv = self
             .settings_panel
             .inventory
@@ -804,9 +811,9 @@ impl Studio {
             .child(hint(format!("当前检测路径：{}",self.runtime_path)))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
-                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
+                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
-                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;
+                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -1149,21 +1156,180 @@ impl Studio {
         }
         col().gap_4().child(catalog).child(form).child(providers)
     }
+    fn start_mcp_test(&mut self) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
+            "请等待当前 MCP 操作"
+        );
+        let target = self
+            .settings_panel
+            .mcp_test_pending
+            .take()
+            .context("请选择服务")?;
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新原生配置")?;
+        ensure!(
+            inv.runtime == self.store.runtime
+                && inv.project == self.project
+                && target.scope == self.settings_panel.scope,
+            "配置范围或运行时已改变，请刷新"
+        );
+        let agent = inv.agent.clone();
+        let project = self.project.clone();
+        let runtime = self.store.runtime.clone();
+        let expected_project = project.clone();
+        let expected_runtime = runtime.clone();
+        let key = format!("{} · {}", target.scope.label(), target.name);
+        let display_key = key.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.settings_panel.active_mcp = Some(ActiveProbe {
+            key,
+            cancel: cancel.clone(),
+        });
+        self.settings_panel.mcp_result = None;
+        self.job(move || {
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                native::verify_mcp_test(&agent,&project,&target)?;
+                probe::test_mcp(&runtime,&agent,&project,&target,&cancel)
+            })).unwrap_or_else(|_|Err(anyhow::anyhow!("MCP 诊断异常终止")));
+            Ok((result,cancel.load(Ordering::Acquire)))
+        },move |s,(result,cancelled)|{
+            let cancelled=cancelled||s.settings_panel.active_mcp.as_ref().is_some_and(|p|p.cancel.load(Ordering::Acquire));
+            s.settings_panel.active_mcp=None;
+            if s.project!=expected_project||s.store.runtime!=expected_runtime{return;}
+            let (message,tools,ok)=if cancelled {
+                ("诊断已取消。外部服务可能已经接收到连接请求。".into(),vec![],false)
+            }else{match result {
+                Ok(r)=>(format!("OMP 实际连接成功 · {} 个工具 · {} 毫秒。临时诊断连接已结束，不代表其他会话仍在线。",r.count,r.elapsed_ms),r.tools,true),
+                Err(e)=>(format!("未验证连接：{e}"),vec![],false),
+            }};
+            s.settings_panel.mcp_result=Some((display_key,message,tools,ok));
+        });
+        Ok(())
+    }
+    fn mcp_official_terminal(&mut self, target: &McpRow, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
+            "请等待 MCP 诊断"
+        );
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新配置")?;
+        ensure!(
+            inv.project == self.project
+                && inv.runtime == self.store.runtime
+                && target.scope == self.settings_panel.scope,
+            "配置已改变，请刷新"
+        );
+        ensure!(
+            target.name.len() <= 80
+                && target
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !target.name.starts_with('-'),
+            "无效的 MCP 服务名"
+        );
+        // No MCP auto-start. User enters the exact official command manually.
+        let mut args = vec![
+            "--no-tools",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "--no-lsp",
+            "--only-mcp",
+            target.name.as_str(),
+        ];
+        if target.scope == Scope::User {
+            args.push("--untrusted-project");
+        }
+        self.settings_terminal("OMP MCP 单服务诊断", &args, w, cx)?;
+        self.info(format!(
+            "先输入 /mcp list 核对范围与目标，再输入 /mcp test {}。此终端不会自动启动 MCP。",
+            target.name
+        ));
+        Ok(())
+    }
+    fn mcp_transfer_confirm(&mut self, cx: &C) -> Result<()> {
+        let (import, scope, path) = self
+            .settings_panel
+            .mcp_transfer
+            .take()
+            .context("请先选择导入或导出")?;
+        ensure!(
+            scope == self.settings_panel.scope && path == self.val("mcp_json_path", cx).trim(),
+            "文件或配置范围已改变，请再次确认"
+        );
+        let file = PathBuf::from(path);
+        self.settings_work(
+            if import {
+                "已导入关闭状态的服务；请逐项审核"
+            } else {
+                "已保存连接模板，不含参数、凭据或认证字段"
+            },
+            move |a, p| {
+                if import {
+                    native::import_mcp(a, p, scope, &file)
+                } else {
+                    native::export_mcp_template(a, p, scope, &file)
+                }
+            },
+        )
+    }
     fn mcp_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
-        let mut servers=card().child(section_title("MCP 服务","显示原生配置开关，不等同于实时连接状态。其他工具或插件的 MCP 由 OMP 列表管理。"))
+        let mut servers=card().child(section_title("MCP 服务","原生配置状态包含全局覆盖；实时连接需对单个服务进行独立测试。"))
             .child(self.setting_scope(cx))
-            .child(row().child(btn(cx,"实时列表 / 测试",I::SquareTerminal,|s,w,cx|{
-                s.settings_terminal("OMP MCP",&[],w,cx)?;
-                s.info("在 OMP 终端输入 /mcp list、/mcp test 服务名、/mcp reconnect 服务名 或 /mcp reauth 服务名");
-                Ok(())
+            .child(row().child(btn(cx,"官方 MCP 说明",I::ExternalLink,|_,_,cx|{
+                cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/mcp-config.md");Ok(())
             })).child(btn(cx,"刷新配置",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
-            .child(hint("服务的启动、连接重试、工具列表、OAuth、日志由运行中的 OMP 管理。修改后新建会话或在 OMP 终端运行 /mcp reload。"));
+            .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。"));
+        if let Some(pending) = &state.mcp_test_pending {
+            let fallback = pending.clone();
+            servers=servers.child(card().child(text(format!("确认连接 {} · {}？",pending.scope.label(),pending.name)))
+                .child(hint(format!("目标：{}。该操作可能运行已配置的外部程序及参数，或联系远端并使用 OMP 认证。请确认信任该服务配置。",pending.target)))
+                .child(row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
+                    .child(action(cx,"mcp-test-confirm","确认连接与列出工具",|s,_,_|s.start_mcp_test()))
+                    .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,w,cx)}))));
+        }
+        if let Some(active) = &state.active_mcp {
+            servers = servers.child(
+                row()
+                    .child(hint(format!("正在诊断 {}（最长 60 秒）", active.key)))
+                    .child(spacer())
+                    .child(action(cx, "mcp-test-cancel", "取消测试", |s, _, _| {
+                        if let Some(a) = &s.settings_panel.active_mcp {
+                            a.cancel.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    })),
+            );
+        }
+        if let Some((key, result, tools, ok)) = &state.mcp_result {
+            let mut status = card()
+                .child(text(key.clone()))
+                .child(text(result.clone()).text_color(rgb(if *ok { 0x16A34A } else { RED })));
+            for tool in tools {
+                status = status.child(hint(format!("• {tool}")));
+            }
+            if *ok {
+                status = status.child(hint("仅显示安全格式的前 200 个工具名。"));
+            }
+            servers = servers.child(status);
+        }
         if let Some(inv) = state.inventory.as_ref() {
             let mut count = 0;
             for m in inv.mcps.iter().filter(|m| m.scope == state.scope) {
                 count += 1;
                 let edit = m.clone();
+                let test = m.clone();
                 let n = m.name.clone();
                 let del = n.clone();
                 let scope = m.scope;
@@ -1177,18 +1343,39 @@ impl Studio {
                         .child(
                             col().flex_1().min_w_0().child(text(&m.name)).child(
                                 hint(format!(
-                                    "{} · {} · {}",
+                                    "{} · {} · {}{}",
                                     m.transport.value(),
                                     scope.label(),
                                     if enabled {
                                         "配置开启"
                                     } else {
                                         "配置关闭"
+                                    },
+                                    if m.note.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {}", m.note)
                                     }
                                 ))
                                 .truncate(),
                             ),
                         )
+                        .when(enabled && state.active_mcp.is_none(), |d| {
+                            d.child(action(
+                                cx,
+                                format!("mcp-test-{n}"),
+                                "连接测试",
+                                move |s, _, _| {
+                                    ensure!(
+                                        !s.settings_panel.busy
+                                            && s.settings_panel.active_mcp.is_none(),
+                                        "请等待 MCP 操作"
+                                    );
+                                    s.settings_panel.mcp_test_pending = Some(test.clone());
+                                    Ok(())
+                                },
+                            ))
+                        })
                         .child(action(
                             cx,
                             format!("mcp-edit-{n}"),
@@ -1251,7 +1438,18 @@ impl Studio {
                 .child(field(self,"mcp_env","环境变量 JSON 对象（仅系统变量引用，空白保留，{} 清空）")))
             .child(hint("编辑不会显示旧凭据；变更程序或 URL 时清除旧凭据和参数，防止向其他端点转发。远程认证使用 OMP OAuth。"))
             .child(primary_btn(cx,"保存服务配置",I::Check,|s,_,cx|s.apply_mcp(cx)));
-        col().gap_4().child(servers).child(form)
+        let mut transfer=card().child(section_title("JSON 导入 / 导出","导入仅支持无明文认证的基础原生定义，不覆盖同名服务，全部保持关闭；不复制全局启用覆盖。导出为连接骨架模板，不是凭据备份。"))
+            .child(field(self,"mcp_json_path","本地 JSON 绝对路径（导出目标不得存在）"))
+            .child(row()
+                .child(action(cx,"mcp-import-start","导入 JSON",|s,_,cx|{let p=s.val("mcp_json_path",cx).trim().to_owned();ensure!(!p.is_empty(),"请输入 JSON 文件路径");s.settings_panel.mcp_transfer=Some((true,s.settings_panel.scope,p));Ok(())}))
+                .child(action(cx,"mcp-export-start","导出连接模板",|s,_,cx|{let p=s.val("mcp_json_path",cx).trim().to_owned();ensure!(!p.is_empty(),"请输入新 JSON 文件路径");s.settings_panel.mcp_transfer=Some((false,s.settings_panel.scope,p));Ok(())})));
+        if let Some((import, scope, path)) = &state.mcp_transfer {
+            transfer=transfer.child(card().child(text(format!("{} · {}",scope.label(),path)))
+                .child(hint(if *import{"确认导入此文件。请先确认文件不含密钥；任意命令参数的内容无法自动识别全部秘密。服务不会自动运行。"}else{"确认导出本地模板。不包含 args/env/headers/OAuth 等字段。命令路径或 URL 路径本身仍可能含敏感信息，请勿随意分享。"}))
+                .child(row().child(action(cx,"mcp-transfer-cancel","取消",|s,_,_|{s.settings_panel.mcp_transfer=None;Ok(())}))
+                    .child(action(cx,"mcp-transfer-confirm",if *import{"确认导入关闭状态"}else{"确认导出模板"},|s,_,cx|s.mcp_transfer_confirm(cx)))));
+        }
+        col().gap_4().child(servers).child(form).child(transfer)
     }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;

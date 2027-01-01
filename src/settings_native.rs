@@ -106,6 +106,8 @@ pub struct McpRow {
     pub transport: Transport,
     pub target: String,
     pub enabled: bool,
+    pub note: String,
+    fingerprint: u64,
 }
 #[derive(Clone, Debug)]
 pub struct SkillRow {
@@ -664,17 +666,38 @@ pub fn delete_provider(agent: &Path, id: &str) -> Result<()> {
 }
 
 fn mcp_path(agent: &Path, project: &Path, scope: Scope, create: bool) -> Result<PathBuf> {
-    let dir = scope_dir(agent, project, scope, create)?;
-    let primary = dir.join("mcp.json");
-    let legacy = dir.join(".mcp.json");
-    if !primary.try_exists()? && legacy.try_exists()? {
-        return Ok(legacy);
+    // OMP's own getMCPConfigPath uses mcp.json in these two scopes.
+    // Don't conflate portable .mcp.json/other clients' files with native config.
+    Ok(scope_dir(agent, project, scope, create)?.join("mcp.json"))
+}
+fn override_contains(root: &V, list: &str, name: &str) -> bool {
+    root[list]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(name)))
+}
+fn remove_override(root: &mut V, list: &str, name: &str) -> Result<()> {
+    if let Some(value) = root.get_mut(list) {
+        value
+            .as_array_mut()
+            .context("全局 MCP 覆盖列表格式不支持")?
+            .retain(|v| v.as_str() != Some(name));
     }
-    Ok(primary)
+    Ok(())
+}
+fn mcp_fingerprint(value: &V) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // Used only to detect stale UI selection, not authentication. Never serialize or show.
+    value.to_string().hash(&mut h);
+    h.finish()
 }
 fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
     let (root, _) = read_config(&mcp_path(agent, project, scope, false)?, false)?;
-    let global_disabled = root["disabledServers"].as_array();
+    let user = if scope == Scope::User {
+        root.clone()
+    } else {
+        read_config(&mcp_path(agent, project, Scope::User, false)?, false)?.0
+    };
     let mut rows = Vec::new();
     if let Some(map) = root["mcpServers"].as_object() {
         for (name, v) in map {
@@ -689,19 +712,67 @@ fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
             } else {
                 sanitized_url(&v["url"])
             };
-            let blocked = global_disabled
-                .is_some_and(|rows| rows.iter().any(|r| r.as_str() == Some(name.as_str())));
+            let blocked = override_contains(&user, "disabledServers", name);
+            let forced = override_contains(&user, "enabledServers", name);
+            let configured = v["enabled"].as_bool().unwrap_or(true);
+            let note = if blocked {
+                "全局禁用列表覆盖"
+            } else if forced && !configured {
+                "全局强制启用列表覆盖"
+            } else {
+                ""
+            };
             rows.push(McpRow {
                 name: name.clone(),
                 scope,
                 transport,
                 target,
-                enabled: v["enabled"].as_bool().unwrap_or(true) && !blocked,
+                enabled: !blocked && (configured || forced),
+                note: note.into(),
+                fingerprint: mcp_fingerprint(v),
             });
         }
     }
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(rows)
+}
+/// Re-read the exact selected native row before a live test. Refuse stale,
+/// disabled, malformed or secret-bearing URLs rather than contact a different
+/// effective service. The RPC preflight separately checks OMP's chosen scope.
+pub fn verify_mcp_test(agent: &Path, project: &Path, selected: &McpRow) -> Result<()> {
+    name_ok(&selected.name)?;
+    let row = mcp_rows(agent, project, selected.scope)?
+        .into_iter()
+        .find(|r| r.name == selected.name)
+        .context("服务已不存在")?;
+    ensure!(
+        row.enabled && selected.enabled && row.fingerprint == selected.fingerprint,
+        "服务配置已改变或未启用，请刷新审核"
+    );
+    let (root, _) = read_config(&mcp_path(agent, project, selected.scope, false)?, false)?;
+    let v = &root["mcpServers"][&selected.name];
+    let typ = v["type"]
+        .as_str()
+        .or_else(|| v["transport"].as_str())
+        .unwrap_or(if v["url"].is_string() {
+            "http"
+        } else {
+            "stdio"
+        });
+    match typ {
+        "stdio" => ensure!(
+            v["command"]
+                .as_str()
+                .is_some_and(|x| !x.is_empty() && !x.chars().any(char::is_control)),
+            "命令配置无效"
+        ),
+        "http" | "sse" => ensure!(
+            v["url"].as_str().is_some_and(safe_url),
+            "含查询参数、嵌入凭据或不受支持的地址请使用 OMP 官方终端审核"
+        ),
+        _ => bail!("不支持此 MCP 传输类型"),
+    }
+    Ok(())
 }
 pub struct McpEdit {
     pub scope: Scope,
@@ -722,6 +793,19 @@ pub fn save_mcp(agent: &Path, project: &Path, edit: McpEdit) -> Result<()> {
     );
     let path = mcp_path(agent, project, edit.scope, true)?;
     let (mut root, old) = read_config(&path, false)?;
+    // enabledServers is an active-profile global override and wins over
+    // per-server enabled:false. Never claim a newly saved row is disabled if
+    // the existing allowlist would run it.
+    if edit.scope == Scope::User {
+        remove_override(&mut root, "enabledServers", &edit.name)?;
+    } else {
+        let (user, _) = read_config(&mcp_path(agent, project, Scope::User, false)?, false)?;
+        ensure!(
+            !override_contains(&user, "enabledServers", &edit.name)
+                || override_contains(&user, "disabledServers", &edit.name),
+            "全局强制启用了同名服务。先在 OMP 全局配置中移除此覆盖，再保存项目服务"
+        );
+    }
     let map = map_at(&mut root, "mcpServers")?;
     let exists = map.contains_key(&edit.name);
     ensure!(
@@ -842,6 +926,23 @@ pub fn mcp_toggle(
     name_ok(name)?;
     let p = mcp_path(agent, project, scope, false)?;
     let (mut root, old) = read_config(&p, false)?;
+    if scope == Scope::Project {
+        let (user, _) = read_config(&mcp_path(agent, project, Scope::User, false)?, false)?;
+        if enable {
+            ensure!(
+                !override_contains(&user, "disabledServers", name),
+                "此服务被全局禁用，请先审核全局覆盖"
+            );
+        } else {
+            ensure!(
+                !override_contains(&user, "enabledServers", name)
+                    || override_contains(&user, "disabledServers", name),
+                "此服务被全局强制启用，请先审核全局覆盖"
+            );
+        }
+    } else if !enable {
+        remove_override(&mut root, "enabledServers", name)?;
+    }
     let entry = map_at(&mut root, "mcpServers")?
         .get_mut(name)
         .context("服务已不存在")?;
@@ -849,8 +950,8 @@ pub fn mcp_toggle(
         .as_object_mut()
         .context("配置不支持")?
         .insert("enabled".into(), json!(enable));
-    if enable && let Some(disabled) = root["disabledServers"].as_array_mut() {
-        disabled.retain(|v| v.as_str() != Some(name));
+    if enable && scope == Scope::User {
+        remove_override(&mut root, "disabledServers", name)?;
     }
     save_config(&p, &root, &old, false)
 }
@@ -863,6 +964,214 @@ pub fn delete_mcp(agent: &Path, project: &Path, scope: Scope, name: &str) -> Res
         "服务已不存在"
     );
     save_config(&p, &root, &old, false)
+}
+
+fn local_json_path(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json")),
+        "请选择本地绝对路径的 .json 文件"
+    );
+    ensure!(
+        path.parent().is_some_and(Path::is_dir),
+        "文件所在目录不存在"
+    );
+    Ok(())
+}
+fn import_args(value: Option<&V>) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    let args = value.as_array().context("MCP args 必须是字符串数组")?;
+    ensure!(args.len() <= 128, "MCP 参数数量过多");
+    args.iter()
+        .map(|v| {
+            let s = v.as_str().context("MCP 参数必须是字符串")?;
+            let l = s.to_ascii_lowercase();
+            ensure!(
+                s.len() <= 4096
+                    && !s.chars().any(char::is_control)
+                    && ![
+                        "--token",
+                        "--api-key",
+                        "--apikey",
+                        "--password",
+                        "--secret",
+                        "authorization:"
+                    ]
+                    .iter()
+                    .any(|k| l.starts_with(k)),
+                "参数疑似包含密钥或不合法，请手动审核"
+            );
+            Ok(s.to_owned())
+        })
+        .collect()
+}
+fn import_env(value: Option<&V>) -> Result<Map<String, V>> {
+    let Some(value) = value else {
+        return Ok(Map::new());
+    };
+    let env = value.as_object().context("MCP env 必须是对象")?;
+    ensure!(
+        env.len() <= 64
+            && env.iter().all(|(k, v)| env_name(k)
+                && v.as_str()
+                    .and_then(|s| s.strip_prefix("${"))
+                    .and_then(|s| s.strip_suffix('}'))
+                    .is_some_and(env_name)),
+        "只导入系统环境变量引用，不导入明文凭据"
+    );
+    Ok(env.clone())
+}
+fn imported_entry(v: &V) -> Result<V> {
+    let obj = v.as_object().context("MCP 服务定义必须是对象")?;
+    ensure!(
+        obj.keys().all(|k| matches!(
+            k.as_str(),
+            "type" | "transport" | "command" | "args" | "env" | "url" | "enabled"
+        )),
+        "存在高级配置或凭据字段；请经 OMP 官方配置工具审核，Studio 不复制这些字段"
+    );
+    let typ = obj
+        .get("type")
+        .or_else(|| obj.get("transport"))
+        .and_then(V::as_str)
+        .unwrap_or(if obj.contains_key("url") {
+            "http"
+        } else {
+            "stdio"
+        });
+    match typ {
+        "stdio" => {
+            let cmd = obj
+                .get("command")
+                .and_then(V::as_str)
+                .context("缺少 command")?;
+            ensure!(
+                !cmd.is_empty()
+                    && cmd.len() <= 2048
+                    && !cmd.starts_with('-')
+                    && !cmd.contains([';', '|'])
+                    && !cmd.chars().any(char::is_control)
+                    && !obj.contains_key("url"),
+                "命令路径无效或存在混合传输配置"
+            );
+            Ok(
+                json!({"type":"stdio","command":cmd,"args":import_args(obj.get("args"))?,"env":import_env(obj.get("env"))?,"enabled":false}),
+            )
+        }
+        "http" | "sse" => {
+            let url = obj.get("url").and_then(V::as_str).context("缺少 MCP URL")?;
+            ensure!(
+                safe_url(url)
+                    && !obj.contains_key("command")
+                    && !obj.contains_key("args")
+                    && !obj.contains_key("env"),
+                "URL 无效、含敏感参数或存在混合传输配置"
+            );
+            Ok(json!({"type":typ,"url":url,"enabled":false}))
+        }
+        _ => bail!("仅支持 stdio/http/sse"),
+    }
+}
+pub fn import_mcp(agent: &Path, project: &Path, scope: Scope, source: &Path) -> Result<()> {
+    local_json_path(source)?;
+    let (incoming, old_source) = read_config(source, false)?;
+    ensure!(old_source.is_some(), "导入文件不存在");
+    let rows = incoming["mcpServers"]
+        .as_object()
+        .context("JSON 必须包含 mcpServers 对象")?;
+    ensure!(
+        !rows.is_empty() && rows.len() <= 100,
+        "导入服务数须为 1–100"
+    );
+    let target = mcp_path(agent, project, scope, true)?;
+    ensure!(
+        source.canonicalize()? != target.canonicalize().unwrap_or_else(|_| target.clone()),
+        "导入源与目标配置相同"
+    );
+    let (mut root, old) = read_config(&target, false)?;
+    let user = if scope == Scope::User {
+        root.clone()
+    } else {
+        read_config(&mcp_path(agent, project, Scope::User, false)?, false)?.0
+    };
+    let mut staged = Map::new();
+    for (name, v) in rows {
+        name_ok(name)?;
+        ensure!(
+            !override_contains(&user, "enabledServers", name)
+                || override_contains(&user, "disabledServers", name),
+            "全局强制启用了同名服务，无法保证导入后保持关闭"
+        );
+        let entry = imported_entry(v).map_err(|_| {
+            anyhow::anyhow!(
+                "服务 {name} 导入校验失败：只支持不含密钥的原生 stdio/http/sse 基础配置"
+            )
+        })?;
+        staged.insert(name.clone(), entry);
+    }
+    let map = map_at(&mut root, "mcpServers")?;
+    ensure!(
+        staged.keys().all(|k| !map.contains_key(k)),
+        "存在同名服务，不覆盖已有配置"
+    );
+    map.extend(staged);
+    save_config(&target, &root, &old, false)
+}
+/// Deliberately not a credential backup. Exports connection skeletons only,
+/// excluding args, env, headers, OAuth and every unknown field.
+pub fn export_mcp_template(
+    agent: &Path,
+    project: &Path,
+    scope: Scope,
+    destination: &Path,
+) -> Result<()> {
+    local_json_path(destination)?;
+    ensure!(
+        !destination.try_exists()?,
+        "目标已存在，Studio 不覆盖任何文件"
+    );
+    let (root, _) = read_config(&mcp_path(agent, project, scope, false)?, false)?;
+    let entries = root["mcpServers"]
+        .as_object()
+        .context("本范围没有原生服务配置")?;
+    let mut output = Map::new();
+    ensure!(entries.len() <= 100, "服务过多，请分批管理");
+    for (name, v) in entries {
+        name_ok(name)?;
+        let typ = v["type"]
+            .as_str()
+            .or_else(|| v["transport"].as_str())
+            .unwrap_or(if v["url"].is_string() {
+                "http"
+            } else {
+                "stdio"
+            });
+        let src = match typ {
+            "stdio" => json!({"type":typ,"command":v["command"],"enabled":false}),
+            "http" | "sse" => json!({"type":typ,"url":v["url"],"enabled":false}),
+            _ => bail!("存在不支持的传输类型；未导出"),
+        };
+        output.insert(
+            name.clone(),
+            imported_entry(&src)
+                .map_err(|_| anyhow::anyhow!("存在不支持或包含敏感参数的目标地址；未导出"))?,
+        );
+    }
+    let mut bytes = serde_json::to_vec_pretty(&json!({"mcpServers":output}))?;
+    bytes.push(b'\n');
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "导出过大");
+    // A create-new operation closes the race with another producer; no overwrite.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .context("无法创建导出文件")?;
+    file.write_all(&bytes).context("无法写入导出文件")?;
+    Ok(())
 }
 
 fn skill_root(
@@ -1248,6 +1557,63 @@ mod tests {
         mcp_toggle(d.path(), Path::new(""), Scope::User, "test", true).unwrap();
         assert!(mcp_rows(d.path(), Path::new(""), Scope::User).unwrap()[0].enabled);
         delete_mcp(d.path(), Path::new(""), Scope::User, "test").unwrap();
+    }
+    #[test]
+    fn mcp_import_is_atomic_disabled_and_export_excludes_credentials() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let src = d.path().join("source.json");
+        fs::write(&src,r#"{"mcpServers":{"ok":{"command":"server","args":["--stdio"],"env":{"TOKEN":"${MY_TOKEN}"},"enabled":true},"bad":{"url":"https://example.com/mcp?secret=x"}}}"#).unwrap();
+        assert!(import_mcp(&agent, Path::new(""), Scope::User, &src).is_err());
+        assert!(!agent.join("mcp.json").exists());
+        fs::write(&src,r#"{"enabledServers":["ok"],"mcpServers":{"ok":{"command":"server","args":["--stdio"],"env":{"TOKEN":"${MY_TOKEN}"},"enabled":true}}}"#).unwrap();
+        import_mcp(&agent, Path::new(""), Scope::User, &src).unwrap();
+        let rows = mcp_rows(&agent, Path::new(""), Scope::User).unwrap();
+        assert!(!rows[0].enabled);
+        assert!(import_mcp(&agent, Path::new(""), Scope::User, &src).is_err());
+        let dest = d.path().join("out.json");
+        export_mcp_template(&agent, Path::new(""), Scope::User, &dest).unwrap();
+        let text = fs::read_to_string(&dest).unwrap();
+        assert!(!text.contains("MY_TOKEN") && !text.contains("--stdio"));
+        assert!(export_mcp_template(&agent, Path::new(""), Scope::User, &dest).is_err());
+    }
+    #[test]
+    fn mcp_profile_overrides_are_effective_and_stale_test_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        fs::create_dir(&agent).unwrap();
+        let project = d.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(project.join(".omp")).unwrap();
+        fs::write(
+            agent.join("mcp.json"),
+            r#"{"enabledServers":["test"],"mcpServers":{}}"#,
+        )
+        .unwrap();
+        let cfg = project.join(".omp/mcp.json");
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"test":{"command":"server","enabled":false}}}"#,
+        )
+        .unwrap();
+        let row = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .remove(0);
+        assert!(row.enabled && row.note.contains("强制"));
+        assert!(mcp_toggle(&agent, &project, Scope::Project, "test", false).is_err());
+        verify_mcp_test(&agent, &project, &row).unwrap();
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"test":{"command":"server","args":["changed"],"enabled":false}}}"#,
+        )
+        .unwrap();
+        assert!(verify_mcp_test(&agent, &project, &row).is_err());
+        fs::write(
+            agent.join("mcp.json"),
+            r#"{"enabledServers":["test"],"disabledServers":["test"],"mcpServers":{}}"#,
+        )
+        .unwrap();
+        assert!(!mcp_rows(&agent, &project, Scope::Project).unwrap()[0].enabled);
     }
     #[test]
     fn local_skills_install_disabled_toggle_restore() {
