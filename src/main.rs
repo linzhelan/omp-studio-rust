@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ui::*;
 use workspace::{Repo, Terminal};
@@ -81,6 +81,10 @@ struct Studio {
     save_enabled: bool,
     _store_lock: Option<std::fs::File>,
     save_thread: Option<thread::JoinHandle<Result<()>>>,
+    save_retry_after: Option<Instant>,
+    next_maintenance: Instant,
+    next_workspace_poll: Instant,
+    next_workspace_deep: Instant,
     dirty: bool,
     page: Page,
     project: PathBuf,
@@ -101,6 +105,8 @@ struct Studio {
     expanded: HashSet<(usize, usize)>,
     archive: bool,
     period: usize,
+    usage_cache: Option<(Instant, data::UsageSummary)>,
+    usage_stale: bool,
     snapshot: Option<timeline::Review>,
     pending_snapshots: HashMap<usize, (String, u64)>,
     finishing_snapshots: HashMap<usize, (String, u64)>,
@@ -134,6 +140,7 @@ struct Studio {
     terminals: Vec<Terminal>,
     term: usize,
     focus: FocusHandle,
+    workbench_focus: FocusHandle,
     attachments: HashMap<usize, Vec<PathBuf>>,
     chat_approvals: HashMap<(usize, String), chat::ApprovalDraft>,
     chat_mode: HashMap<usize, bool>,
@@ -193,6 +200,7 @@ impl Studio {
         let session = store.restore_session(&project);
         let collapsed = store.layout.left_collapsed;
         let split = store.layout.terminal_visible;
+        let period = store.usage_days;
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             store,
@@ -201,6 +209,10 @@ impl Studio {
             save_enabled,
             _store_lock: lock.ok(),
             save_thread: None,
+            save_retry_after: None,
+            next_maintenance: Instant::now(),
+            next_workspace_poll: Instant::now() + Duration::from_secs(2),
+            next_workspace_deep: Instant::now() + Duration::from_secs(30),
             dirty: true,
             status,
             error: !save_enabled,
@@ -218,7 +230,9 @@ impl Studio {
             confirm_delete: None,
             expanded: HashSet::new(),
             archive: false,
-            period: 7,
+            period,
+            usage_cache: None,
+            usage_stale: true,
             snapshot: None,
             pending_snapshots: HashMap::new(),
             finishing_snapshots: HashMap::new(),
@@ -257,6 +271,7 @@ impl Studio {
             terminals: vec![],
             term: 0,
             focus: cx.focus_handle(),
+            workbench_focus: cx.focus_handle(),
             split,
             show_options: false,
             show_picker: false,
@@ -370,12 +385,15 @@ impl Studio {
             app.fields.insert(id.into(), field);
         }
         cx.spawn(async move |this, cx| {
-            let mut tick = 0u32;
+            let mut interval = Duration::from_millis(75);
             loop {
-                Timer::after(Duration::from_millis(75)).await;
-                tick = tick.wrapping_add(1);
-                if this.update(cx, |s, cx| s.poll(tick, cx)).is_err() {
-                    break;
+                Timer::after(interval).await;
+                match this.update(cx, |s, cx| {
+                    s.poll(cx);
+                    s.poll_interval()
+                }) {
+                    Ok(next) => interval = next,
+                    Err(_) => break,
                 }
             }
         })
@@ -396,8 +414,10 @@ impl Studio {
                 })
                 .unwrap_or(true)
         });
+        w.focus(&app.workbench_focus);
         app.detect();
         if app.session.is_some() {
+            app.focus_field("prompt", w, cx);
             app.scroll.scroll_to_bottom();
             if let Some(i) = app.session {
                 app.chat_scrolls.insert(i, app.scroll.clone());
@@ -450,7 +470,7 @@ impl Studio {
             }));
         });
     }
-    fn poll(&mut self, tick: u32, cx: &mut C) {
+    fn poll(&mut self, cx: &mut C) {
         let mut redraw = false;
         while let Ok(update) = self.rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
@@ -510,16 +530,21 @@ impl Studio {
                 }
             }
             self.dirty = true;
+            self.usage_stale = true;
             redraw = true;
         }
         for t in &mut self.terminals {
             redraw |= t.poll();
         }
-        // 只在文件面板可见时探测当前目录和打开的文档；避免每帧或全项目重复扫描。
-        if tick % 28 == 0 {
-            self.poll_workspace(cx, tick % 420 == 0);
+        // Keep workspace polling low-frequency even with adaptive UI wakeups.
+        if Instant::now() >= self.next_workspace_poll {
+            self.next_workspace_poll = Instant::now() + Duration::from_secs(2);
+            let deep = Instant::now() >= self.next_workspace_deep;
+            if deep { self.next_workspace_deep = Instant::now() + Duration::from_secs(30); }
+            self.poll_workspace(cx, deep);
         }
-        if tick % 14 == 0 {
+        if Instant::now() >= self.next_maintenance {
+            self.next_maintenance = Instant::now() + Duration::from_secs(1);
             let now = chrono::Local::now().timestamp();
             for i in 0..self.store.sessions.len() {
                 if !self.store.sessions[i].deleted
@@ -540,47 +565,99 @@ impl Studio {
                 }
             }
             if self.dirty || self.save_thread.as_ref().is_some_and(|t| t.is_finished()) {
-                self.save();
-                redraw = true;
+                self.usage_stale |= self.dirty;
+                redraw |= self.save();
             }
+        }
+        if matches!(self.page, Home | Usage)
+            && self.usage_stale
+            && self
+                .usage_cache
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(750))
+        {
+            redraw = true;
         }
         if redraw {
             cx.notify();
         }
+    }
+    fn poll_interval(&self) -> Duration {
+        let active = self.pending > 0
+            || self.agents.values().any(|a| a.state.busy)
+            || ((self.page == Shell || (self.page == Chat && self.split))
+                && self.terminals.iter().any(|t| !t.closed));
+        Duration::from_millis(if active { 75 } else { 250 })
+    }
+    fn set_usage_period(&mut self, period: usize) {
+        self.period = if period == 30 { 30 } else { 7 };
+        self.store.usage_days = self.period;
+        self.usage_cache = None;
+        self.usage_stale = true;
+        self.dirty = true;
+    }
+    fn usage_summary(&mut self) -> data::UsageSummary {
+        let today = chrono::Local::now().date_naive();
+        let refresh = self.usage_cache.as_ref().is_none_or(|(at, summary)| {
+            summary.today != today
+                || summary.days.len() != self.period
+                || (self.usage_stale && at.elapsed() >= Duration::from_millis(750))
+        });
+        if refresh {
+            let summary = data::UsageSummary::collect(&self.store.sessions, today, self.period);
+            self.usage_cache = Some((Instant::now(), summary));
+            self.usage_stale = false;
+        }
+        self.usage_cache.as_ref().unwrap().1.clone()
     }
     fn sync_layout(&mut self) {
         self.store.layout.left_collapsed = self.collapsed;
         self.store.layout.terminal_visible = self.split;
         self.store.layout.normalize();
     }
-    fn collect_save(&mut self) {
+    fn collect_save(&mut self) -> bool {
         if let Some(worker) = self.save_thread.take() {
             let result = worker
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("保存任务异常终止")));
-            if result.is_err() {
+            let failed = result.is_err();
+            if failed {
                 self.dirty = true;
+                self.save_retry_after = Some(Instant::now() + Duration::from_secs(5));
+            } else {
+                self.save_retry_after = None;
             }
             self.report(result);
+            return failed;
         }
+        false
     }
     /// One coalesced writer per process; serialization and storage happen off the UI thread.
-    fn save(&mut self) {
+    /// Only a failed write requires another UI frame. Back off disk errors rather
+    /// than repeatedly cloning and retrying a large history at the poll frequency.
+    fn save(&mut self) -> bool {
         if self.save_thread.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
+            return false;
         }
-        self.collect_save();
+        let failed = self.collect_save();
         if !self.dirty || !self.save_enabled {
             self.dirty = false;
-            return;
+            return failed;
+        }
+        if self
+            .save_retry_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return failed;
         }
         self.sync_layout();
         let store = self.store.clone();
         self.dirty = false;
         self.save_thread = Some(thread::spawn(move || store.save(&home())));
+        failed
     }
     fn flush_save(&mut self) {
-        self.collect_save();
+        let _ = self.collect_save();
         if self.save_enabled && self.dirty {
             self.sync_layout();
             let result = self.store.save(&home());
@@ -784,6 +861,9 @@ impl Studio {
         self.show_picker = false;
         self.reset_chat_panel(w, cx);
         self.page = Chat;
+        if !self.store.sessions[i].archived {
+            self.focus_field("prompt", w, cx);
+        }
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
         }
@@ -1063,6 +1143,9 @@ impl Studio {
         }
         if self.split {
             self.split = false;
+            if self.focus.is_focused(w) {
+                w.focus(&self.workbench_focus);
+            }
         } else {
             ensure!(self.project.is_dir(), "先打开项目");
             if let Some(i) = self
@@ -1091,6 +1174,47 @@ impl Studio {
             }
         }
         self.dirty = true;
+    }
+    /// On a narrow window a requested panel may be temporarily hidden. Clicking
+    /// its header control reveals it by collapsing the navigation instead of
+    /// silently toggling an invisible preference.
+    fn toggle_right_for_window(&mut self, w: &mut Window, cx: &mut C) {
+        if self.page != Chat || !self.project.is_dir() {
+            return;
+        }
+        let viewport = w.viewport_size();
+        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        let current = self
+            .store
+            .layout
+            .fit(width, height, self.collapsed, self.split, true);
+        if current.right.is_some() {
+            self.toggle_right(cx);
+        } else {
+            if !self.store.layout.right_visible {
+                self.toggle_right(cx);
+            }
+            if self
+                .store
+                .layout
+                .fit(width, height, self.collapsed, self.split, true)
+                .right
+                .is_none()
+                && !self.collapsed
+            {
+                self.collapsed = true;
+                self.dirty = true;
+            }
+            if self
+                .store
+                .layout
+                .fit(width, height, self.collapsed, self.split, true)
+                .right
+                .is_none()
+            {
+                self.info("请扩大窗口以显示右侧文件与变更面板。");
+            }
+        }
     }
     fn preview_file(&mut self, path: PathBuf) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
@@ -1127,7 +1251,24 @@ impl Studio {
         }
     }
     fn shortcut(&mut self, key: &Keystroke, w: &mut Window, cx: &mut C) -> bool {
-        // Let the terminal and text/IME widgets consume their own input first.
+        // Never intercept terminal control input or an active IME composition.
+        if self.focus.is_focused(w) {
+            return false;
+        }
+        if key.key != "escape" && (!key.modifiers.secondary() || key.modifiers.alt) {
+            return false;
+        }
+        let focused = self
+            .fields
+            .values()
+            .find(|field| field.read(cx).focus_handle(cx).is_focused(w))
+            .cloned();
+        if focused
+            .as_ref()
+            .is_some_and(|field| composer_is_composing(field, w, cx))
+        {
+            return false;
+        }
         if key.key == "escape" && !key.modifiers.modified() {
             let open = self.project_menu.is_some()
                 || self.session_menu.is_some()
@@ -1145,16 +1286,13 @@ impl Studio {
         if !key.modifiers.secondary() || key.modifiers.alt {
             return false;
         }
-        if self.focus.is_focused(w) && key.key != "j" {
-            return false;
-        }
         let result = match (key.key.as_str(), key.modifiers.shift) {
             ("n", false) => self.create(w, cx),
             ("o", false) => {
                 self.choose(w, cx);
                 Ok(())
             }
-            ("k" | "f", false) if self.page != Files => {
+            ("k", false) | ("f", false) if key.key == "k" || self.page != Files => {
                 self.page = History;
                 self.focus_field("search", w, cx);
                 Ok(())
@@ -1180,9 +1318,13 @@ impl Studio {
                 self.dirty = true;
                 Ok(())
             }
+            ("b", true) if self.page == Chat => {
+                self.toggle_right_for_window(w, cx);
+                Ok(())
+            }
             ("j", false) => self.toggle_terminal(w, cx),
-            ("s", false) if self.doc.is_some() => self.save_document(cx),
-            ("s", true) if !self.editor_order.is_empty() => self.save_all_documents(cx),
+            ("s", false) if self.page == Files && self.doc.is_some() => self.save_document(cx),
+            ("s", true) if self.page == Files && !self.editor_order.is_empty() => self.save_all_documents(cx),
             ("w", false) if self.page == Files && self.doc.is_some() => {
                 let path = self.doc.as_ref().unwrap().path.clone();
                 self.request_close_document(&path, cx)

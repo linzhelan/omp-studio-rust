@@ -1518,16 +1518,32 @@ impl Live {
                 if !reasoning.is_empty() {
                     s.add("思考", reasoning);
                 }
-                let tokens = m["usage"]["totalTokens"].as_u64().unwrap_or(0);
-                s.tokens = s.tokens.saturating_add(tokens);
-                s.cost += m["usage"]["cost"]["total"]
+                let usage_tokens = m["usage"]["totalTokens"].as_u64();
+                let tokens = usage_tokens.unwrap_or_default();
+                let usage_cost = m["usage"]["cost"]["total"]
                     .as_f64()
-                    .filter(|n| n.is_finite() && *n >= 0.)
-                    .unwrap_or_default();
-                if !text.is_empty() || tokens > 0 {
+                    .filter(|cost| cost.is_finite() && *cost >= 0.);
+                // Record model identity from the assistant event, never the current model picker.
+                let reported_id = |value: &V| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty() && id.len() <= 512)
+                        .map(str::to_owned)
+                };
+                let provider = reported_id(&m["provider"]);
+                let model = reported_id(&m["model"]);
+                s.tokens = s.tokens.saturating_add(tokens);
+                if let Some(cost) = usage_cost {
+                    s.cost = (s.cost + cost).min(f64::MAX);
+                }
+                if !text.is_empty() || usage_tokens.is_some() || usage_cost.is_some() {
                     s.add("OMP", text);
                     if let Some(last) = s.messages.last_mut() {
                         last.tokens = tokens;
+                        last.usage_provider = provider;
+                        last.usage_model = model;
+                        last.usage_cost = usage_cost;
                     }
                 }
                 if matches!(string(&m["stopReason"]), "error" | "aborted") {
@@ -1799,7 +1815,7 @@ mod tests {
         for v in [
             json!({"type":"agent_start"}),
             json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}),
-            json!({"type":"message_end","messageId":"m1","message":{"role":"assistant","content":[{"text":"hi"}],"usage":{"totalTokens":24}}}),
+            json!({"type":"message_end","messageId":"m1","message":{"role":"assistant","provider":"native","model":"example","content":[{"text":"hi"}],"usage":{"totalTokens":24,"cost":{"total":0.125}}}}),
             json!({"type":"agent_end","yielded":true}),
         ] {
             l.apply(&mut s, v);
@@ -1814,6 +1830,9 @@ mod tests {
         assert!(l.partial.is_empty());
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.tokens, 24);
+        assert_eq!(s.messages[0].usage_provider.as_deref(), Some("native"));
+        assert_eq!(s.messages[0].usage_model.as_deref(), Some("example"));
+        assert_eq!(s.messages[0].usage_cost, Some(0.125));
         l.apply(&mut s, json!({"type":"session_settled"}));
         assert_eq!(l.settled_count, 1);
     }

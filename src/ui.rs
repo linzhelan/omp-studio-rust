@@ -100,6 +100,7 @@ fn click_style(
             let r = f(s, w, cx);
             s.report(r);
             s.dirty = true;
+            s.usage_stale = true;
             cx.notify();
         }))
 }
@@ -158,6 +159,35 @@ pub fn tab(
 pub fn jump(cx: &C, label: &'static str, i: I, p: Page) -> Stateful<Div> {
     btn(cx, label, i, move |s, w, cx| s.go(p, w, cx))
 }
+fn stretch_row() -> Div {
+    row().map(|mut d| {
+        d.style().align_items = Some(AlignItems::Stretch);
+        d
+    })
+}
+
+fn format_tokens(tokens: u64) -> String {
+    let number = tokens.to_string();
+    let mut formatted = String::with_capacity(number.len() + number.len() / 3);
+    for (index, ch) in number.chars().enumerate() {
+        if index > 0 && (number.len() - index) % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(ch);
+    }
+    formatted
+}
+
+fn metric_tile(label: &str, value: String, desc: impl Into<String>, wide: bool) -> Div {
+    card()
+        .when(wide, |d| d.flex_1())
+        .min_w_0()
+        .gap_2()
+        .child(hint(label))
+        .child(title(value).text_size(px(23.)).truncate())
+        .child(hint(desc))
+}
+
 const NAV: [(Page, I, &str); 10] = [
     (Home, I::LayoutDashboard, "工作台"),
     (Chat, I::Bot, "编程对话"),
@@ -504,26 +534,32 @@ impl Studio {
         }
         side
     }
-    fn dashboard(&self, cx: &C) -> Stateful<Div> {
+    fn dashboard(&self, width: f32, usage: &data::UsageSummary, cx: &C) -> Stateful<Div> {
         let open = self.project.is_dir();
+        let wide = width >= 740.;
         let hero = row()
-            .h(px(150.))
             .flex_shrink_0()
             .border_1()
             .border_color(rgb(LINE))
             .rounded(px(8.))
             .bg(rgb(0xf8faff))
+            .p_5()
+            .gap_4()
             .child(
                 col()
-                    .pl_5()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
-                    .w_full()
-                    .pr_5()
+                    .child(hint(if open {
+                        "当前工作区"
+                    } else {
+                        "欢迎使用 OMP Studio"
+                    }))
                     .child(
                         title(if open {
                             name(&self.project)
                         } else {
-                            "开始你的第一个项目".into()
+                            "让 AI 成为你的编程搭档".into()
                         })
                         .text_size(px(24.))
                         .truncate(),
@@ -532,14 +568,16 @@ impl Studio {
                         text(if open {
                             self.project.display().to_string()
                         } else {
-                            "打开本地文件夹，和 AI 一起阅读、编写和审查代码。".into()
+                            "选择本地项目，启动对话、阅读代码并审查 AI 的修改。".into()
                         })
                         .text_color(rgb(DIM))
+                        .text_size(px(13.))
                         .truncate(),
                     )
                     .child(
                         row()
-                            .mt_3()
+                            .mt_2()
+                            .gap_2()
                             .child(if open {
                                 primary_btn(cx, "新建编程对话", I::Plus, |s, w, cx| {
                                     s.create(w, cx)
@@ -552,17 +590,14 @@ impl Studio {
                             })
                             .child(jump(
                                 cx,
-                                if open {
-                                    "切换项目"
-                                } else {
-                                    "连接远程主机"
-                                },
-                                if open { I::Folder } else { I::Globe },
-                                Connect,
+                                if open { "切换项目" } else { "配置模型" },
+                                if open { I::Folder } else { I::Settings },
+                                if open { Connect } else { Settings },
                             )),
                     ),
-            );
-        let mut quick = row().gap_4();
+            )
+            .when(wide, |d| d.child(badge(I::SquareTerminal).size(px(58.))));
+        let mut quick = (if wide { stretch_row() } else { col() }).gap_3();
         for (i, label, desc, p) in [
             (I::Folder, "浏览文件", "查找并编辑项目文件", Files),
             (I::Replace, "审查变更", "查看差异与提交记录", Git),
@@ -570,11 +605,11 @@ impl Studio {
         ] {
             quick = quick.child(
                 click(cx, label, move |s, w, cx| s.go(p, w, cx))
-                    .flex_1()
+                    .when(wide, |d| d.flex_1())
                     .min_w_0()
                     .border_1()
                     .border_color(rgb(LINE))
-                    .p_4()
+                    .p_3()
                     .gap_3()
                     .child(badge(i))
                     .child(
@@ -588,12 +623,12 @@ impl Studio {
                     .child(icon(I::ChevronRight).text_color(rgb(DIM))),
             );
         }
-        let mut recent = card().flex_1().min_w_0().child(
-            row().justify_between().child(title("最近项目")).child(
+        let mut recent = card().when(wide, |d| d.flex_1()).min_w_0().child(
+            row().child(title("最近项目")).child(spacer()).child(
                 click(cx, "projects", |s, w, cx| s.go(Connect, w, cx))
                     .text_color(rgb(BLUE))
                     .text_size(px(13.))
-                    .child("全部项目")
+                    .child("全部")
                     .child(icon(I::ChevronRight)),
             ),
         );
@@ -603,17 +638,13 @@ impl Studio {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .flex_1()
+                    .py_5()
                     .child(badge(I::FolderOpen).bg(rgb(GRAY)).text_color(rgb(DIM)))
                     .child(hint("打开过的项目会显示在这里"))
-                    .child(
-                        click(cx, "first", |s, w, cx| {
-                            s.choose(w, cx);
-                            Ok(())
-                        })
-                        .text_color(rgb(BLUE))
-                        .child("选择文件夹"),
-                    ),
+                    .child(btn(cx, "选择文件夹", I::Plus, |s, w, cx| {
+                        s.choose(w, cx);
+                        Ok(())
+                    })),
             );
         }
         for (i, p) in self
@@ -634,7 +665,14 @@ impl Studio {
             )));
         let all = self.store.session_order(None, false);
         if all.is_empty() {
-            sessions = sessions.child(hint("新建对话，开始你的第一个 AI 编程任务。"));
+            sessions = sessions.child(
+                col()
+                    .items_center()
+                    .py_4()
+                    .gap_2()
+                    .child(badge(I::Bot).bg(rgb(GRAY)).text_color(rgb(DIM)))
+                    .child(hint("新建对话，开始你的第一个 AI 编程任务。")),
+            );
         }
         for j in all.into_iter().take(5) {
             let session = &self.store.sessions[j];
@@ -644,64 +682,156 @@ impl Studio {
                 })
                 .p_2()
                 .child(icon(I::Bot))
-                .child(text(&session.title).flex_1().truncate())
-                .child(hint(name(&session.project)).max_w(px(140.)).truncate())
-                .child(hint(session.last_activity())),
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(&session.title).truncate())
+                        .child(hint(name(&session.project)).truncate()),
+                )
+                .when(wide, |d| d.child(hint(session.last_activity()))),
             );
         }
+        let today = usage.days.last().cloned().unwrap_or_default();
+        let running = self.agents.values().filter(|a| a.state.busy).count();
+        let approvals = self
+            .agents
+            .values()
+            .filter(|a| !a.state.requests.is_empty())
+            .count();
+        let metrics = (if wide { stretch_row() } else { col() })
+            .gap_3()
+            .child(metric_tile(
+                "今日 Tokens",
+                format_tokens(today.tokens),
+                "基于 OMP 已记录消息",
+                wide,
+            ))
+            .child(metric_tile(
+                "运行中的对话",
+                running.to_string(),
+                format!("{approvals} 个会话等待审批"),
+                wide,
+            ))
+            .child(metric_tile(
+                "累计会话费用 · USD",
+                usage.aggregate_cost_label(),
+                "仅统计运行时报告金额",
+                wide,
+            ));
+        let pair = (if wide { stretch_row() } else { col() })
+            .gap_3()
+            .child(recent)
+            .child(self.stats(true, usage, cx));
         scroll_list("dashboard")
-            .gap_6()
+            .gap_4()
             .child(hero)
+            .child(metrics)
+            .child(self.task_overview(cx))
+            .child(pair)
             .child(quick)
-            .child(
-                row()
-                    .gap_4()
-                    .child(
-                        card().flex_1().child(hint("运行中的对话")).child(title(
-                            self.agents
-                                .values()
-                                .filter(|a| a.state.busy)
-                                .count()
-                                .to_string(),
-                        )),
-                    )
-                    .child(
-                        card().flex_1().child(hint("等待审批")).child(title(
-                            self.agents
-                                .values()
-                                .filter(|a| !a.state.requests.is_empty())
-                                .count()
-                                .to_string(),
-                        )),
-                    )
-                    .child(
-                        card()
-                            .flex_1()
-                            .child(hint("累计费用 · USD"))
-                            .child(title(format!(
-                                "${:.4}",
-                                self.store
-                                    .sessions
-                                    .iter()
-                                    .filter(|s| !s.deleted)
-                                    .map(|s| s.cost)
-                                    .sum::<f64>()
-                                    .max(0.0)
-                            ))),
-                    ),
-            )
-            .child(
-                row()
-                    .map(|mut d| {
-                        d.style().align_items = Some(AlignItems::Stretch);
-                        d
-                    })
-                    .gap_5()
-                    .child(recent)
-                    .child(self.stats(true, cx)),
-            )
             .child(sessions)
+            .child(hint(if cfg!(target_os="macos") {
+                "⌘ N 新建对话 · ⌘ O 打开项目 · ⌘ K 搜索会话 · ⌘ P 查找文件 · ⌘ B 左栏 · ⇧ ⌘ B 右栏 · ⌘ J 终端"
+            } else {
+                "Ctrl+N 新建对话 · Ctrl+O 打开项目 · Ctrl+K 搜索会话 · Ctrl+P 查找文件 · Ctrl+B 左栏 · Ctrl+Shift+B 右栏 · Ctrl+J 终端"
+            }).px_1())
     }
+
+    fn task_overview(&self, cx: &C) -> Div {
+        let mut active = Vec::new();
+        for (i, session) in self
+            .store
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.deleted && !s.archived)
+        {
+            let live = self.agents.get(&i).map(|a| &a.state);
+            let (label, color) = if live.is_some_and(|s| !s.requests.is_empty()) {
+                ("等待审批", 0xf59e0b)
+            } else if live.is_some_and(|s| s.busy) {
+                ("运行中", GREEN)
+            } else if self.pending_snapshots.contains_key(&i)
+                || self.finishing_snapshots.contains_key(&i)
+            {
+                ("正在处理快照", BLUE)
+            } else if session
+                .messages
+                .last()
+                .is_some_and(|m| m.role == "准备发送")
+            {
+                ("准备发送", BLUE)
+            } else if session.scheduled.is_some() {
+                ("定时任务", DIM)
+            } else {
+                continue;
+            };
+            active.push((i, label, color));
+        }
+        active.sort_by_key(|(_, label, _)| match *label {
+            "等待审批" => 0,
+            "运行中" => 1,
+            "正在处理快照" => 2,
+            "准备发送" => 3,
+            _ => 4,
+        });
+        let mut panel = card().child(
+            row()
+                .child(title("进行中的任务"))
+                .child(spacer())
+                .child(jump(cx, "Agent 中心", I::GalleryVerticalEnd, Agents)),
+        );
+        if active.is_empty() {
+            return panel.child(
+                row()
+                    .py_2()
+                    .child(badge(I::Bot).bg(rgb(GRAY)).text_color(rgb(DIM)))
+                    .child(
+                        col()
+                            .gap_1()
+                            .child(text("当前没有活动任务"))
+                            .child(hint("新建对话后，运行状态和待审批任务会显示在这里。")),
+                    ),
+            );
+        }
+        for (i, label, color) in active.iter().copied().take(6) {
+            let session = &self.store.sessions[i];
+            let queued = self.agents.get(&i).map_or(0, |a| a.state.queued_count);
+            panel = panel.child(
+                click(cx, format!("dashboard-task-{i}"), move |s, w, cx| {
+                    s.select(i, w, cx)
+                })
+                .p_2()
+                .gap_2()
+                .child(
+                    div()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(&session.title).truncate())
+                        .child(hint(name(&session.project)).truncate()),
+                )
+                .when(queued > 0, |d| d.child(hint(format!("{queued} 条排队"))))
+                .child(hint(label).text_color(rgb(color)))
+                .child(icon(I::ChevronRight).text_color(rgb(DIM))),
+            );
+        }
+        if active.len() > 6 {
+            panel = panel.child(hint(format!(
+                "另有 {} 个活动任务，可在 Agent 中心查看。",
+                active.len() - 6
+            )));
+        }
+        panel
+    }
+
     pub fn project_row(&self, i: usize, p: &Path, cx: &C) -> Stateful<Div> {
         let path = p.to_owned();
         click(cx, format!("project{i}"), move |s, w, cx| {
@@ -720,72 +850,61 @@ impl Studio {
         .when(p == self.project, |d| d.child(pill("当前")))
         .child(icon(I::ChevronRight).text_color(rgb(DIM)))
     }
-    fn stats(&self, compact: bool, cx: &C) -> Div {
-        let days = self.period;
-        let mut values = vec![0u64; days];
-        let today = chrono::Local::now().date_naive();
-        let mut count = 0;
-        let mut cost = 0.;
-        for s in self.store.sessions.iter().filter(|s| !s.deleted) {
-            cost += s.cost;
-            for m in &s.messages {
-                if let Some(date) = m
-                    .time
-                    .get(..10)
-                    .and_then(|t| chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").ok())
-                {
-                    let age = (today - date).num_days() as usize;
-                    if age < days {
-                        values[days - 1 - age] += m.tokens;
-                        if m.role == "你" {
-                            count += 1;
-                        }
-                    }
-                }
-            }
-        }
-        let max = values.iter().max().copied().unwrap_or(0).max(1);
+    fn stats(&self, compact: bool, usage: &data::UsageSummary, cx: &C) -> Div {
+        let days = usage.days.len();
+        let max = usage
+            .days
+            .iter()
+            .map(|d| d.tokens)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let mut bars = row()
             .items_end()
             .gap_1()
-            .h(px(if compact { 88. } else { 190. }));
-        for (n, v) in values.iter().enumerate() {
+            .h(px(if compact { 94. } else { 190. }));
+        for (n, day) in usage.days.iter().enumerate() {
+            let date = usage.today - chrono::Days::new((days - 1 - n) as u64);
             bars = bars.child(
                 col()
                     .items_center()
                     .flex_1()
-                    .gap_2()
+                    .min_w_0()
+                    .gap_1()
+                    .when(days == 7 && !compact, |d| {
+                        d.child(hint(format_tokens(day.tokens)).truncate())
+                    })
                     .child(
                         div()
-                            .h(px((if compact { 54. } else { 148. })
-                                * (*v as f32 / max as f32)
+                            .h(px((if compact { 60. } else { 138. })
+                                * (day.tokens as f32 / max as f32)
                                 + 3.))
                             .w_full()
-                            .max_w(px(29.))
+                            .max_w(px(30.))
                             .rounded(px(3.))
-                            .bg(rgb(if *v > 0 { BLUE } else { 0xdfe7f4 })),
+                            .bg(rgb(if day.tokens > 0 { BLUE } else { 0xdfe7f4 })),
                     )
-                    .child(hint(if days == 7 || n % 5 == 0 {
-                        (today - chrono::Days::new((days - 1 - n) as u64))
-                            .format("%d")
-                            .to_string()
-                    } else {
-                        " ".into()
-                    })),
+                    .child(
+                        hint(if days == 7 || n % 7 == 0 || n + 1 == days {
+                            date.format("%d").to_string()
+                        } else {
+                            " ".into()
+                        })
+                        .truncate(),
+                    ),
             );
         }
-        let mut d = card()
-            .flex_1()
+        let mut panel = card()
             .min_w_0()
             .child(
-                row().justify_between().child(title("用量概览")).child(
+                row().child(title("Token 趋势")).child(spacer()).child(
                     group()
                         .child(tab(cx, "7 天", days == 7, |s, _, _| {
-                            s.period = 7;
+                            s.set_usage_period(7);
                             Ok(())
                         }))
                         .child(tab(cx, "30 天", days == 30, |s, _, _| {
-                            s.period = 30;
+                            s.set_usage_period(30);
                             Ok(())
                         })),
                 ),
@@ -793,19 +912,169 @@ impl Studio {
             .child(
                 row()
                     .items_baseline()
-                    .child(title(values.iter().sum::<u64>().to_string()).text_size(px(26.)))
+                    .child(title(format_tokens(usage.period.tokens)).text_size(px(25.)))
                     .child(hint("Tokens"))
                     .child(spacer())
-                    .child(hint(format!("{count} 次提问"))),
+                    .child(hint(format!("{} 次提问", usage.period.prompts))),
             )
-            .child(bars);
-        if !compact {
-            d = d.child(hint(format!(
-                "所有项目共 {} 个会话    ·    累计费用 ${cost:.4}    ·    根据 OMP 返回的数据统计",
-                self.store.sessions.len()
-            )));
+            .child(bars)
+            .child(hint(if usage.period.responses == 0 {
+                "此时段暂无 OMP 回复数据".into()
+            } else {
+                format!(
+                    "{} 条已记录回复 · 费用 {}",
+                    usage.period.responses,
+                    usage.period.cost_label()
+                )
+            }));
+        if compact {
+            panel = panel.flex_1().child(
+                click(cx, "usage-more", |s, w, cx| s.go(Usage, w, cx))
+                    .text_color(rgb(BLUE))
+                    .text_size(px(13.))
+                    .child("查看完整用量与模型统计")
+                    .child(icon(I::ChevronRight)),
+            );
         }
-        d
+        panel
+    }
+    fn usage_page(&self, width: f32, usage: &data::UsageSummary, cx: &C) -> Stateful<Div> {
+        let wide = width >= 740.;
+        let today = usage.days.last().cloned().unwrap_or_default();
+        let tiles = (if wide { stretch_row() } else { col() })
+            .gap_3()
+            .child(metric_tile(
+                "今日 Tokens",
+                format_tokens(today.tokens),
+                format!("{} 次提问", today.prompts),
+                wide,
+            ))
+            .child(metric_tile(
+                "累计会话 Tokens",
+                format_tokens(usage.session_tokens),
+                format!("{} 个本地会话", usage.session_count),
+                wide,
+            ))
+            .child(metric_tile(
+                "累计会话费用 · USD",
+                usage.aggregate_cost_label(),
+                "OMP 会话汇总；可能含尚无消息明细的数据",
+                wide,
+            ));
+        let mut models = card().child(
+            row()
+                .child(title(format!("最近 {} 天模型用量", usage.days.len())))
+                .child(spacer())
+                .child(hint("仅按已报告模型归类")),
+        );
+        if usage.models.is_empty() {
+            models = models.child(hint(
+                "暂无模型用量。发送 AI 消息后，运行时返回的真实模型与费用会显示在这里。",
+            ));
+        }
+        for model in &usage.models {
+            models = models.child(
+                col()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .pt_3()
+                    .child(
+                        row()
+                            .child(
+                                text(model.label())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(hint(format!(
+                                "{} Tokens",
+                                format_tokens(model.metric.tokens)
+                            ))),
+                    )
+                    .child(
+                        row()
+                            .child(hint(format!("{} 条回复", model.metric.responses)))
+                            .child(spacer())
+                            .child(hint(format!("费用 {}", model.metric.cost_label()))),
+                    )
+                    .child(
+                        div().w_full().h(px(5.)).bg(rgb(GRAY)).rounded_full().child(
+                            div()
+                                .h_full()
+                                .w(relative(
+                                    (model.metric.tokens as f64 / usage.period.tokens.max(1) as f64)
+                                        .clamp(0., 1.) as f32,
+                                ))
+                                .bg(rgb(BLUE))
+                                .rounded_full(),
+                        ),
+                    ),
+            );
+        }
+        let mut sessions = card().child(
+            row()
+                .child(title("会话用量"))
+                .child(spacer())
+                .child(hint("OMP 会话汇总")),
+        );
+        let mut indexes: Vec<_> = self
+            .store
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.deleted)
+            .collect();
+        indexes.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens));
+        if indexes.is_empty() {
+            sessions = sessions.child(hint("暂无会话历史。"));
+        }
+        for (i, session) in indexes {
+            sessions = sessions.child(
+                click(cx, format!("usage-session-{i}"), move |s, w, cx| {
+                    s.select(i, w, cx)
+                })
+                .p_2()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(&session.title).truncate())
+                        .child(hint(name(&session.project)).truncate()),
+                )
+                .child(
+                    col()
+                        .items_end()
+                        .gap_1()
+                        .child(text(format!("{} Tokens", format_tokens(session.tokens))))
+                        .child(hint(
+                            if session.cost.is_finite()
+                                && session.cost >= 0.
+                                && (session.cost > 0.
+                                    || session.messages.iter().any(|m| {
+                                        m.usage_cost.is_some_and(|v| v.is_finite() && v >= 0.)
+                                    }))
+                            {
+                                format!("${:.4}", session.cost)
+                            } else {
+                                "费用未报告".into()
+                            },
+                        )),
+                )
+                .child(icon(I::ChevronRight).text_color(rgb(DIM))),
+            );
+        }
+        let explanation=col().gap_1().px_1()
+            .child(hint("数据来自实际 OMP 回复和会话汇总。不同模型的费用可能未返回，不将未报告费用视为零。旧会话无法确认模型时单独归为未知。"))
+            .when(usage.unattributed_tokens>0,|d|d.child(hint(format!("另有 {} Tokens 来自运行时会话汇总但缺少逐条消息记录，未计入趋势或模型统计。",format_tokens(usage.unattributed_tokens)))));
+        scroll_list("usage")
+            .gap_4()
+            .child(tiles)
+            .child(self.stats(false, usage, cx))
+            .child(models)
+            .child(sessions)
+            .child(explanation)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1165,8 +1434,11 @@ impl Studio {
                         .child(icon(I::Plus)),
                     )
                     .child(
-                        click(cx, "workbench-term-close", |s, _, _| {
+                        click(cx, "workbench-term-close", |s, w, _| {
                             s.split = false;
+                            if s.focus.is_focused(w) {
+                                w.focus(&s.workbench_focus);
+                            }
                             Ok(())
                         })
                         .p_1()
@@ -1190,6 +1462,15 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut C) -> impl IntoElement {
+        let viewport = w.viewport_size();
+        let fit = self.store.layout.fit(
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            self.collapsed,
+            self.split,
+            self.page == Chat && self.project.is_dir(),
+        );
+        let compact_header = fit.workspace < 750.;
         let label = NAV
             .iter()
             .find(|v| v.0 == self.page)
@@ -1197,8 +1478,8 @@ impl Render for Studio {
             .unwrap_or("代码快照");
         let header = row()
             .h(px(58.))
-            .px_6()
-            .gap_4()
+            .when(compact_header, |d| d.px_3().gap_2())
+            .when(!compact_header, |d| d.px_6().gap_4())
             .border_b_1()
             .border_color(rgb(LINE))
             .flex_shrink_0()
@@ -1212,16 +1493,19 @@ impl Render for Studio {
                 .child(icon(I::PanelLeft)),
             )
             .child(div().h_4().w(px(1.)).bg(rgb(LINE)))
-            .child(title(label))
+            .child(title(label).when(compact_header, |d| d.text_size(px(14.))))
             .child(spacer())
-            .when(self.pending > 0, |d| d.child(hint("处理中…")))
+            .when(self.pending > 0 && !compact_header, |d| {
+                d.child(hint("处理中…"))
+            })
             .child(
                 click(cx, "pick", |s, w, cx| {
                     s.choose(w, cx);
                     Ok(())
                 })
                 .p_2()
-                .max_w(px(250.))
+                .max_w(px(if compact_header { 130. } else { 250. }))
+                .min_w_0()
                 .text_color(rgb(DIM))
                 .child(icon(I::FolderOpen))
                 .child(
@@ -1239,27 +1523,23 @@ impl Render for Studio {
             .child(
                 click(cx, "runtime-status", |s, w, cx| s.go(Settings, w, cx))
                     .child(div().size(px(7.)).rounded_full().bg(rgb(
-                        if self.version.contains("omp/") {
+                        if !self.runtime_path.is_empty() && self.runtime_error.is_empty() {
                             GREEN
                         } else {
                             0xd5982c
                         },
                     )))
-                    .child(hint(&self.version)),
+                    .when(!compact_header, |d| d.child(hint(&self.version))),
             );
         let header = header.when(self.page == Chat, |d| {
             d.child(
-                click(cx, "header-right", |s, _, cx| {
-                    s.toggle_right(cx);
+                click(cx, "header-right", |s, w, cx| {
+                    s.toggle_right_for_window(w, cx);
                     Ok(())
                 })
                 .p_2()
                 .child(icon(I::PanelRight))
-                .text_color(rgb(if self.store.layout.right_visible {
-                    BLUE
-                } else {
-                    DIM
-                })),
+                .text_color(rgb(if fit.right.is_some() { BLUE } else { DIM })),
             )
             .child(
                 click(cx, "header-terminal", |s, w, cx| s.toggle_terminal(w, cx))
@@ -1268,50 +1548,27 @@ impl Render for Studio {
                     .text_color(rgb(if self.split { BLUE } else { DIM })),
             )
         });
-        let body =
-            match self.page {
-                Home => self.dashboard(cx).into_any_element(),
-                Chat => self.chat(w, cx).into_any_element(),
-                Timeline => self.timeline(cx).into_any_element(),
-                History => self.history(cx).into_any_element(),
-                Agents => self.agents_page(cx).into_any_element(),
-                Files => self.file_page(cx).into_any_element(),
-                Git => self.git_page(cx).into_any_element(),
-                Shell => self.shell(cx).into_any_element(),
-                Connect => self.connections(cx).into_any_element(),
-                Settings => self.settings(cx).into_any_element(),
-                Usage => {
-                    scroll_list("usage")
-                        .child(self.stats(false, cx))
-                        .children(self.store.sessions.iter().rev().filter(|s| !s.deleted).map(
-                            |s| {
-                                row()
-                                    .p_3()
-                                    .child(text(&s.title).truncate())
-                                    .child(spacer())
-                                    .child(hint(format!("{} Tokens    ${:.4}", s.tokens, s.cost)))
-                            },
-                        ))
-                        .into_any_element()
-                }
-            };
-        let viewport = w.viewport_size();
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let left = if self.collapsed {
-            64.
-        } else {
-            self.store.layout.left_width.min((vw - 580.).max(190.))
+        let body = match self.page {
+            Home => {
+                let usage = self.usage_summary();
+                self.dashboard(fit.center - 40., &usage, cx)
+                    .into_any_element()
+            }
+            Chat => self.chat(w, cx).into_any_element(),
+            Timeline => self.timeline(cx).into_any_element(),
+            History => self.history(cx).into_any_element(),
+            Agents => self.agents_page(cx).into_any_element(),
+            Files => self.file_page(cx).into_any_element(),
+            Git => self.git_page(cx).into_any_element(),
+            Shell => self.shell(cx).into_any_element(),
+            Connect => self.connections(cx).into_any_element(),
+            Settings => self.settings(cx).into_any_element(),
+            Usage => {
+                let usage = self.usage_summary();
+                self.usage_page(fit.center - 40., &usage, cx)
+                    .into_any_element()
+            }
         };
-        let show_right = self.page == Chat
-            && self.project.is_dir()
-            && self.store.layout.right_visible
-            && vw - left >= 760.;
-        let right = self
-            .store
-            .layout
-            .right_width
-            .min((vw - left - 485.).max(230.));
         let main_body = row()
             .flex_1()
             .min_h_0()
@@ -1322,11 +1579,12 @@ impl Render for Studio {
                 d
             })
             .child(col().flex_1().min_w_0().min_h_0().px_5().py_4().child(body))
-            .when(show_right, |d| {
+            .when(fit.right.is_some(), |d| {
                 d.child(resize_handle(ResizeAxis::Right, cx))
-                    .child(self.right_panel(right, cx))
+                    .child(self.right_panel(fit.right.unwrap(), cx))
             });
         row()
+            .track_focus(&self.workbench_focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if s.shortcut(&e.keystroke, w, cx) {
                     cx.stop_propagation();
@@ -1345,7 +1603,7 @@ impl Render for Studio {
             })
             .text_size(px(14.))
             .text_color(rgb(INK))
-            .child(self.sidebar(left, cx))
+            .child(self.sidebar(fit.left, cx))
             .when(!self.collapsed, |d| {
                 d.child(resize_handle(ResizeAxis::Left, cx))
             })
@@ -1374,12 +1632,9 @@ impl Render for Studio {
                         )
                     })
                     .child(main_body)
-                    .when(self.page == Chat && self.split, |d| {
+                    .when(fit.terminal.is_some(), |d| {
                         d.child(resize_handle(ResizeAxis::Bottom, cx))
-                            .child(self.bottom_panel(
-                                self.store.layout.terminal_height.min((vh - 360.).max(150.)),
-                                cx,
-                            ))
+                            .child(self.bottom_panel(fit.terminal.unwrap(), cx))
                     }),
             )
     }

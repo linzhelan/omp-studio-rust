@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     hash::{Hash, Hasher},
     io::{Read, Write},
@@ -43,6 +44,49 @@ impl LayoutPrefs {
         self.terminal_height = bounded(self.terminal_height, defaults.terminal_height, 150., 480.);
     }
 }
+/// Responsive allocation is transient. Resizing a window never overwrites the
+/// user's chosen dimensions, and both side panels can be restored at a larger size.
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutFit {
+    pub left: f32,
+    pub workspace: f32,
+    pub center: f32,
+    pub right: Option<f32>,
+    pub terminal: Option<f32>,
+}
+
+impl LayoutPrefs {
+    pub fn fit(
+        &self,
+        width: f32,
+        height: f32,
+        collapsed: bool,
+        terminal: bool,
+        chat: bool,
+    ) -> LayoutFit {
+        let width = width.max(320.);
+        let left = if collapsed {
+            64.
+        } else {
+            self.left_width.min((width - 580.).max(190.))
+        };
+        let workspace = (width - left - if collapsed { 0. } else { 5. }).max(0.);
+        // Preserve a full usable composer and 230px files/changes at minimum.
+        let right = (chat && self.right_visible && workspace >= 715.)
+            .then(|| self.right_width.min(workspace - 485.));
+        let center = workspace - right.map_or(0., |right| right + 5.);
+        let terminal =
+            (chat && terminal).then(|| self.terminal_height.min((height - 385.).max(150.)));
+        LayoutFit {
+            left,
+            workspace,
+            center,
+            right,
+            terminal,
+        }
+    }
+}
+
 fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -71,6 +115,7 @@ pub struct Store {
     pub last_project: Option<PathBuf>,
     pub last_session: Option<String>,
     pub layout: LayoutPrefs,
+    pub usage_days: usize,
 }
 impl Default for Store {
     fn default() -> Self {
@@ -91,6 +136,7 @@ impl Default for Store {
             last_project: None,
             last_session: None,
             layout: LayoutPrefs::default(),
+            usage_days: 7,
         }
     }
 }
@@ -128,6 +174,169 @@ pub struct Message {
     pub text: String,
     pub time: String,
     pub tokens: u64,
+    // Only native assistant message_end can populate these fields. Older history
+    // remains unattributed instead of being assigned the session's current model.
+    pub usage_provider: Option<String>,
+    pub usage_model: Option<String>,
+    pub usage_cost: Option<f64>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct UsageMetric {
+    pub tokens: u64,
+    pub responses: usize,
+    pub prompts: usize,
+    pub cost: f64,
+    pub cost_reports: usize,
+}
+
+impl UsageMetric {
+    fn record_response(&mut self, message: &Message) {
+        self.responses += 1;
+        self.tokens = self.tokens.saturating_add(message.tokens);
+        if let Some(cost) = message
+            .usage_cost
+            .filter(|cost| cost.is_finite() && *cost >= 0.)
+        {
+            self.cost = (self.cost + cost).min(f64::MAX);
+            self.cost_reports += 1;
+        }
+    }
+
+    pub fn cost_label(&self) -> String {
+        if self.cost_reports == 0 {
+            "未报告".into()
+        } else if self.cost_reports < self.responses {
+            format!("${:.4}（部分）", self.cost)
+        } else {
+            format!("${:.4}", self.cost)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelUsage {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub metric: UsageMetric,
+}
+impl ModelUsage {
+    pub fn label(&self) -> String {
+        match (&self.provider, &self.model) {
+            (Some(provider), Some(model)) => format!("{provider}/{model}"),
+            (None, Some(model)) => format!("{model} · 服务商未报告"),
+            (Some(provider), None) => format!("{provider} · 模型未报告"),
+            (None, None) => "历史 / 未报告模型".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UsageSummary {
+    pub days: Vec<UsageMetric>,
+    pub period: UsageMetric,
+    pub models: Vec<ModelUsage>,
+    pub session_count: usize,
+    pub session_tokens: u64,
+    pub session_cost: f64,
+    pub has_cost_report: bool,
+    pub unattributed_tokens: u64,
+    pub today: NaiveDate,
+}
+
+impl UsageSummary {
+    /// Per-day and model statistics use individual assistant event records.
+    /// Runtime session aggregates may include older/native history not in Studio,
+    /// so we show those separately and never impute missing timestamps or models.
+    pub fn collect(sessions: &[Session], today: NaiveDate, days: usize) -> Self {
+        let days = if days == 30 { 30 } else { 7 };
+        let mut summary = Self {
+            days: vec![UsageMetric::default(); days],
+            period: UsageMetric::default(),
+            models: Vec::new(),
+            session_count: 0,
+            session_tokens: 0,
+            session_cost: 0.,
+            has_cost_report: false,
+            unattributed_tokens: 0,
+            today,
+        };
+        let mut models = BTreeMap::<(Option<String>, Option<String>), UsageMetric>::new();
+        let mut all_event_tokens = 0u64;
+        for session in sessions.iter().filter(|s| !s.deleted) {
+            summary.session_count += 1;
+            summary.session_tokens = summary.session_tokens.saturating_add(session.tokens);
+            if session.cost.is_finite() && session.cost >= 0. {
+                summary.session_cost = (summary.session_cost + session.cost).min(f64::MAX);
+                summary.has_cost_report |= session.cost > 0.;
+            }
+            for message in &session.messages {
+                if message.role == "OMP" {
+                    all_event_tokens = all_event_tokens.saturating_add(message.tokens);
+                    summary.has_cost_report |= message
+                        .usage_cost
+                        .is_some_and(|cost| cost.is_finite() && cost >= 0.);
+                }
+                let Some(date) = message
+                    .time
+                    .get(..10)
+                    .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+                else {
+                    continue;
+                };
+                let age = (today - date).num_days();
+                if age < 0 || age >= days as i64 {
+                    continue;
+                }
+                let day = &mut summary.days[days - 1 - age as usize];
+                if message.role == "你" {
+                    day.prompts += 1;
+                    summary.period.prompts += 1;
+                } else if message.role == "OMP" {
+                    day.record_response(message);
+                    summary.period.record_response(message);
+                    let provider = message
+                        .usage_provider
+                        .as_ref()
+                        .filter(|value| !value.is_empty())
+                        .cloned();
+                    let model = message
+                        .usage_model
+                        .as_ref()
+                        .filter(|value| !value.is_empty())
+                        .cloned();
+                    models
+                        .entry((provider, model))
+                        .or_default()
+                        .record_response(message);
+                }
+            }
+        }
+        summary.unattributed_tokens = summary.session_tokens.saturating_sub(all_event_tokens);
+        summary.models = models
+            .into_iter()
+            .map(|((provider, model), metric)| ModelUsage {
+                provider,
+                model,
+                metric,
+            })
+            .collect();
+        summary.models.sort_by(|a, b| {
+            b.metric
+                .tokens
+                .cmp(&a.metric.tokens)
+                .then_with(|| b.metric.responses.cmp(&a.metric.responses))
+        });
+        summary
+    }
+
+    pub fn aggregate_cost_label(&self) -> String {
+        if self.has_cost_report {
+            format!("${:.4}", self.session_cost)
+        } else {
+            "未报告".into()
+        }
+    }
 }
 
 pub fn now() -> String {
@@ -154,6 +363,9 @@ impl Session {
             text,
             time: self.updated.clone(),
             tokens: 0,
+            usage_provider: None,
+            usage_model: None,
+            usage_cost: None,
         });
     }
     pub fn last_activity(&self) -> &str {
@@ -213,6 +425,9 @@ impl Store {
         }
         let mut store: Self = serde_json::from_slice(&fs::read(path)?)?;
         store.layout.normalize();
+        if store.usage_days != 30 {
+            store.usage_days = 7;
+        }
         Ok(store)
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -489,6 +704,64 @@ impl Document {
 mod tests {
     use super::*;
     #[test]
+    fn usage_distinguishes_legacy_and_native_models() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let mut store = Store::default();
+        let i = store.create(Path::new("demo"));
+        let session = &mut store.sessions[i];
+        session.model = "must-not-be-inferred".into();
+        session.tokens = 300;
+        session.cost = 0.25;
+        session.add("你", "question");
+        session.messages.last_mut().unwrap().time = "2026-12-31 10:00".into();
+        session.add("OMP", "older");
+        let msg = session.messages.last_mut().unwrap();
+        msg.time = "2026-12-30 10:00".into();
+        msg.tokens = 40;
+        session.add("OMP", "new");
+        let msg = session.messages.last_mut().unwrap();
+        msg.time = "2026-12-31 10:01".into();
+        msg.tokens = 60;
+        msg.usage_provider = Some("native".into());
+        msg.usage_model = Some("example".into());
+        msg.usage_cost = Some(0.125);
+        session.add("OMP", "future");
+        let msg = session.messages.last_mut().unwrap();
+        msg.time = "2027-01-01 10:00".into();
+        msg.tokens = 20;
+        let usage = UsageSummary::collect(&store.sessions, today, 7);
+        assert_eq!(usage.period.tokens, 100);
+        assert_eq!(usage.period.responses, 2);
+        assert_eq!(usage.period.prompts, 1);
+        assert_eq!(usage.period.cost_reports, 1);
+        assert_eq!(usage.days.last().unwrap().tokens, 60);
+        assert_eq!(usage.session_tokens, 300);
+        assert_eq!(usage.session_cost, 0.25);
+        assert_eq!(usage.unattributed_tokens, 180);
+        assert_eq!(usage.models[0].label(), "native/example");
+        assert_eq!(usage.models[1].label(), "历史 / 未报告模型");
+        assert_eq!(usage.models[1].metric.cost_label(), "未报告");
+    }
+    #[test]
+    fn usage_empty_deleted_and_invalid_cost() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let mut store = Store::default();
+        let i = store.create(Path::new("test"));
+        store.sessions[i].deleted = true;
+        store.sessions[i].tokens = 500;
+        let i = store.create(Path::new("test"));
+        store.sessions[i].add("OMP", "zero");
+        let m = store.sessions[i].messages.last_mut().unwrap();
+        m.time = "2026-12-31 00:00".into();
+        m.usage_cost = Some(-1.);
+        let usage = UsageSummary::collect(&store.sessions, today, 99);
+        assert_eq!(usage.days.len(), 7);
+        assert_eq!(usage.session_count, 1);
+        assert_eq!(usage.session_tokens, 0);
+        assert_eq!(usage.period.cost_reports, 0);
+        assert_eq!(usage.aggregate_cost_label(), "未报告");
+    }
+    #[test]
     fn history() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::default();
@@ -528,6 +801,24 @@ mod tests {
         s.remove_recent(&a);
         assert_eq!(s.sessions.len(), 2, "移出项目不能删除历史会话");
         assert_eq!(s.restore_session(&a), Some(first));
+    }
+    #[test]
+    fn responsive_layout_keeps_preferences() {
+        let mut layout = LayoutPrefs::default();
+        layout.left_width = 360.;
+        layout.right_width = 420.;
+        layout.terminal_height = 400.;
+        let narrow = layout.fit(900., 620., false, true, true);
+        assert!(narrow.right.is_none());
+        assert!(narrow.workspace >= 560.);
+        let collapsed = layout.fit(900., 620., true, true, true);
+        assert!(collapsed.right.is_some());
+        assert!(collapsed.center >= 480.);
+        let wide = layout.fit(1800., 1000., false, true, true);
+        assert_eq!(wide.left, 360.);
+        assert_eq!(wide.right, Some(420.));
+        assert_eq!(wide.terminal, Some(400.));
+        assert_eq!(layout.fit(1800., 1000., false, true, false).right, None);
     }
     #[test]
     fn layout_pref_defaults_and_clamps() {
