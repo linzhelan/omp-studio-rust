@@ -795,7 +795,7 @@ impl Studio {
                 }
             }
         }
-        panel.child(hint("账号由 OMP 自动选择与轮换。添加 API Key 或 OAuth 请走官方登录。OMP 原生 RPC 不支持秘密输入；Studio 不会通过普通输入框接收密钥。Vault 加密由 OMP 设置 auth.encrypt: true 控制。"))
+        panel.child(hint("账号由 OMP 自动选择与轮换。添加账号请走官方登录；Studio 设置表单不采集密钥。OMP RPC 不支持安全秘密输入。"))
     }
     fn runtime_settings(&self, cx: &C) -> Div {
         col().gap_4().child(card()
@@ -819,7 +819,14 @@ impl Studio {
                 .child(row()
                     .child(btn(cx,"官方渠道检查（不安装）",I::Redo2,|s,w,cx|s.settings_terminal("OMP 官方更新检查",&["update","--check"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
-                .child(hint("官方登录支持 OAuth 和提供商实际支持的密钥输入；请在 OMP 中完成。Vault 加密是否启用由 OMP 配置与操作系统决定。")))
+                .child(hint("官方登录支持 OAuth 和服务商实际支持的密钥输入。在 Windows 中，OMP 可使用 Windows 凭据管理器保护其加密主密钥。")))
+            .child(card().child(section_title("凭据安全","Studio 设置表单不采集或保存 API Key。请在 OMP 官方登录中完成输入。"))
+                .child(hint("建议先在操作系统中确认凭据管理器可用，并在 OMP 中将 auth.encrypt 设为 true。以下按钮只检查该设置偏好，不读取 API Key、主密钥或账号凭据。"))
+                .child(row()
+                    .child(btn(cx,"检查加密偏好",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 凭据加密设置",&["config","get","auth.encrypt"],w,cx)))
+                    .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
+                .child(hint("需要启用加密偏好时，可在 OMP 终端运行：omp config set auth.encrypt true"))
+                .child(text("注意：auth.encrypt=true 不代表已成功加密。如果操作系统凭据库不可用，OMP 19.9.2 仍可能写入未加密凭据；不能将该设置视为加密成功证明。").text_color(rgb(RED))))
             .child(self.accounts_settings(cx))
             .child(self.runtime_update_card(cx))
     }
@@ -1062,7 +1069,7 @@ impl Studio {
             .child(choice(cx,"auth-none","无认证 / 本地",state.provider_auth==Auth::None,|s,_,_|{s.settings_panel.provider_auth=Auth::None;Ok(())}))
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
             .when(state.provider_auth==Auth::Env,|d|d.child(field(self,"provider_env","API Key 环境变量名（如 MY_PROVIDER_KEY，不填写密钥本身）")))
-            .child(hint("内置服务商账户请在 Runtime 页面登录；自定义密钥由系统环境或 OMP 自身凭据管理，Studio 不储存明文。"))
+            .child(hint("内置服务商请使用 Runtime 页面的 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 设置表单不采集密钥。工具启用的 OMP 会话启动的命令可能继承环境变量，请仅在可信环境中使用。"))
             .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
             .child(field(self,"provider_label","模型显示名（可选）"))
             .child(row().child(field(self,"provider_context","上下文 Token").flex_1().min_w_0())
