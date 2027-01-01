@@ -159,4 +159,4 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 
 2027-01-02，[第三版 0.1.1](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-282bbb9b) 源码 `282bbb9b733edd387455e0e51a40e5d623e7af84` 已公开发布。Windows [CI 53207016838](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016838) 两项任务成功：五项门禁，96 通过、0 失败、3 外部测试忽略；便携 ZIP 五份 payload 与构建完全一致；**实际 per-user MSI 安装、版本、开始菜单快捷方式、原生 Windows 窗口启动、正常关闭、实际卸载及文件/快捷方式清理全部成功**（hosted Windows runner 日志）。仍未在真实用户设备验证不同 DPI/IME，未测试已有安装升级。发布清单自身 SHA256 与 API 一致，MSI 204484608 字节、ZIP 208125241 字节，两个摘要均与发布 API 一致。
 
-第三轮本机 Linux `cargo build --release --locked --offline` 成功（58 MiB 主程序，不含 OMP）；与先前 fmt/check/clippy/test 102 项组成全五项门禁，两个官方 OMP 回环烟测另通过。新增 Linux [CI 53207016762](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016762) 已过前四项，release 正在运行；以任务最终结果为准。
+第三轮本机 Linux `cargo build --release --locked --offline` 成功（58 MiB 主程序，不含 OMP）；与先前 fmt/check/clippy/test 102 项组成全五项门禁，两个官方 OMP 回环烟测另通过。新增 Linux [CI 53207016762](https://github.com/linzhelan/omp-studio-rust/actions/runs/53207016762) 五项全部通过，102 通过、0 失败、3 忽略，release 构建成功。

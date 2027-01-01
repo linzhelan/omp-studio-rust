@@ -468,14 +468,6 @@ impl Studio {
                                     .h_8()
                                     .px_2()
                                     .child("重命名"),
-                                )
-                                .child(
-                                    click(cx, format!("archive-{j}"), move |s, _, _| {
-                                        s.archive_session(j)
-                                    })
-                                    .h_8()
-                                    .px_2()
-                                    .child("归档对话"),
                                 );
                             menu = menu.child(
                                 click(cx, format!("native-fork-{j}"), move |s, _, _| {
@@ -492,6 +484,14 @@ impl Studio {
                                         "创建原生会话分支"
                                     },
                                 ),
+                            );
+                            menu = menu.child(
+                                click(cx, format!("archive-{j}"), move |s, _, _| {
+                                    s.archive_session(j)
+                                })
+                                .h_8()
+                                .px_2()
+                                .child("归档对话"),
                             );
                             if let Some(origin) = &session.fork_origin
                                 && let Some(parent) =
@@ -605,6 +605,13 @@ impl Studio {
                         .text_size(px(13.))
                         .truncate(),
                     )
+                    .when(!self.runtime_error.is_empty(),|d|d.child(
+                        col().gap_1()
+                            .child(text("尚未找到可用的本地 OMP Runtime").text_color(rgb(RED)))
+                            .child(hint("Windows 用户请使用完整的官方 ZIP / MSI（含 omp.exe），或选择已安装的 OMP；Studio 不会自动下载运行时。"))
+                            .child(btn(cx,"设置本地 Runtime",I::Settings,|s,w,cx|{s.settings_panel.select_runtime();s.go(Settings,w,cx)}))
+                    ))
+                    .when(self.runtime_path.is_empty()&&self.runtime_error.is_empty(),|d|d.child(hint("正在本地检测随包或已安装的 OMP Runtime，不联网。")))
                     .child(
                         row()
                             .mt_2()
@@ -1497,15 +1504,18 @@ impl Render for Studio {
             )
             .child(div().h_4().w(px(1.)).bg(rgb(LINE)))
             .child(
-                click(cx, "runtime-status", |s, w, cx| s.go(Settings, w, cx))
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(
-                        if !self.runtime_path.is_empty() && self.runtime_error.is_empty() {
-                            GREEN
-                        } else {
-                            0xd5982c
-                        },
-                    )))
-                    .when(!compact_header, |d| d.child(hint(&self.version))),
+                click(cx, "runtime-status", |s, w, cx| {
+                    s.settings_panel.select_runtime();
+                    s.go(Settings, w, cx)
+                })
+                .child(div().size(px(7.)).rounded_full().bg(rgb(
+                    if !self.runtime_path.is_empty() && self.runtime_error.is_empty() {
+                        GREEN
+                    } else {
+                        0xd5982c
+                    },
+                )))
+                .when(!compact_header, |d| d.child(hint(&self.version))),
             );
         let header = header.when(self.page == Chat, |d| {
             d.child(

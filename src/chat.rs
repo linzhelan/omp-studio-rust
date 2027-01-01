@@ -23,6 +23,13 @@ pub struct TranscriptView {
     search_scroll: ScrollHandle,
 }
 
+/// Plain conversation runs OMP without project tools. Do not require a Git
+/// repository or invalidate another tool session's snapshot for that mode.
+/// Native slash/shell actions remain conservatively treated as mutating.
+fn may_mutate_project(readonly: bool, prompt: &str) -> bool {
+    !readonly || prompt.trim_start().starts_with(['/', '!'])
+}
+
 pub fn transcript_position(scroll: &ScrollHandle) -> Position {
     Position {
         offset: f32::from(scroll.offset().y.abs()),
@@ -651,7 +658,8 @@ impl Studio {
         // Copy only the exact in-band image blocks that will go in this RPC prompt.
         // Persist them only after the corresponding dispatch succeeds.
         let image_blocks = v["images"].clone();
-        if self.store.checkpoints && !running {
+        let may_mutate = may_mutate_project(self.store.sessions[i].readonly, &text);
+        if self.store.checkpoints && !running && may_mutate {
             let ticket = self.begin_project_io(&project, "任务前快照")?;
             let session_id = self.store.sessions[i].id.clone();
             let mut display = text.clone();
@@ -697,10 +705,10 @@ impl Studio {
                                 s.store.sessions[i].messages[message_idx].role = "发送失败".into();
                                 s.store.sessions[i].messages[message_idx]
                                     .text
-                                    .push_str(&format!("\n快照失败：{error:#}"));
+                                    .push_str(&format!("\n快照失败：{error:#}。任务未发送。请检查 Git 仓库与权限，或在设置中明确关闭任务前快照后重试。"));
                                 s.invalidate_transcript_search(i, message_idx);
                             }
-                            s.report(Err(error));
+                            s.report(Err(error.context("任务未发送：代码快照需要可用的 Git 仓库；请检查 Git 或明确关闭任务前快照")));
                             s.dirty = true;
                             return;
                         }
@@ -762,7 +770,9 @@ impl Studio {
         }
         let snapshot = None;
         self.agent(i)?.send(v)?;
-        self.invalidate_project_snapshots(&project, "并发或排队任务，无法安全归因文件修改");
+        if may_mutate {
+            self.invalidate_project_snapshots(&project, "并发或排队任务，无法安全归因文件修改");
+        }
         let s = &mut self.store.sessions[i];
         if s.title == "新对话" {
             s.title = text.lines().next().unwrap_or("").chars().take(32).collect();
@@ -2808,7 +2818,15 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 
 #[cfg(test)]
 mod tests {
-    use super::{message_matches, prompt_history};
+    use super::{may_mutate_project, message_matches, prompt_history};
+
+    #[test]
+    fn plain_readonly_chat_needs_no_git_snapshot() {
+        assert!(!may_mutate_project(true, "hello @src/main.rs"));
+        assert!(may_mutate_project(true, "  /native-command"));
+        assert!(may_mutate_project(true, "!command"));
+        assert!(may_mutate_project(false, "hello"));
+    }
 
     #[test]
     fn prompt_history_is_local_unique_and_never_uses_tool_output() {

@@ -339,7 +339,18 @@ impl Agent {
         c.current_dir(s.project.canonicalize()?)
             .args(["--mode", "rpc-ui", "--session-id", &s.id]);
         if s.readonly {
-            c.arg("--no-tools").arg("--untrusted-project");
+            // Match the plain-chat safety boundary: do not load project or
+            // user extension/skill hooks that could otherwise mutate files.
+            // Explicit native commands still pass the UI's command guard.
+            c.args([
+                "--no-tools",
+                "--untrusted-project",
+                "--no-extensions",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+                "--no-lsp",
+            ]);
         } else if !s.follow_runtime_approval {
             // The supported official OMP mode requests approval for actionable tools.
             // Never downgrade automatically if an older runtime rejects the option.

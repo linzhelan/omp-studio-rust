@@ -82,6 +82,12 @@ impl Drop for ActiveProbe {
     }
 }
 impl Panel {
+    pub fn select_runtime(&mut self) {
+        self.section = Section::Runtime;
+    }
+    pub fn poll_update_progress(&mut self) -> bool {
+        self.updates.progress_changed()
+    }
     pub fn needs_refresh(&self) -> bool {
         !self.attempted && !self.busy
     }
