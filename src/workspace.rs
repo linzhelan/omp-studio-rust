@@ -209,13 +209,21 @@ pub fn create_entry(
     is_directory: bool,
 ) -> Result<PathBuf> {
     let (root, target) = inside_directory(root, relative)?;
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    // Windows 设备名即使带后缀也不是普通文件名；跨平台统一拒绝。
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
     ensure!(
         !name.trim().is_empty()
             && name != "."
             && name != ".."
             && !name.contains(['/', '\\', ':', '\0'])
             && !name.ends_with(['.', ' '])
-            && !name.eq_ignore_ascii_case(".git"),
+            && !name.eq_ignore_ascii_case(".git")
+            && !name.chars().any(char::is_control)
+            && !reserved,
         "请输入一个有效的文件名，不包含目录分隔符"
     );
     let path = target.join(name);
@@ -747,8 +755,12 @@ impl Terminal {
             let current = self.parser.screen().contents_formatted();
             self.parser = vt100::Parser::new(rows, cols, 3000);
             self.process(&current);
-        } else {
+        } else if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.parser.screen_mut().set_size(rows, cols);
+        }))
+        .is_err()
+        {
+            self.parser = vt100::Parser::new(rows, cols, 3000);
         }
         self.selection = None;
         Ok(true)
@@ -974,6 +986,9 @@ mod tests {
         git(p, &["add", "--", "a b"]).unwrap();
         assert!(diff(p, "a b", "A ").unwrap().contains("+hello"));
         assert_eq!(Repo::read(p).unwrap().staged(), 1);
+        git(p, &["reset", "--", "a b"]).unwrap();
+        assert_eq!(Repo::read(p).unwrap().changes[0].0, "??");
+        git(p, &["add", "--", "a b"]).unwrap();
         git(p, &["commit", "-m", "first"]).unwrap();
         let repo = Repo::read(p).unwrap();
         assert_eq!(repo.commits[0].subject, "first");
@@ -1010,6 +1025,8 @@ mod tests {
         );
         assert_eq!(search_content(p, "world").unwrap().hits[0].1, 2);
         assert!(create_entry(p, Path::new("src"), "../escape", false).is_err());
+        assert!(create_entry(p, Path::new("src"), "CON.txt", false).is_err());
+        assert!(create_entry(p, Path::new("src"), "bad\nname", false).is_err());
         let path = create_entry(p, Path::new("src"), "new.rs", false).unwrap();
         assert_eq!(path, PathBuf::from("src/new.rs"));
         assert!(create_entry(p, Path::new("src"), "new.rs", false).is_err());
@@ -1063,5 +1080,73 @@ mod tests {
         push_current(&p, Some("origin")).unwrap();
         assert!(git(&remote, &["show-ref", "--verify", "refs/heads/test-branch"]).is_ok());
         push_current(&p, None).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_pty_resize_unicode_colors_selection_and_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.cwd(d.path());
+        let mut terminal =
+            Terminal::spawn(d.path(), "", Launch::Shell(String::new()), cmd).unwrap();
+        assert!(terminal.resize(12, 70).unwrap());
+        assert_eq!(terminal.size(), (12, 70));
+        terminal
+            .input("stty size; printf '\\033[31m中文\\033[0m\\n'; exit\r")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            terminal.poll();
+            let text = terminal.contents();
+            if terminal.closed && text.lines().any(|line| line.trim() == "中文") {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(terminal.closed, "PTY did not exit");
+        let text = terminal.contents();
+        assert!(text.lines().any(|line| line.trim() == "12 70"), "{text}");
+        assert!(text.lines().any(|line| line.trim() == "中文"), "{text}");
+        let row = terminal
+            .parser
+            .screen()
+            .rows(0, 70)
+            .position(|line| line.starts_with("中文"))
+            .unwrap() as u16;
+        assert!(
+            terminal.spans()[row as usize]
+                .iter()
+                .any(|span| span.text.contains("中文") && span.style.fg == ANSI[1])
+        );
+        terminal.select_start(row, 0, false);
+        terminal.select_end(row, 3);
+        assert_eq!(terminal.selected_text().as_deref(), Some("中文"));
+        terminal.restart().unwrap();
+        assert_eq!(terminal.size(), (12, 70));
+        assert!(!terminal.closed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_external_tree_is_not_read_or_created() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "external_unique").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked")).unwrap();
+        assert!(
+            !directory(root.path(), Path::new(""))
+                .unwrap()
+                .paths
+                .contains(&PathBuf::from("linked"))
+        );
+        assert!(directory(root.path(), Path::new("linked")).is_err());
+        assert!(
+            search_content(root.path(), "external_unique")
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert!(create_entry(root.path(), Path::new("linked"), "new.txt", false).is_err());
+        assert!(!outside.path().join("new.txt").exists());
     }
 }
