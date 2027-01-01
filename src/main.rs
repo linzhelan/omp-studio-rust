@@ -441,6 +441,14 @@ impl Studio {
         w.on_window_should_close(cx, move |_, cx| {
             handle
                 .update(cx, |studio, cx| {
+                    // A fork temporarily owns the native Agent on a worker
+                    // thread; do not exit before it is reaped and its new
+                    // journal identity is either registered or rejected.
+                    if !studio.forking_sessions.is_empty() {
+                        studio.info("正在核验原生会话分支；请等待结束后再关闭工作台。");
+                        cx.notify();
+                        return false;
+                    }
                     if let Err(error) = studio.check_doc(cx) {
                         studio.page = Files;
                         studio.report(Err(error));
