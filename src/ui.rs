@@ -1453,6 +1453,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut C) -> impl IntoElement {
+        self.sync_runtime_setting_field(w, cx);
         let viewport = w.viewport_size();
         let fit = self.store.layout.fit(
             f32::from(viewport.width),

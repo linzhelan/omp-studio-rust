@@ -466,6 +466,7 @@ impl Studio {
                     }
                     studio.keep_draft(cx);
                     studio.stop_update_watch_on_close();
+                    studio.cancel_runtime_operation_on_close();
                     studio.flush_save();
                     true
                 })
@@ -1525,6 +1526,7 @@ impl Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.stop_update_watch_on_close();
+        self.cancel_runtime_operation_on_close();
         for i in self.pending_snapshots.keys().copied().collect::<Vec<_>>() {
             self.invalidate_snapshot(i, "应用关闭，任务未确认结束");
         }
