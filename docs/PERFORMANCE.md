@@ -85,3 +85,7 @@ print(f"{cpu_one_core:.2f}% one-core; {rss:.1f} MiB RSS")
 - 性能补丁完整 release 构建通过，修改的 9 个 Rust 文件 `rustfmt --check` 与 `git diff --check` 通过。
 - 独立 Rust transcript 单测 8/8；使用实际一层目录读取代码与 ignore 的独立 offline file-tree 单测 7/7。包括分页覆盖、读者离开尾部后的固定页、流式 layout 增长、相同位置校正去重、Unicode/行数双限、刷新未变化不重绘、实际变更/删除恢复、安全路径。
 - 本次数字是 Linux 真实桌面运行证据，非性能 SLA。
+
+### 最终整合 0.1.2 追加复测
+
+使用第四版最终源码 b5d3f0dc 对应 Linux release（包含 ordinary-folder 快照与全部第四轮集成功能），新的 100003 条合成历史，实际窗口有 1971 个颜色，点击静态区域自然失焦后连续 8 秒：进程 CPU 1.75%（单个逻辑核为 100%），当时 RSS 181.1 MiB。仍是 Linux 软件 Vulkan 的一次可复现实测，不是 Windows 或硬件 GPU 性能保证。

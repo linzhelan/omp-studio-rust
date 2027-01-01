@@ -81,3 +81,5 @@ cargo build --release --locked
 ### 第四轮预览 0.1.2
 
 完整原生会话分支、实际子 Agent 输出与父工具归属、13 分类设置和断点续传、普通目录安全快照、测量驱动的长消息/空闲优化均已合入独立集成分支；123 项常规测试通过，真实官方 OMP + localhost 的原生分支、Agent Hub、只对话、Git AI 烟测通过，实际普通非 Git 项目原生审批、写入、审查、备份恢复已验证。包含 ordinary-folder v2 的最终 Linux 本地五项门禁全部通过，并重新通过四项官方 OMP localhost 烟测；第四轮 hosted Windows/Linux 自动 release 门禁即将运行。尚需按实际 native entry 分支、安全 GUI 密钥存储、MCP 精确会话工具可观察性及后续 Windows 用户设备 DPI/IME 检验；不伪造 RPC 不支持的行为。
+
+第四版 0.1.2 已公开发布（[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-b5d3f0dc)），[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477236) / [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477262) 全部门禁通过；实际 Windows 原生窗口/安装卸载与官方发布摘要核验通过。第五轮将继续实际指定原生消息节点分支、MCP 当前会话状态与可靠控制、Skills 端到端、安全密钥和更新检测；仍不扩大至用户明确不开发的功能。

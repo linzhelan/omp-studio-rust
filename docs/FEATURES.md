@@ -181,3 +181,7 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - Linux 全部实际整合源码 `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline`、`TMPDIR=/dev/shm cargo test --locked --offline` 通过（123 通过、0 失败、5 项外部烟测默认忽略）；debug build 成功。此测试环境的常规临时目录含沙箱合成 .git，使用真正没有 Git 祖先的独立临时目录测试 plain v2。包含 plain v2 的最终 `cargo build --release --locked --offline` 实际通过（Linux 主程序 61446784 字节，不含 OMP）；Linux 本地五项门禁全部成功。
 - 实际原生 Linux GUI 普通非 Git 项目、快照开启、工具模式默认每次询问：通过校验过的官方 OMP 19.9.2 + localhost 模拟模型发起 write 工具，界面真实单次批准后创建 written.txt；原生快照识别唯一新增文件 +1/-0、[左右 Diff](plain-folder-review.png)、[明确恢复确认](plain-folder-confirm.png)；实际恢复后 written.txt 已不存在、原 fixture.txt 内容完整，恢复前备份文件实际存在且包含真实新增内容。未连接生产服务商或使用真实凭据。
 - 原生 fork/Agent Hub/普通聊天/Git AI 四项默认忽略的官方 Runtime 烟测在包含普通目录快照的最终 0.1.2 集成源码重新实际全部通过（各 1 passed；官方 OMP 19.9.2、独立 localhost 测试模型和隔离配置），仅公共运行时元数据联网烟测未重复。真实 Windows 机器不同 DPI、中文输入法、商业模型和系统凭据库仍未验收。
+
+### 0.1.2 第四版实际交付
+
+[第四版 Windows 下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-b5d3f0dc) 对应 `b5d3f0dc8c6de0a37928f4d440a08ce80585116e`。实际 [Windows CI 53211477236](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477236) 和 [Linux CI 53211477262](https://github.com/linzhelan/omp-studio-rust/actions/runs/53211477262) 均完成全部五项门禁；Windows 116 passed / 5 ignored，Linux 123 passed / 5 ignored，0 failed。Windows 实际 MSI per-user 安装/版本/快捷方式、可见原生窗口启动/正常关闭、实际卸载与便携 ZIP payload 比对均成功。已核实实际发布 MSI 204656640 字节、ZIP 208302334 字节，下载的 SHA256SUMS 本身及其中两项摘要和官方 GitHub API 一致。旧 MSI 升级路径和物理设备 DPI/IME 仍待真实测试。

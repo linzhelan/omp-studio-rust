@@ -6,11 +6,11 @@
 
 ## Windows 预览下载与安全提示
 
-OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。第二版 [windows-preview-5908d27c](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 已修复：默认设置 inventory 纯本地、无 OMP 子进程、无自动模型/插件查询，主动模型目录查询需二次明确确认。请使用第三版 0.1.1 取代首版，修复已保留；第三版 Windows 五项构建检查和 hosted Windows 实际安装、启动原生窗口、正常关闭、卸载均成功。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
+OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。第二版 [windows-preview-5908d27c](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 已修复：默认设置 inventory 纯本地、无 OMP 子进程、无自动模型/插件查询，主动模型目录查询需二次明确确认。请使用第四版 0.1.2 取代首版，修复已保留；第四版 Windows/Linux 五项构建检查和 hosted Windows 实际安装、启动原生窗口、正常关闭、卸载均成功。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
 
 ## Windows 快速开始
 
-1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。第三版 0.1.1：[免安装 ZIP](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-282bbb9b/OMP-Studio-Windows-x64.zip)、[MSI 安装程序](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-282bbb9b/OMP-Studio-Windows-x64.msi)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-282bbb9b/SHA256SUMS.txt)。可将 ZIP 解压至新目录试用；安装前结束旧程序中的任务并保存文件。0.1.1 已在 Windows hosted runner 实际完成干净安装/启动/关闭/卸载，未单独实测旧 MSI 升级路径。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
+1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。第四版 0.1.2：[免安装 ZIP](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-b5d3f0dc/OMP-Studio-Windows-x64.zip)、[MSI 安装程序](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-b5d3f0dc/OMP-Studio-Windows-x64.msi)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-b5d3f0dc/SHA256SUMS.txt)。可将 ZIP 解压至新目录试用；安装前结束旧程序中的任务并保存文件。0.1.2 已在 Windows hosted runner 实际完成干净安装/启动/关闭/卸载，未单独实测旧 MSI 升级路径。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 登录账号」。在终端右上角点击向上箭头查看服务商列表，输入对应序号，按回车并按提示授权。之后回到工作台新建对话。
