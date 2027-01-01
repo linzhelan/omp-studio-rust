@@ -6,6 +6,13 @@ mod native;
 pub(crate) mod probe;
 #[path = "settings_update.rs"]
 mod updates;
+// Experimental implementation, intentionally unreachable until verified release gates pass.
+#[allow(dead_code)]
+#[path = "settings_secure_import.rs"]
+mod secure_import;
+#[allow(dead_code)]
+#[path = "settings_secure_import_ui.rs"]
+mod secure_import_ui;
 use super::*;
 use native::{
     Auth, Inventory, McpEdit, McpRow, ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow,
@@ -1722,6 +1729,7 @@ impl Studio {
                         s.settings_terminal("OMP 登录",&["login"],w,cx)
                     })))))
             .child(self.auth_security_card(cx))
+            .child(secure_import_ui::availability_card())
             .child(self.accounts_settings(cx))
             .child(self.runtime_update_card(cx))
     }
