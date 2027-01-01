@@ -1179,7 +1179,7 @@ impl Studio {
                                 s.store.layout.right_changes = false;
                                 s.preview_generation = s.preview_generation.wrapping_add(1);
                                 s.right_preview = None;
-                                s.index(cx);
+                                s.refresh_tree(true);
                                 Ok(())
                             }))
                             .child(tab(cx, "变更", changes, |s, _, _| {
@@ -1196,7 +1196,7 @@ impl Studio {
                             if s.store.layout.right_changes {
                                 s.refresh_git();
                             } else {
-                                s.index(cx);
+                                s.refresh_tree(true);
                             }
                             Ok(())
                         })
@@ -1269,64 +1269,9 @@ impl Studio {
             panel = panel.child(
                 row()
                     .child(icon(I::FolderClosed))
-                    .child(
-                        hint(if self.file_dir.as_os_str().is_empty() {
-                            name(&self.project)
-                        } else {
-                            self.file_dir.display().to_string()
-                        })
-                        .truncate()
-                        .flex_1(),
-                    )
-                    .when(!self.file_dir.as_os_str().is_empty(), |d| {
-                        let parent = self.file_dir.parent().unwrap_or(Path::new("")).to_owned();
-                        d.child(
-                            click(cx, "right-parent", move |s, w, cx| {
-                                s.enter_directory(parent.clone(), w, cx)?;
-                                s.page = Chat;
-                                s.right_preview = None;
-                                s.preview_generation = s.preview_generation.wrapping_add(1);
-                                Ok(())
-                            })
-                            .p_1()
-                            .child(icon(I::ChevronUp)),
-                        )
-                    }),
+                    .child(hint(name(&self.project)).truncate().flex_1()),
             );
-            if self.file_loading {
-                entries = entries.child(hint("正在读取文件…"));
-            }
-            if self.file_truncated {
-                entries = entries.child(hint("仅展示部分结果；可在文件页搜索更多。"));
-            }
-            if self.files.is_empty() && !self.file_loading {
-                entries = entries.child(hint("此目录暂无可显示的文件"));
-            }
-            let dirty_docs = self.dirty_documents(cx);
-            for (n, path) in self.files.iter().enumerate() {
-                let folder = self.file_dirs.contains(path);
-                let p = path.clone();
-                entries = entries.child(
-                    click(cx, format!("right-file-{n}"), move |s, w, cx| {
-                        if folder {
-                            s.enter_directory(p.clone(), w, cx)?;
-                            s.page = Chat;
-                            s.right_preview = None;
-                            s.preview_generation = s.preview_generation.wrapping_add(1);
-                        } else {
-                            s.preview_file(p.clone());
-                        }
-                        Ok(())
-                    })
-                    .h(px(30.))
-                    .px_1()
-                    .child(icon(if folder { I::FolderClosed } else { I::File }))
-                    .child(text(name(path)).truncate().flex_1().text_size(px(13.)))
-                    .when(dirty_docs.contains(&self.project.join(path)), |d| {
-                        d.child(hint("未保存").text_color(rgb(BLUE)))
-                    }),
-                );
-            }
+            entries = entries.children(self.tree_items(cx, true));
             panel = panel.child(
                 click(cx, "right-open-files", |s, w, cx| s.go(Files, w, cx))
                     .px_1()

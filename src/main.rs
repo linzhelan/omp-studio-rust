@@ -3,6 +3,7 @@
 mod chat;
 mod data;
 mod editor_find;
+mod file_tree;
 mod popout;
 mod rpc;
 mod settings;
@@ -118,7 +119,10 @@ struct Studio {
     project_io_ticket: u64,
     files: Vec<PathBuf>,
     file_dir: PathBuf,
-    file_dirs: HashSet<PathBuf>,
+    file_tree: file_tree::FileTree,
+    file_reveal: Option<PathBuf>,
+    file_search_query: String,
+    file_search_content: bool,
     file_generation: u64,
     file_loading: bool,
     file_truncated: bool,
@@ -245,7 +249,10 @@ impl Studio {
             project_io_ticket: 0,
             files: vec![],
             file_dir: PathBuf::new(),
-            file_dirs: HashSet::new(),
+            file_tree: file_tree::FileTree::default(),
+            file_reveal: None,
+            file_search_query: String::new(),
+            file_search_content: false,
             file_generation: 0,
             file_loading: false,
             file_truncated: false,
@@ -738,7 +745,10 @@ impl Studio {
         self.clear_editor_tabs();
         self.snapshot = None;
         self.files.clear();
-        self.file_dirs.clear();
+        self.file_tree.reset();
+        self.file_reveal = None;
+        self.file_search_query.clear();
+        self.file_search_content = false;
         self.file_dir.clear();
         self.file_generation = self.file_generation.wrapping_add(1);
         self.file_loading = false;
@@ -988,7 +998,10 @@ impl Studio {
             self.project = PathBuf::new();
             self.clear_editor_tabs();
             self.files.clear();
-            self.file_dirs.clear();
+            self.file_tree.reset();
+            self.file_reveal = None;
+            self.file_search_query.clear();
+            self.file_search_content = false;
             self.file_dir.clear();
             self.hits.clear();
             self.right_preview = None;
