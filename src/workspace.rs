@@ -2,7 +2,7 @@ use crate::rpc::command;
 use anyhow::{Context as _, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -276,11 +276,169 @@ pub struct Repo {
     pub branch_name: String,
     pub upstream: String,
     pub changes: Vec<(String, String)>,
+    pub stats: HashMap<String, ChangeStats>,
     pub log: String,
     pub commits: Vec<Commit>,
     pub branches: Vec<String>,
     pub remotes: Vec<String>,
     pub trees: String,
+}
+
+/// Git numstat counts are optional for files not cost-effectively inspectable (e.g. very large untracked files).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub struct LineCount {
+    pub added: usize,
+    pub removed: usize,
+    pub binary: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub struct ChangeStats {
+    pub staged: Option<LineCount>,
+    pub working: Option<LineCount>,
+}
+impl ChangeStats {
+    pub fn label(&self) -> String {
+        let values = [self.staged, self.working];
+        if values.iter().all(Option::is_none) {
+            return "—".into();
+        }
+        let binary = values.iter().flatten().any(|v| v.binary);
+        let added: usize = values.iter().flatten().map(|v| v.added).sum();
+        let removed: usize = values.iter().flatten().map(|v| v.removed).sum();
+        if binary && added == 0 && removed == 0 {
+            "二进制".into()
+        } else if binary {
+            format!("+{added} -{removed} · 二进制")
+        } else {
+            format!("+{added} -{removed}")
+        }
+    }
+    pub fn staged_label(&self) -> Option<String> {
+        self.staged.map(|v| {
+            if v.binary {
+                "二进制".into()
+            } else {
+                format!("+{} -{}", v.added, v.removed)
+            }
+        })
+    }
+    pub fn working_label(&self) -> Option<String> {
+        self.working.map(|v| {
+            if v.binary {
+                "二进制".into()
+            } else {
+                format!("+{} -{}", v.added, v.removed)
+            }
+        })
+    }
+}
+fn parse_numstat(bytes: &[u8]) -> Result<HashMap<String, LineCount>> {
+    let mut result = HashMap::new();
+    for entry in std::str::from_utf8(bytes)?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+    {
+        // --no-renames 和 -z 保证每项仅一个路径；路径本身可以包含 tab 或换行。
+        let mut fields = entry.splitn(3, '\t');
+        let a = fields.next().context("缺少新增行数")?;
+        let b = fields.next().context("缺少删除行数")?;
+        let path = fields.next().context("缺少文件路径")?;
+        let count = if a == "-" && b == "-" {
+            LineCount {
+                binary: true,
+                ..Default::default()
+            }
+        } else {
+            LineCount {
+                added: a.parse()?,
+                removed: b.parse()?,
+                binary: false,
+            }
+        };
+        result.insert(path.into(), count);
+    }
+    Ok(result)
+}
+fn change_stats(root: &Path, changes: &[(String, String)]) -> HashMap<String, ChangeStats> {
+    let mut result = HashMap::<String, ChangeStats>::new();
+    for staged in [true, false] {
+        let mut args = vec![
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        if let Ok(counts) = git_raw(root, &args).and_then(|bytes| parse_numstat(&bytes)) {
+            for (file, count) in counts {
+                let stats = result.entry(file).or_default();
+                if staged {
+                    stats.staged = Some(count);
+                } else {
+                    stats.working = Some(count);
+                }
+            }
+        }
+    }
+    // 未跟踪文件不在 git diff 中。仅扫描小型普通文件，且不跟随符号链接。
+    let Ok(canonical_root) = root.canonicalize() else {
+        return result;
+    };
+    let mut budget = 8 * 1024 * 1024;
+    for (_, file) in changes
+        .iter()
+        .filter(|(status, _)| status == "??")
+        .take(100)
+    {
+        let target = canonical_root.join(file);
+        if target.canonicalize().ok().as_ref() != Some(&target)
+            || !target.starts_with(&canonical_root)
+        {
+            continue;
+        }
+        let Ok(meta) = target.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 512 * 1024 || meta.len() > budget {
+            continue;
+        }
+        let Ok(file_reader) = fs::File::open(&target) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file_reader
+            .take(512 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > 512 * 1024
+        {
+            continue;
+        }
+        budget = budget.saturating_sub(bytes.len() as u64);
+        if target.canonicalize().ok().as_ref() != Some(&target) {
+            continue;
+        }
+        let binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+        let added = if binary {
+            0
+        } else {
+            std::str::from_utf8(&bytes)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        result.entry(file.clone()).or_default().working = Some(LineCount {
+            added,
+            removed: 0,
+            binary,
+        });
+    }
+    result
 }
 
 fn parse_status(raw: &str) -> Result<(String, Vec<(String, String)>)> {
@@ -385,11 +543,13 @@ impl Repo {
             .collect::<Vec<_>>()
             .join("\n");
         let trees = git(root, &["worktree", "list"]).unwrap_or_default();
+        let stats = change_stats(root, &changes);
         Ok(Self {
             branch,
             branch_name,
             upstream,
             changes,
+            stats,
             log,
             commits,
             branches,
@@ -497,6 +657,173 @@ pub fn commit_detail(root: &Path, oid: &str) -> Result<String> {
             "--",
         ],
     )?))
+}
+
+/// 将任意用户输入先解析为提交对象 ID，再交给 diff，避免参数解释为 Git 选项。
+fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
+    let reference = reference.trim();
+    ensure!(
+        !reference.is_empty() && reference.len() <= 256 && !reference.chars().any(char::is_control),
+        "请输入有效的提交、标签或分支"
+    );
+    let expression = format!("{reference}^{{commit}}");
+    let oid = git(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &expression],
+    )?;
+    let oid = oid.trim().to_owned();
+    ensure!(
+        (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无法解析提交 ID"
+    );
+    Ok(oid)
+}
+/// 比较两次提交，或比较提交与当前工作区（含已暂存改动，不含未跟踪文件）。
+pub fn compare_refs(root: &Path, left: &str, right: &str) -> Result<String> {
+    let a = resolve_commit(root, left)?;
+    let b = if right.trim().is_empty() {
+        None
+    } else {
+        Some(resolve_commit(root, right)?)
+    };
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--stat",
+        "--patch",
+        &a,
+    ];
+    if let Some(ref b) = b {
+        args.push(b);
+    }
+    args.push("--");
+    let patch = git(root, &args)?;
+    let heading = format!(
+        "── {} → {} ──\n",
+        left.trim(),
+        if b.is_some() {
+            right.trim()
+        } else {
+            "工作区（不含未跟踪文件）"
+        }
+    );
+    if patch.trim().is_empty() {
+        Ok(format!("{heading}没有差异"))
+    } else {
+        Ok(bounded_patch(format!("{heading}{patch}")))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct TextComparison {
+    pub added: usize,
+    pub removed: usize,
+    pub approximate: bool,
+    pub patch: String,
+}
+fn patch_line(output: &mut String, prefix: char, line: &str) {
+    output.push(prefix);
+    output.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
+    output.push('\n');
+    if !line.ends_with('\n') {
+        output.push_str("\\ No newline at end of file\n");
+    }
+}
+/// 内存中的草稿对比。一般使用 LCS 精确行差异，超大矩阵明确降级为变更区块。
+pub fn compare_text(before: &str, after: &str) -> TextComparison {
+    if before == after {
+        return TextComparison {
+            added: 0,
+            removed: 0,
+            approximate: false,
+            patch: "没有差异".into(),
+        };
+    }
+    let a: Vec<&str> = before.split_inclusive('\n').collect();
+    let b: Vec<&str> = after.split_inclusive('\n').collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let old = &a[prefix..a.len() - suffix];
+    let new = &b[prefix..b.len() - suffix];
+    let mut patch = format!(
+        "@@ -{},{} +{},{} @@\n",
+        prefix + 1,
+        old.len(),
+        prefix + 1,
+        new.len()
+    );
+    for line in &a[prefix.saturating_sub(3)..prefix] {
+        patch_line(&mut patch, ' ', line);
+    }
+    let (mut added, mut removed) = (0, 0);
+    let cols = new.len() + 1;
+    let cells = (old.len() + 1).saturating_mul(cols);
+    let approximate = cells > 1_000_000 && !old.is_empty() && !new.is_empty();
+    if approximate || old.is_empty() || new.is_empty() {
+        for line in old {
+            patch_line(&mut patch, '-', line);
+            removed += 1;
+        }
+        for line in new {
+            patch_line(&mut patch, '+', line);
+            added += 1;
+        }
+    } else {
+        let mut lcs = vec![0u32; cells];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                lcs[i * cols + j] = if old[i] == new[j] {
+                    1 + lcs[(i + 1) * cols + j + 1]
+                } else {
+                    lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() || j < new.len() {
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                patch_line(&mut patch, ' ', old[i]);
+                i += 1;
+                j += 1;
+            } else if i < old.len()
+                && (j == new.len() || lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1])
+            {
+                patch_line(&mut patch, '-', old[i]);
+                i += 1;
+                removed += 1;
+            } else {
+                patch_line(&mut patch, '+', new[j]);
+                j += 1;
+                added += 1;
+            }
+        }
+    }
+    for line in &a[a.len() - suffix..a.len() - suffix + suffix.min(3)] {
+        patch_line(&mut patch, ' ', line);
+    }
+    let label = if approximate {
+        "大型变更区块（行数为估计）"
+    } else {
+        "行差异"
+    };
+    let mut output = format!("{label} · +{added} -{removed}\n{patch}");
+    if output.len() > 400_000 {
+        output.truncate(output.floor_char_boundary(400_000));
+        output.push_str("\n… 草稿差异已截短，原始草稿仍完整保留");
+    }
+    TextComparison {
+        added,
+        removed,
+        approximate,
+        patch: output,
+    }
 }
 
 #[derive(Clone)]
@@ -1150,5 +1477,53 @@ mod tests {
         );
         assert!(create_entry(root.path(), Path::new("linked"), "new.txt", false).is_err());
         assert!(!outside.path().join("new.txt").exists());
+    }
+    #[test]
+    fn git_numstat_tracks_staged_worktree_and_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init"]).unwrap();
+        git(p, &["config", "user.name", "Studio Test"]).unwrap();
+        git(p, &["config", "user.email", "studio@example.invalid"]).unwrap();
+        fs::write(p.join("space file"), "first\n").unwrap();
+        git(p, &["add", "--", "space file"]).unwrap();
+        git(p, &["commit", "-m", "base"]).unwrap();
+        fs::write(p.join("space file"), "first\nsecond\n").unwrap();
+        git(p, &["add", "--", "space file"]).unwrap();
+        fs::write(p.join("space file"), "first\nsecond\nthird\n").unwrap();
+        fs::write(p.join("new.txt"), "1\n2").unwrap();
+        fs::write(p.join("bin"), [0, 1, 2]).unwrap();
+        let repo = Repo::read(p).unwrap();
+        assert_eq!(repo.stats["space file"].staged.unwrap().added, 1);
+        assert_eq!(repo.stats["space file"].working.unwrap().added, 1);
+        assert_eq!(repo.stats["new.txt"].working.unwrap().added, 2);
+        assert!(repo.stats["bin"].working.unwrap().binary);
+        let patch = compare_refs(p, "HEAD", "").unwrap();
+        assert!(patch.contains("+second") && patch.contains("+third"));
+        assert!(compare_refs(p, "--help", "").is_err());
+        assert!(
+            compare_refs(p, "HEAD", "HEAD")
+                .unwrap()
+                .contains("没有差异")
+        );
+        assert_eq!(
+            parse_numstat(b"2\t3\twith\ttab\0").unwrap()["with\ttab"],
+            LineCount {
+                added: 2,
+                removed: 3,
+                binary: false
+            }
+        );
+    }
+    #[test]
+    fn compare_draft_exact_and_bounded_large() {
+        let diff = compare_text("a\nb\nc\n", "a\nx\nc\ny\n");
+        assert_eq!((diff.added, diff.removed, diff.approximate), (2, 1, false));
+        assert!(diff.patch.contains("+x\n") && diff.patch.contains("-b\n"));
+        assert_eq!(compare_text("a", "a").added, 0);
+        assert_eq!(compare_text("a", "a\n").removed, 1);
+        let before = "a\n".repeat(1500);
+        let after = "b\n".repeat(1500);
+        assert!(compare_text(&before, &after).approximate);
     }
 }

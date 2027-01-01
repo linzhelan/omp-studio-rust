@@ -3,8 +3,10 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    hash::{Hash, Hasher},
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -294,10 +296,128 @@ impl Store {
     }
 }
 
+const MAX_DOCUMENT_BYTES: u64 = 2_000_000;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileStamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+impl FileStamp {
+    fn new(meta: &fs::Metadata) -> Self {
+        Self {
+            bytes: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiskState {
+    Current,
+    Changed,
+    Missing,
+    Unreadable,
+}
+impl DiskState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Current => "",
+            Self::Changed => "磁盘内容已修改",
+            Self::Missing => "磁盘文件已删除",
+            Self::Unreadable => "磁盘文件不可读取或路径已变化",
+        }
+    }
+}
+
+/// 只用于非破坏性的外部变更提示。保存仍然逐字核对原始内容，不能以哈希替代冲突校验。
+#[derive(Clone, Debug)]
+pub struct FileWatch {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub revision: Uuid,
+    baseline: u64,
+    last_seen: Option<FileStamp>,
+    pub state: DiskState,
+}
+impl FileWatch {
+    pub fn inspect(mut self, deep: bool) -> Self {
+        match file_stamp(&self.root, &self.path) {
+            Ok(stamp) => {
+                if deep || self.last_seen.as_ref() != Some(&stamp) {
+                    match read_checked(&self.root, &self.path, &stamp) {
+                        Ok(value) => {
+                            self.state = if fingerprint(&value) == self.baseline {
+                                DiskState::Current
+                            } else {
+                                DiskState::Changed
+                            };
+                            self.last_seen = Some(stamp);
+                        }
+                        Err(_) => {
+                            self.last_seen = None;
+                            self.state = DiskState::Unreadable;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.last_seen = None;
+                self.state = if self.path.try_exists().is_ok_and(|exists| !exists) {
+                    DiskState::Missing
+                } else {
+                    DiskState::Unreadable
+                };
+            }
+        }
+        self
+    }
+}
+fn fingerprint(text: &str) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hash);
+    hash.finish()
+}
+fn file_stamp(root: &Path, path: &Path) -> Result<FileStamp> {
+    ensure!(
+        root.canonicalize()? == root
+            && path.starts_with(root)
+            && path.canonicalize()? == path
+            && path.is_file(),
+        "不允许通过符号链接或项目外路径编辑文件"
+    );
+    let meta = path.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_DOCUMENT_BYTES,
+        "文件超过 2 MB 或不是普通文件"
+    );
+    Ok(FileStamp::new(&meta))
+}
+fn read_checked(root: &Path, path: &Path, expected: &FileStamp) -> Result<String> {
+    let mut bytes = Vec::with_capacity(expected.bytes as usize);
+    let file = fs::File::open(path)?;
+    ensure!(
+        &FileStamp::new(&file.metadata()?) == expected,
+        "打开期间文件已变化，请重试"
+    );
+    file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_DOCUMENT_BYTES as usize && !bytes.contains(&0),
+        "文件过大或含有二进制内容"
+    );
+    ensure!(
+        &file_stamp(root, path)? == expected,
+        "读取期间文件已变化，请重试"
+    );
+    Ok(String::from_utf8(bytes)?)
+}
+
 pub struct Document {
     pub root: PathBuf,
     pub path: PathBuf,
     pub original: String,
+    revision: Uuid,
+    baseline: Option<FileStamp>,
 }
 impl Document {
     pub fn open(root: &Path, path: &Path) -> Result<Self> {
@@ -314,24 +434,31 @@ impl Document {
                 .all(|c| matches!(c, Component::Normal(_))),
             "只能打开项目内的文件"
         );
-        let joined = canonical_root.join(relative);
-        let path = joined.canonicalize()?;
-        ensure!(
-            path == joined && path.starts_with(&canonical_root) && path.is_file(),
-            "不允许通过符号链接或项目外路径编辑文件"
-        );
-        ensure!(path.metadata()?.len() <= 2_000_000, "文件超过 2 MB");
-        let original = fs::read_to_string(&path)?;
-        ensure!(!original.contains('\0'), "无法编辑二进制文件");
+        let path = canonical_root.join(relative);
+        let baseline = file_stamp(&canonical_root, &path)?;
+        let original = read_checked(&canonical_root, &path, &baseline)?;
         Ok(Self {
             root: canonical_root,
             path,
             original,
+            revision: Uuid::new_v4(),
+            baseline: Some(baseline),
         })
+    }
+
+    pub fn watcher(&self) -> FileWatch {
+        FileWatch {
+            root: self.root.clone(),
+            path: self.path.clone(),
+            revision: self.revision,
+            baseline: fingerprint(&self.original),
+            last_seen: self.baseline.clone(),
+            state: DiskState::Current,
+        }
     }
     pub fn save(&mut self, text: String, backup: &Path) -> Result<()> {
         ensure!(
-            text.len() <= 2_000_000 && !text.contains('\0'),
+            text.len() <= MAX_DOCUMENT_BYTES as usize && !text.contains('\0'),
             "文件过大或含有二进制内容"
         );
         self.verify_original()?;
@@ -343,16 +470,16 @@ impl Document {
         self.verify_original()?;
         atomic(&self.path, text.as_bytes())?;
         self.original = text;
+        self.revision = Uuid::new_v4();
+        // 写入已经完成，即使其它程序恰好删除/改动文件也保留刚保存的基准文本；
+        // 下一次探测会提示变化，下一次保存仍会做准确的内容比对。
+        self.baseline = file_stamp(&self.root, &self.path).ok();
         Ok(())
     }
     fn verify_original(&self) -> Result<()> {
+        let stamp = file_stamp(&self.root, &self.path).context("文件路径已变化，请先重新打开")?;
         ensure!(
-            self.root.canonicalize()? == self.root
-                && self.path.starts_with(&self.root)
-                && self.path.canonicalize()? == self.path
-                && self.path.is_file()
-                && self.path.metadata()?.len() <= 2_000_000
-                && fs::read_to_string(&self.path)? == self.original,
+            read_checked(&self.root, &self.path, &stamp)? == self.original,
             "文件已被其他程序修改，请先重新打开"
         );
         Ok(())
@@ -433,5 +560,23 @@ mod tests {
         fs::write(&p, "three").unwrap();
         assert!(doc.save("four".into(), d.path()).is_err());
         assert_eq!(fs::read_to_string(p).unwrap(), "three");
+    }
+    #[test]
+    fn external_watch_is_advisory_and_save_rechecks_exact_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("document.txt");
+        fs::write(&file, "one").unwrap();
+        let mut doc = Document::open(dir.path(), &file).unwrap();
+        let watch = doc.watcher();
+        assert_eq!(watch.clone().inspect(true).state, DiskState::Current);
+        fs::write(&file, "two").unwrap(); // 同长度修改，强制探测不依赖时间戳分辨率
+        assert_eq!(watch.clone().inspect(true).state, DiskState::Changed);
+        assert!(
+            doc.save("mine".into(), &dir.path().join("backups"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(watch.inspect(true).state, DiskState::Missing);
     }
 }

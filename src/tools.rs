@@ -1,7 +1,7 @@
 use super::*;
 use workspace::{
-    commit_detail, create_entry, diff, directory, find_files, git, push_current, search_content,
-    terminal_key, validate_branch,
+    commit_detail, compare_refs, compare_text, create_entry, diff, directory, find_files, git,
+    push_current, search_content, terminal_key, validate_branch,
 };
 
 const TERM_CELL_WIDTH: f32 = 7.82;
@@ -75,7 +75,10 @@ impl Studio {
         ensure!(!self.project_io_busy(&self.project), "等待项目快照操作完成");
         self.invalidate_project_snapshots(&self.project.clone(), "任务期间手动创建文件或目录");
         if !is_directory {
-            self.check_doc(cx)?;
+            ensure!(
+                self.editor_order.len() < 16,
+                "已打开 16 个标签，请先关闭一个"
+            );
         }
         let name = self.val("new_path", cx);
         let path = create_entry(&self.project, &self.file_dir, &name, is_directory)?;
@@ -91,17 +94,8 @@ impl Studio {
         self.info("已新建，未覆盖已有文件");
         Ok(())
     }
-    pub fn open_file(
-        &mut self,
-        path: &Path,
-        line: usize,
-        w: &mut Window,
-        cx: &mut C,
-    ) -> Result<()> {
-        self.check_doc(cx)?;
-        ensure!(!self.git_busy, "等待 Git 操作完成后再打开文件");
-        let doc = Document::open(&self.project, path)?;
-        let lang = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
+    fn editor_field(&self, doc: &Document, w: &mut Window, cx: &mut C) -> Field {
+        let lang = match doc.path.extension().and_then(|s| s.to_str()).unwrap_or("") {
             "rs" => "rust",
             "ts" => "typescript",
             "tsx" => "tsx",
@@ -118,17 +112,131 @@ impl Studio {
             "yml" | "yaml" => "yaml",
             _ => "text",
         };
-        let target_line = line.min(doc.original.lines().count().max(1));
         let field = cx.new(|cx| {
             InputState::new(w, cx)
                 .code_editor(lang)
                 .line_number(true)
                 .default_value(doc.original.clone())
         });
-        self.fields.insert("editor".into(), field);
-        self.doc = Some(doc);
+        // 编辑器本身重绘还不够：父视图的标签未保存标记也需要实时更新。
+        cx.subscribe_in(&field, w, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        field
+    }
+    pub fn dirty_documents(&self, cx: &App) -> Vec<PathBuf> {
+        self.editor_order
+            .iter()
+            .filter(|p| self.document_dirty(p, cx))
+            .cloned()
+            .collect()
+    }
+    fn document_dirty(&self, path: &Path, cx: &App) -> bool {
+        if let Some(doc) = self.doc.as_ref().filter(|doc| doc.path == path) {
+            return self
+                .fields
+                .get("editor")
+                .is_none_or(|field| field.read(cx).value().to_string() != doc.original);
+        }
+        self.editor_tabs
+            .get(path)
+            .is_some_and(|tab| tab.field.read(cx).value().to_string() != tab.doc.original)
+    }
+    fn active_dirty(&self, cx: &App) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| self.document_dirty(&doc.path, cx))
+    }
+    pub fn clear_editor_tabs(&mut self) {
+        self.doc = None;
+        self.doc_watch = None;
+        self.doc_view = EditorView::Edit;
+        self.fields.remove("editor");
+        self.editor_tabs.clear();
+        self.editor_order.clear();
+        self.editor_close_pending = None;
+        self.workspace_watch_generation = self.workspace_watch_generation.wrapping_add(1);
+        self.workspace_watch_busy = false;
+    }
+    fn park_editor(&mut self) -> Result<()> {
+        if self.doc.is_none() {
+            return Ok(());
+        }
+        ensure!(
+            self.fields.contains_key("editor") && self.doc_watch.is_some(),
+            "编辑器状态不完整，请先保存草稿"
+        );
+        let doc = self.doc.take().unwrap();
+        let field = self.fields.remove("editor").unwrap();
+        let watch = self.doc_watch.take().unwrap();
+        let view = std::mem::replace(&mut self.doc_view, EditorView::Edit);
+        // 保留 InputState 实体，而不仅仅是字符串：光标、选择和撤销记录独立。
+        self.editor_tabs.insert(
+            doc.path.clone(),
+            EditorTab {
+                doc,
+                field,
+                watch,
+                view,
+            },
+        );
+        Ok(())
+    }
+    fn activate_editor(&mut self, path: &Path) -> Result<()> {
+        if self.doc.as_ref().is_some_and(|doc| doc.path == path) {
+            return Ok(());
+        }
+        ensure!(self.editor_tabs.contains_key(path), "文件标签已经关闭");
+        self.park_editor()?;
+        let tab = self.editor_tabs.remove(path).context("找不到文件标签")?;
+        self.doc = Some(tab.doc);
+        self.fields.insert("editor".into(), tab.field);
+        self.doc_watch = Some(tab.watch);
+        self.doc_view = tab.view;
+        Ok(())
+    }
+    pub fn open_file(
+        &mut self,
+        path: &Path,
+        line: usize,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        let candidate = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            self.project.join(path)
+        };
+        if self.editor_order.contains(&candidate) {
+            self.activate_editor(&candidate)?;
+        } else {
+            ensure!(!self.git_busy, "等待 Git 操作完成后再打开文件");
+            ensure!(
+                self.editor_order.len() < 16,
+                "已打开 16 个标签，请先关闭一个"
+            );
+            let doc = Document::open(&self.project, path)?;
+            // 路径归一化后可能已经存在，优先恢复该标签的独立草稿。
+            if self.editor_order.contains(&doc.path) {
+                self.activate_editor(&doc.path)?;
+            } else {
+                let field = self.editor_field(&doc, w, cx);
+                self.park_editor()?;
+                self.editor_order.push(doc.path.clone());
+                self.doc_watch = Some(doc.watcher());
+                self.doc = Some(doc);
+                self.doc_view = EditorView::Edit;
+                self.fields.insert("editor".into(), field);
+            }
+        }
         self.page = Files;
-        if target_line > 0 {
+        if line > 0 {
+            self.doc_view = EditorView::Edit;
+            let limit = self.val("editor", cx).lines().count().max(1);
+            let target_line = line.min(limit);
             self.fields["editor"].update(cx, |f, cx| {
                 f.set_cursor_position(
                     gpui_component::input::Position::new((target_line - 1) as u32, 0),
@@ -139,7 +247,69 @@ impl Studio {
         }
         Ok(())
     }
-
+    fn close_clean_editor(&mut self, path: &Path) -> Result<()> {
+        let pos = self
+            .editor_order
+            .iter()
+            .position(|p| p == path)
+            .context("文件标签已经关闭")?;
+        self.editor_order.remove(pos);
+        if self.doc.as_ref().is_some_and(|doc| doc.path == path) {
+            self.doc = None;
+            self.doc_watch = None;
+            self.doc_view = EditorView::Edit;
+            self.fields.remove("editor");
+            if let Some(next) = self
+                .editor_order
+                .get(pos.min(self.editor_order.len().saturating_sub(1)))
+                .cloned()
+            {
+                self.activate_editor(&next)?;
+            }
+        } else {
+            self.editor_tabs.remove(path);
+        }
+        if self.editor_close_pending.as_deref() == Some(path) {
+            self.editor_close_pending = None;
+        }
+        Ok(())
+    }
+    pub fn request_close_document(&mut self, path: &Path, cx: &App) -> Result<()> {
+        if self.document_dirty(path, cx) {
+            self.editor_close_pending = Some(path.to_owned());
+            self.page = Files;
+            return Ok(());
+        }
+        self.close_clean_editor(path)
+    }
+    fn confirm_close_document(&mut self, save: bool, cx: &mut C) -> Result<()> {
+        let path = self
+            .editor_close_pending
+            .clone()
+            .context("没有待关闭文件")?;
+        if save {
+            self.activate_editor(&path)?;
+            self.save_document(cx)?;
+        }
+        // 只有明确点击放弃并关闭，或保存成功之后，才允许关闭脏标签。
+        self.close_clean_editor(&path)
+    }
+    fn reload_document(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(
+            !self.active_dirty(cx),
+            "当前标签有未保存的草稿；先比较或放弃草稿再重新读取"
+        );
+        ensure!(!self.git_busy, "等待 Git 操作完成后再读取");
+        let current = self.doc.as_ref().context("请先打开文件")?;
+        let doc = Document::open(&current.root, &current.path)?;
+        let field = self.editor_field(&doc, w, cx);
+        self.doc_watch = Some(doc.watcher());
+        self.doc = Some(doc);
+        self.fields.insert("editor".into(), field);
+        self.doc_view = EditorView::Edit;
+        self.info("已重新读取磁盘文件");
+        Ok(())
+    }
     pub fn save_document(&mut self, cx: &mut C) -> Result<()> {
         ensure!(!self.git_busy, "等待 Git 操作完成后再保存");
         let doc = self.doc.as_ref().context("请先打开文件")?;
@@ -155,11 +325,69 @@ impl Studio {
             .as_mut()
             .unwrap()
             .save(text, &home().join("backups"))?;
+        self.doc_watch = Some(self.doc.as_ref().unwrap().watcher());
+        self.doc_view = EditorView::Edit;
         self.info("已保存，旧版本已备份");
         Ok(())
     }
+    pub fn save_all_documents(&mut self, cx: &mut C) -> Result<()> {
+        let dirty = self.dirty_documents(cx);
+        if dirty.is_empty() {
+            self.info("所有文件均已保存");
+            return Ok(());
+        }
+        let previous = self.doc.as_ref().map(|doc| doc.path.clone());
+        for (n, path) in dirty.iter().enumerate() {
+            self.activate_editor(path)?;
+            if let Err(error) = self.save_document(cx) {
+                return Err(error.context(format!(
+                    "已保存 {n} 个文件，{} 保留草稿，剩余文件尚未保存",
+                    name(path)
+                )));
+            }
+        }
+        if let Some(path) = previous {
+            self.activate_editor(&path)?;
+        }
+        self.info(format!("已保存全部 {} 个修改文件", dirty.len()));
+        Ok(())
+    }
+    fn compare_editor(&mut self, disk: bool, cx: &mut C) -> Result<()> {
+        let doc = self.doc.as_ref().context("请先打开文件")?;
+        let root = doc.root.clone();
+        let path = doc.path.clone();
+        let previous = doc.original.clone();
+        let draft = self.val("editor", cx);
+        let request = uuid::Uuid::new_v4();
+        let heading = if disk {
+            "磁盘 → 当前草稿"
+        } else {
+            "上次读取 / 保存 → 当前草稿"
+        }
+        .to_owned();
+        self.doc_view = EditorView::Comparison {
+            request,
+            title: heading.clone(),
+            text: "正在比较…".into(),
+        };
+        self.job(move || {
+            let result=(|| -> Result<String> {
+                let before=if disk {Document::open(&root,&path)?.original} else {previous};
+                Ok(compare_text(&before,&draft).patch)
+            })();
+            Ok((path,request,heading,result))
+        },|s,(path,request,heading,result)| {
+            let text=result.unwrap_or_else(|error|format!("无法比较：{error:#}"));
+            let target=if s.doc.as_ref().is_some_and(|doc|doc.path==path) { Some(&mut s.doc_view) }
+                else { s.editor_tabs.get_mut(&path).map(|tab|&mut tab.view) };
+            if let Some(view)=target
+                && matches!(view,EditorView::Comparison{request:current,..} if *current==request)
+            { *view=EditorView::Comparison{request,title:heading,text}; }
+        });
+        Ok(())
+    }
     fn previous(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
-        self.check_doc(cx)?;
+        ensure!(!self.active_dirty(cx), "当前标签有草稿，请先保存或放弃");
         let path = &self.doc.as_ref().context("请打开文件")?.path;
         let mut entries = std::fs::read_dir(home().join("backups"))
             .context("暂无备份")?
@@ -175,11 +403,104 @@ impl Studio {
             };
             if p == *path {
                 self.set("editor", text, w, cx);
+                self.doc_view = EditorView::Edit;
                 self.info("已载入上一个版本，保存后生效");
                 return Ok(());
             }
         }
         anyhow::bail!("此文件暂无备份")
+    }
+
+    /// 可见时仅探测打开的文档及当前目录。不自动重复全项目搜索，不覆盖编辑器草稿。
+    pub fn poll_workspace(&mut self, cx: &C, deep: bool) {
+        let visible = self.page == Files
+            || (self.page == Chat
+                && self.store.layout.right_visible
+                && !self.store.layout.right_changes);
+        if !visible
+            || self.workspace_watch_busy
+            || self.git_busy
+            || self.project_io_busy(&self.project)
+            || !self.project.is_dir()
+        {
+            return;
+        }
+        let mut watchers = Vec::new();
+        if self.page == Files {
+            if let Some(watch) = self.doc_watch.as_ref() {
+                watchers.push(watch.clone());
+            }
+            watchers.extend(self.editor_tabs.values().map(|tab| tab.watch.clone()));
+        }
+        let refresh_dir =
+            !self.content_search && self.val("filter", cx).trim().is_empty() && !self.file_loading;
+        if watchers.is_empty() && !refresh_dir {
+            return;
+        }
+        let project = self.project.clone();
+        let dir = self.file_dir.clone();
+        let file_generation = self.file_generation;
+        self.workspace_watch_generation = self.workspace_watch_generation.wrapping_add(1);
+        let generation = self.workspace_watch_generation;
+        self.workspace_watch_busy = true;
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let states = watchers
+                        .into_iter()
+                        .map(|watch| watch.inspect(deep))
+                        .collect::<Vec<_>>();
+                    let listing = refresh_dir.then(|| directory(&project, &dir));
+                    (states, listing)
+                }))
+                .map_err(|_| anyhow::anyhow!("文件探测异常中止"));
+                Ok((project, generation, file_generation, dir, result))
+            },
+            |s, (project, generation, file_generation, dir, result)| {
+                if s.project != project || s.workspace_watch_generation != generation {
+                    return;
+                }
+                s.workspace_watch_busy = false;
+                let Ok((states, listing)) = result else {
+                    return;
+                };
+                for state in states {
+                    let current = if s.doc.as_ref().is_some_and(|doc| doc.path == state.path) {
+                        s.doc_watch.as_mut()
+                    } else {
+                        s.editor_tabs.get_mut(&state.path).map(|tab| &mut tab.watch)
+                    };
+                    if let Some(current) = current
+                        && current.revision == state.revision
+                    {
+                        *current = state;
+                    }
+                }
+                if s.file_generation == file_generation && s.file_dir == dir && !s.file_loading {
+                    if let Some(listing) = listing {
+                        match listing {
+                            Ok(list) => {
+                                // 无声刷新，不切换目录、不重置编辑器、也不显示加载闪烁。
+                                if s.files != list.paths
+                                    || s.file_dirs != list.directories
+                                    || s.file_truncated != list.truncated
+                                {
+                                    s.files = list.paths;
+                                    s.file_dirs = list.directories;
+                                    s.file_truncated = list.truncated;
+                                }
+                            }
+                            Err(error) if !s.files.is_empty() => {
+                                s.files.clear();
+                                s.file_dirs.clear();
+                                s.report(Err(error.context("当前目录已变化")));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            },
+        );
     }
     pub fn file_page(&self, cx: &C) -> Div {
         let mut tree = scroll_list("tree").gap_1();
@@ -239,24 +560,129 @@ impl Studio {
                 .p_2(),
             );
         }
-        let mut pane = col().flex_1().min_w_0().gap_3();
+        let mut pane = col().flex_1().min_w_0().min_h_0().gap_2();
+        let dirty_paths = self.dirty_documents(cx);
+        if !self.editor_order.is_empty() {
+            let mut strip = row()
+                .id("file-editor-tabs")
+                .overflow_x_scroll()
+                .gap_1()
+                .min_w_0();
+            for (index, path) in self.editor_order.iter().enumerate() {
+                let current = self.doc.as_ref().is_some_and(|doc| doc.path == *path);
+                let dirty = dirty_paths.contains(path);
+                let state = if current {
+                    self.doc_watch.as_ref().map(|w| w.state)
+                } else {
+                    self.editor_tabs.get(path).map(|tab| tab.watch.state)
+                };
+                let changed = state.is_some_and(|s| s != data::DiskState::Current);
+                let target = path.clone();
+                let close = path.clone();
+                let label = path
+                    .strip_prefix(&self.project)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                strip = strip.child(
+                    row()
+                        .gap_1()
+                        .px_1()
+                        .py_1()
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded(px(6.))
+                        .when(current, |d| d.bg(rgb(TINT)).border_color(rgb(BLUE)))
+                        .child(
+                            click(cx, format!("editor-tab{index}"), move |s, w, cx| {
+                                s.activate_editor(&target)?;
+                                if matches!(s.doc_view, EditorView::Edit) {
+                                    s.focus_field("editor", w, cx);
+                                }
+                                Ok(())
+                            })
+                            .px_2()
+                            .py_1()
+                            .child(icon(I::File))
+                            .child(text(label).truncate().max_w(px(180.)))
+                            .when(dirty, |d| {
+                                d.child(text("未保存").text_size(px(11.)).text_color(rgb(BLUE)))
+                            })
+                            .when(changed, |d| {
+                                d.child(text("已变化").text_size(px(11.)).text_color(rgb(RED)))
+                            }),
+                        )
+                        .child(
+                            click(cx, format!("editor-close{index}"), move |s, _, cx| {
+                                s.request_close_document(&close, cx)
+                            })
+                            .p_1()
+                            .child(icon(I::Close)),
+                        ),
+                );
+            }
+            pane = pane.child(row().min_w_0().child(strip.flex_1()).when(
+                !dirty_paths.is_empty(),
+                |d| {
+                    d.child(btn(
+                        cx,
+                        format!("保存全部 ({})", dirty_paths.len()),
+                        I::Check,
+                        |s, _, cx| s.save_all_documents(cx),
+                    ))
+                },
+            ));
+        }
+        if let Some(path) = &self.editor_close_pending {
+            pane = pane.child(
+                card()
+                    .p_3()
+                    .border_color(rgb(BLUE))
+                    .child(title(format!("{} 有未保存修改", name(path))))
+                    .child(hint("保存成功后才会关闭；不确定时可以取消继续编辑。"))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(primary_btn(cx, "保存并关闭", I::Check, |s, _, cx| {
+                                s.confirm_close_document(true, cx)
+                            }))
+                            .child(btn(cx, "放弃并关闭", I::Close, |s, _, cx| {
+                                s.confirm_close_document(false, cx)
+                            }))
+                            .child(btn(cx, "取消", I::Undo, |s, _, _| {
+                                s.editor_close_pending = None;
+                                Ok(())
+                            })),
+                    ),
+            );
+        }
         if let Some(doc) = &self.doc {
-            let dirty = doc.original != self.val("editor", cx);
+            let dirty = self.active_dirty(cx);
+            let state = self
+                .doc_watch
+                .as_ref()
+                .map(|watch| watch.state)
+                .unwrap_or(data::DiskState::Current);
             pane = pane
                 .child(
                     row()
+                        .flex_wrap()
                         .child(title(name(&doc.path)).truncate())
                         .when(dirty, |d| d.child(pill("未保存")))
+                        .when(state != data::DiskState::Current, |d| {
+                            d.child(text(state.label()).text_color(rgb(RED)).text_size(px(12.)))
+                        })
                         .child(spacer())
                         .child(btn(cx, "重新读取", I::Redo2, |s, w, cx| {
-                            let path = s.doc.as_ref().context("请打开文件")?.path.clone();
-                            s.open_file(&path, 0, w, cx)
+                            s.reload_document(w, cx)
                         }))
                         .child(btn(cx, "上次保存前", I::Undo, |s, w, cx| {
                             s.previous(w, cx)
                         }))
                         .child(btn(cx, "放弃修改", I::Close, |s, w, cx| {
                             s.set("editor", s.doc.as_ref().unwrap().original.clone(), w, cx);
+                            s.doc_view = EditorView::Edit;
                             Ok(())
                         })),
                 )
@@ -271,37 +697,99 @@ impl Studio {
                     .truncate(),
                 )
                 .child(
+                    row()
+                        .flex_wrap()
+                        .child(
+                            group()
+                                .child(tab(
+                                    cx,
+                                    "编辑",
+                                    matches!(self.doc_view, EditorView::Edit),
+                                    |s, w, cx| {
+                                        s.doc_view = EditorView::Edit;
+                                        s.focus_field("editor", w, cx);
+                                        Ok(())
+                                    },
+                                ))
+                                .child(tab(
+                                    cx,
+                                    "只读预览",
+                                    matches!(self.doc_view, EditorView::Preview),
+                                    |s, _, _| {
+                                        s.doc_view = EditorView::Preview;
+                                        Ok(())
+                                    },
+                                )),
+                        )
+                        .child(btn(cx, "比较保存前", I::ArrowRight, |s, _, cx| {
+                            s.compare_editor(false, cx)
+                        }))
+                        .child(btn(cx, "比较磁盘", I::ArrowRight, |s, _, cx| {
+                            s.compare_editor(true, cx)
+                        })),
+                );
+            if state != data::DiskState::Current {
+                pane = pane.child(
+                    hint("磁盘已变化；草稿不会自动覆盖。先比较磁盘，确认后重新读取或手动合并。")
+                        .text_color(rgb(RED)),
+                );
+            }
+            pane = match &self.doc_view {
+                EditorView::Edit => pane.child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .child(self.input("editor").h_full()),
-                )
-                .child(
-                    row()
-                        .child(btn(cx, "附到对话", I::Plus, |s, w, cx| {
-                            s.check_doc(cx)?;
-                            let path = s.doc.as_ref().unwrap().path.clone();
-                            s.go(Chat, w, cx)?;
-                            if let Some(i) = s.session {
-                                s.add_attachments(i, vec![path])?;
-                            }
-                            Ok(())
-                        }))
-                        .child(spacer())
-                        .child(primary_btn(
-                            cx,
-                            "保存文件 · Ctrl+S",
-                            I::Check,
-                            |s, _, cx| s.save_document(cx),
-                        )),
-                );
+                ),
+                EditorView::Preview => {
+                    let draft = self.val("editor", cx);
+                    let end = draft.floor_char_boundary(draft.len().min(120_000));
+                    let mut preview =
+                        scroll_list("file-readonly-preview").child(mono(&draft[..end]));
+                    if end < draft.len() {
+                        preview = preview.child(hint("预览已截短。切换编辑查看完整文件。"));
+                    }
+                    pane.child(preview)
+                }
+                EditorView::Comparison {
+                    title: heading,
+                    text: patch,
+                    ..
+                } => pane.child(title(heading)).child(patch_view(
+                    "editor-comparison",
+                    patch,
+                    "没有差异",
+                )),
+            };
+            pane = pane.child(
+                row()
+                    .flex_wrap()
+                    .child(btn(cx, "附到对话", I::Plus, |s, w, cx| {
+                        ensure!(!s.active_dirty(cx), "先保存当前文件再附到对话");
+                        let path = s.doc.as_ref().context("请先打开文件")?.path.clone();
+                        s.go(Chat, w, cx)?;
+                        if let Some(i) = s.session {
+                            s.add_attachments(i, vec![path])?;
+                        }
+                        Ok(())
+                    }))
+                    .child(spacer())
+                    .child(primary_btn(
+                        cx,
+                        "保存文件 · Ctrl+S",
+                        I::Check,
+                        |s, _, cx| s.save_document(cx),
+                    )),
+            );
         } else {
             pane = pane
                 .justify_center()
                 .items_center()
                 .child(badge(I::File))
                 .child(title("选择文件以开始编辑"))
-                .child(hint("支持 2 MB 以内的 UTF-8 文本文件"));
+                .child(hint(
+                    "支持 2 MB 以内的 UTF-8 文本文件；每个标签拥有独立草稿",
+                ));
         }
         col()
             .flex_1()
@@ -510,6 +998,35 @@ impl Studio {
             },
         );
     }
+    pub fn request_git_compare(&mut self, cx: &C) -> Result<()> {
+        ensure!(!self.git_busy, "等待 Git 操作完成后再比较");
+        let left = self.val("compare_base", cx).trim().to_owned();
+        let right = self.val("compare_target", cx).trim().to_owned();
+        ensure!(!left.is_empty(), "请填写比较基准");
+        let project = self.project.clone();
+        let generation = self.git_generation;
+        let token = format!("compare:{}", uuid::Uuid::new_v4());
+        self.git_selection = token.clone();
+        self.git_detail = "正在比较…".into();
+        self.git_tab = 4;
+        self.page = Git;
+        self.job(
+            move || {
+                let result = compare_refs(&project, &left, &right);
+                Ok((project, generation, token, result))
+            },
+            |s, (project, generation, token, result)| {
+                if s.project == project
+                    && s.git_generation == generation
+                    && s.git_selection == token
+                {
+                    s.git_detail = result.unwrap_or_else(|error| format!("无法比较：{error:#}"));
+                }
+            },
+        );
+        Ok(())
+    }
+
     fn switch_branch(&mut self, name: String, create: bool, cx: &C) -> Result<()> {
         self.check_doc(cx)?;
         self.run_git(move |root| {
@@ -524,7 +1041,7 @@ impl Studio {
 
     pub fn git_page(&self, cx: &C) -> Div {
         let mut tabs = group();
-        for (n, label) in ["文件变更", "提交历史", "分支", "工作树"]
+        for (n, label) in ["文件变更", "提交历史", "分支", "工作树", "比较"]
             .into_iter()
             .enumerate()
         {
@@ -688,6 +1205,14 @@ impl Studio {
                 )
                 .child(scroll_list("worktrees").child(mono(&self.repo.trees)));
         }
+        if self.git_tab == 4 {
+            return d.child(card().p_3().gap_2()
+                .child(title("比较提交、分支或工作区"))
+                .child(hint("使用提交 ID、分支、标签或 HEAD~1；目标留空会比较基准与当前工作区（包含暂存，不包含未跟踪文件）。仅查看，不改动本地文件。"))
+                .child(row().child(self.input("compare_base")).child(self.input("compare_target"))
+                    .child(primary_btn(cx,"比较",I::Search,|s,_,cx|s.request_git_compare(cx)))))
+                .child(card().p_3().flex_1().min_h_0().child(patch_view("git-compare",&self.git_detail,"填写比较基准后点击比较")));
+        }
         let mut changes = scroll_list("changes").gap_1();
         for (n, (code, file)) in self.repo.changes.iter().enumerate() {
             let f = file.clone();
@@ -703,7 +1228,23 @@ impl Studio {
                 .p_2()
                 .when(is_selected, |d| d.bg(rgb(TINT)))
                 .child(pill(code))
-                .child(text(file).truncate()),
+                .child(
+                    col().flex_1().min_w_0().child(text(file).truncate()).when(
+                        self.repo.stats.contains_key(file),
+                        |d| {
+                            let stats = &self.repo.stats[file];
+                            let labels = [
+                                stats.staged_label().map(|x| format!("暂存 {x}")),
+                                stats.working_label().map(|x| format!("工作区 {x}")),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                            d.child(hint(labels).truncate())
+                        },
+                    ),
+                ),
             );
             for staged in [false, true] {
                 if (staged && matches!(code.as_bytes().first().copied(), Some(b' ' | b'?')))
@@ -760,6 +1301,9 @@ impl Studio {
                                     s.git_action(vec!["reset".into(), "--".into(), ".".into()])
                                 })),
                         )
+                        .child(hint(
+                            "增删行数按暂存 / 工作区分别统计；大文件或未统计对象不显示数字。",
+                        ))
                         .child(changes)
                         .child(self.input("commit"))
                         .child(primary_btn(

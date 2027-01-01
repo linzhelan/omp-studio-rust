@@ -990,7 +990,10 @@ impl Studio {
                             .text_color(rgb(BLUE))
                             .w(px(30.)),
                     )
-                    .child(text(path).text_size(px(12.)).truncate().flex_1()),
+                    .child(text(path).text_size(px(12.)).truncate().flex_1())
+                    .when(self.repo.stats.contains_key(path), |d| {
+                        d.child(hint(self.repo.stats[path].label()).flex_shrink_0())
+                    }),
                 );
             }
         } else {
@@ -1030,6 +1033,7 @@ impl Studio {
             if self.files.is_empty() && !self.file_loading {
                 entries = entries.child(hint("此目录暂无可显示的文件"));
             }
+            let dirty_docs = self.dirty_documents(cx);
             for (n, path) in self.files.iter().enumerate() {
                 let folder = self.file_dirs.contains(path);
                 let p = path.clone();
@@ -1048,7 +1052,10 @@ impl Studio {
                     .h(px(30.))
                     .px_1()
                     .child(icon(if folder { I::FolderClosed } else { I::File }))
-                    .child(text(name(path)).truncate().flex_1().text_size(px(13.))),
+                    .child(text(name(path)).truncate().flex_1().text_size(px(13.)))
+                    .when(dirty_docs.contains(&self.project.join(path)), |d| {
+                        d.child(hint("未保存").text_color(rgb(BLUE)))
+                    }),
                 );
             }
             panel = panel.child(
@@ -1062,6 +1069,8 @@ impl Studio {
         panel = panel.child(entries);
         if let Some((path, content)) = &self.right_preview {
             let p = path.clone();
+            let draft_open =
+                !changes && self.dirty_documents(cx).contains(&self.project.join(path));
             panel = panel.child(
                 col()
                     .h(relative(0.43))
@@ -1092,6 +1101,9 @@ impl Studio {
                                 .child(icon(I::Close)),
                             ),
                     )
+                    .when(draft_open, |d| {
+                        d.child(hint("磁盘预览；文件页存在独立的未保存草稿").text_color(rgb(BLUE)))
+                    })
                     .child(
                         col()
                             .id("right-preview")

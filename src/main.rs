@@ -11,7 +11,7 @@ mod ui;
 mod workspace;
 
 use anyhow::{Context as _, Result, ensure};
-use data::{Document, Store, home, name};
+use data::{Document, FileWatch, Store, home, name};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Icon, IconName as I, Root, Theme, ThemeMode,
@@ -59,6 +59,23 @@ use Page::*;
 type C<'a> = Context<'a, Studio>;
 type Field = Entity<InputState>;
 type Update = Box<dyn FnOnce(&mut Studio) + Send>;
+#[derive(Clone, Debug)]
+enum EditorView {
+    Edit,
+    Preview,
+    Comparison {
+        request: uuid::Uuid,
+        title: String,
+        text: String,
+    },
+}
+struct EditorTab {
+    doc: Document,
+    field: Field,
+    watch: FileWatch,
+    view: EditorView,
+}
+
 struct Studio {
     store: Store,
     save_enabled: bool,
@@ -100,6 +117,13 @@ struct Studio {
     hits: Vec<(PathBuf, usize, String)>,
     content_search: bool,
     doc: Option<Document>,
+    doc_watch: Option<FileWatch>,
+    doc_view: EditorView,
+    editor_tabs: HashMap<PathBuf, EditorTab>,
+    editor_order: Vec<PathBuf>,
+    editor_close_pending: Option<PathBuf>,
+    workspace_watch_generation: u64,
+    workspace_watch_busy: bool,
     repo: Repo,
     patch: String,
     git_tab: usize,
@@ -211,6 +235,13 @@ impl Studio {
             hits: vec![],
             content_search: false,
             doc: None,
+            doc_watch: None,
+            doc_view: EditorView::Edit,
+            editor_tabs: HashMap::new(),
+            editor_order: Vec::new(),
+            editor_close_pending: None,
+            workspace_watch_generation: 0,
+            workspace_watch_busy: false,
             repo: Repo::default(),
             patch: String::new(),
             git_tab: 0,
@@ -253,6 +284,8 @@ impl Studio {
             ("conversation_search", "搜索当前对话"),
             ("compact_notes", "可选的压缩重点"),
             ("branch", "新分支名称"),
+            ("compare_base", "比较基准，例如 HEAD 或 main"),
+            ("compare_target", "目标分支 / 提交（留空比较工作区）"),
             ("tree", "新工作树的目录路径"),
             ("worker_prompt", "给子 Agent 的补充要求"),
             ("worker_search", "搜索 Agent"),
@@ -276,6 +309,7 @@ impl Studio {
         ] {
             let initial = match id {
                 "runtime" => app.store.runtime.clone(),
+                "compare_base" => "HEAD".into(),
                 "model" => app.store.model.clone(),
                 "prompt" => app
                     .session
@@ -325,6 +359,7 @@ impl Studio {
                         "folder" => this.visit(PathBuf::from(this.val("folder", cx)), w, cx),
                         "url" => this.open_url(cx),
                         "terminal_input" => this.send_terminal_line(w, cx),
+                        "compare_base" | "compare_target" => this.request_git_compare(cx),
                         _ => Ok(()),
                     };
                     this.report(r);
@@ -349,9 +384,9 @@ impl Studio {
         w.on_window_should_close(cx, move |_, cx| {
             handle
                 .update(cx, |studio, cx| {
-                    if studio.check_doc(cx).is_err() {
+                    if let Err(error) = studio.check_doc(cx) {
                         studio.page = Files;
-                        studio.info("文件有未保存的更改。请先保存或放弃修改再关闭。");
+                        studio.report(Err(error));
                         cx.notify();
                         return false;
                     }
@@ -480,6 +515,10 @@ impl Studio {
         for t in &mut self.terminals {
             redraw |= t.poll();
         }
+        // 只在文件面板可见时探测当前目录和打开的文档；避免每帧或全项目重复扫描。
+        if tick % 28 == 0 {
+            self.poll_workspace(cx, tick % 420 == 0);
+        }
         if tick % 14 == 0 {
             let now = chrono::Local::now().timestamp();
             for i in 0..self.store.sessions.len() {
@@ -583,11 +622,17 @@ impl Studio {
         }
     }
     fn check_doc(&self, cx: &App) -> Result<()> {
+        let dirty = self.dirty_documents(cx);
         ensure!(
-            self.doc
-                .as_ref()
-                .is_none_or(|d| d.original == self.val("editor", cx)),
-            "请先保存文件，或在文件页放弃修改"
+            dirty.is_empty(),
+            "{} 个文件有未保存的修改（{}）。请在文件页保存或关闭草稿后再继续",
+            dirty.len(),
+            dirty
+                .iter()
+                .take(3)
+                .map(|p| name(p))
+                .collect::<Vec<_>>()
+                .join("、")
         );
         Ok(())
     }
@@ -602,7 +647,7 @@ impl Studio {
         self.session_menu = None;
         self.project_menu = None;
         self.confirm_delete = None;
-        self.doc = None;
+        self.clear_editor_tabs();
         self.snapshot = None;
         self.files.clear();
         self.file_dirs.clear();
@@ -846,7 +891,7 @@ impl Studio {
             self.session = None;
             self.store.last_session = None;
             self.project = PathBuf::new();
-            self.doc = None;
+            self.clear_editor_tabs();
             self.files.clear();
             self.file_dirs.clear();
             self.file_dir.clear();
@@ -1137,6 +1182,11 @@ impl Studio {
             }
             ("j", false) => self.toggle_terminal(w, cx),
             ("s", false) if self.doc.is_some() => self.save_document(cx),
+            ("s", true) if !self.editor_order.is_empty() => self.save_all_documents(cx),
+            ("w", false) if self.page == Files && self.doc.is_some() => {
+                let path = self.doc.as_ref().unwrap().path.clone();
+                self.request_close_document(&path, cx)
+            }
             ("," | "comma", false) => self.go(Settings, w, cx),
             _ => return false,
         };
