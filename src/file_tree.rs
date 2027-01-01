@@ -74,12 +74,14 @@ impl FileTree {
             .is_some_and(|list| list.directories.contains(path))
     }
 
-    fn request(&mut self, path: PathBuf) -> Request {
+    fn request(&mut self, path: PathBuf, retain_error: bool) -> Request {
         self.next_ticket = self.next_ticket.wrapping_add(1);
         let branch = self.branches.entry(path.clone()).or_default();
         branch.ticket = self.next_ticket;
         branch.loading = true;
-        branch.error = None;
+        if !retain_error {
+            branch.error = None;
+        }
         Request {
             path,
             ticket: self.next_ticket,
@@ -96,7 +98,7 @@ impl FileTree {
         if self.branches.len() >= MAX_BRANCHES || path.components().count() >= MAX_DEPTH {
             return Expand::Limit;
         }
-        Expand::Request(self.request(path.to_owned()))
+        Expand::Request(self.request(path.to_owned(), false))
     }
 
     /// Reveal only known, project-relative ancestors, one lazy request at a time.
@@ -134,7 +136,7 @@ impl FileTree {
     /// batch for periodic background polling. Never list unopened descendants.
     pub fn refresh(&mut self, all: bool) -> Vec<Request> {
         if self.branches.is_empty() {
-            return vec![self.request(PathBuf::new())];
+            return vec![self.request(PathBuf::new(), false)];
         }
         let paths = self
             .branches
@@ -157,20 +159,25 @@ impl FileTree {
         };
         selected
             .into_iter()
-            .map(|path| self.request(path))
+            .map(|path| self.request(path, !all))
             .collect()
     }
 
     /// Only a currently open branch may accept its latest request. Invalidate
     /// expanded subtrees no longer present in a parent's real one-level scan.
-    pub fn complete(&mut self, request: Request, result: Result<FileList, String>) {
+    /// Returns true only if this completion changed the visible listing or status.
+    pub fn complete(&mut self, request: Request, result: Result<FileList, String>) -> bool {
         let Some(branch) = self.branches.get_mut(&request.path) else {
-            return;
+            return false;
         };
         if branch.ticket != request.ticket || !branch.loading {
-            return;
+            return false;
         }
         branch.loading = false;
+        let changed = match &result {
+            Ok(list) => branch.error.is_some() || branch.list.as_ref() != Some(list),
+            Err(error) => branch.list.is_some() || branch.error.as_ref() != Some(error),
+        };
         match result {
             Ok(list) => {
                 branch.error = None;
@@ -187,6 +194,7 @@ impl FileTree {
             .map(|list| list.directories.clone())
             .unwrap_or_default();
         let path = request.path;
+        let before = self.branches.len();
         self.branches.retain(|p, _| {
             if !p.starts_with(&path) || *p == path {
                 return true;
@@ -199,6 +207,7 @@ impl FileTree {
             };
             visible.contains(&path.join(first.as_os_str()))
         });
+        changed || before != self.branches.len()
     }
 
     pub fn closest_open(&self, selected: &Path) -> PathBuf {
@@ -340,6 +349,22 @@ mod tests {
             directory(d.path(), Path::new("a/b")).map_err(|e| e.to_string()),
         );
         assert!(names(&tree).contains(&("a/b/deep".into(), 2)));
+    }
+    #[test]
+    fn unchanged_periodic_listing_and_error_do_not_invalidate_ui() {
+        let root = Path::new("");
+        let mut tree = FileTree::default();
+        let initial = request(tree.expand(root));
+        assert!(tree.complete(initial, Ok(FileList::default())));
+        let poll = tree.refresh(false).pop().unwrap();
+        assert!(!tree.complete(poll, Ok(FileList::default())));
+        let poll = tree.refresh(false).pop().unwrap();
+        assert!(tree.complete(poll, Err("inaccessible".into())));
+        let poll = tree.refresh(false).pop().unwrap();
+        assert!(tree.root_detail().unwrap().contains("inaccessible"));
+        assert!(!tree.complete(poll, Err("inaccessible".into())));
+        let poll = tree.refresh(false).pop().unwrap();
+        assert!(tree.complete(poll, Ok(FileList::default())));
     }
     #[test]
     fn refresh_prunes_removed_subtrees_and_reset_rejects_old_tickets() {

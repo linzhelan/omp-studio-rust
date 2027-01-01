@@ -100,7 +100,7 @@ impl Studio {
             (&mut view.timeline, self.scroll.clone())
         };
         let position = transcript_position(&scroll);
-        if pager.should_follow(position) && !position.at_bottom() {
+        if pager.take_follow_correction(position) {
             scroll.scroll_to_bottom();
             true
         } else {
@@ -1936,7 +1936,10 @@ impl Studio {
                 let handle = view.search_scroll.clone();
                 let range = view.search.range(matching, transcript_position(&handle));
                 let following = view.search.following();
-                if following && !transcript_position(&handle).at_bottom() {
+                if view
+                    .search
+                    .take_follow_correction(transcript_position(&handle))
+                {
                     handle.scroll_to_bottom();
                 }
                 let shown = matches[range.clone()].to_vec();
@@ -1953,7 +1956,10 @@ impl Studio {
                 let handle = self.scroll.clone();
                 let range = view.timeline.range(matching, transcript_position(&handle));
                 let following = view.timeline.following();
-                if following && !transcript_position(&handle).at_bottom() {
+                if view
+                    .timeline
+                    .take_follow_correction(transcript_position(&handle))
+                {
                     handle.scroll_to_bottom();
                 }
                 let shown = range.clone().collect::<Vec<_>>();
@@ -2180,7 +2186,7 @@ impl Studio {
                 } else {
                     msg = msg.child(text(display).line_height(px(23.)));
                 }
-                if m.text.len() > transcript::PREVIEW_BYTES {
+                if shortened || (full && transcript::needs_preview(&m.text)) {
                     msg = msg.child(
                         row()
                             .gap_2()
@@ -2246,7 +2252,7 @@ impl Studio {
                         )
                         .when(opened, |d| {
                             d.child(text(display)).when(
-                                l.thinking.len() > transcript::PREVIEW_BYTES,
+                                shortened || (full && transcript::needs_preview(&l.thinking)),
                                 |d| {
                                     d.child(
                                         row()
@@ -2306,28 +2312,33 @@ impl Studio {
                             w,
                             cx,
                         ))
-                        .when(l.partial.len() > transcript::PREVIEW_BYTES, |d| {
-                            d.child(
-                                row()
-                                    .gap_2()
-                                    .when(shortened, |d| d.child(hint("长回复 · 正在展示最新部分")))
-                                    .child(transcript_button(
-                                        cx,
-                                        "live-long",
-                                        if full {
-                                            "收起长回复"
-                                        } else {
-                                            "显示完整实时回复"
-                                        },
-                                        move |s, _, _| {
-                                            if !s.long_messages.insert(key) {
-                                                s.long_messages.remove(&key);
-                                            }
-                                            Ok(())
-                                        },
-                                    )),
-                            )
-                        }),
+                        .when(
+                            shortened || (full && transcript::needs_preview(&l.partial)),
+                            |d| {
+                                d.child(
+                                    row()
+                                        .gap_2()
+                                        .when(shortened, |d| {
+                                            d.child(hint("长回复 · 正在展示最新部分"))
+                                        })
+                                        .child(transcript_button(
+                                            cx,
+                                            "live-long",
+                                            if full {
+                                                "收起长回复"
+                                            } else {
+                                                "显示完整实时回复"
+                                            },
+                                            move |s, _, _| {
+                                                if !s.long_messages.insert(key) {
+                                                    s.long_messages.remove(&key);
+                                                }
+                                                Ok(())
+                                            },
+                                        )),
+                                )
+                            },
+                        ),
                 );
             }
             if !l.partial_images.is_empty() {

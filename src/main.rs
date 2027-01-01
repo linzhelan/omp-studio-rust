@@ -73,7 +73,7 @@ enum Page {
 use Page::*;
 type C<'a> = Context<'a, Studio>;
 type Field = Entity<InputState>;
-type Update = Box<dyn FnOnce(&mut Studio) + Send>;
+type Update = Box<dyn FnOnce(&mut Studio) -> bool + Send>;
 #[derive(Clone, Debug)]
 enum EditorView {
     Edit,
@@ -114,6 +114,7 @@ struct Studio {
     tx: Sender<Update>,
     rx: Receiver<Update>,
     pending: usize,
+    quiet_pending: usize,
     scroll: ScrollHandle,
     chat_scrolls: HashMap<usize, ScrollHandle>,
     transcripts: HashMap<usize, chat::TranscriptView>,
@@ -251,6 +252,7 @@ impl Studio {
             tx,
             rx,
             pending: 0,
+            quiet_pending: 0,
             scroll: ScrollHandle::new(),
             chat_scrolls: HashMap::new(),
             transcripts: HashMap::new(),
@@ -508,14 +510,49 @@ impl Studio {
         run: impl FnOnce() -> Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
+        self.enqueue_job(
+            run,
+            move |s, data| {
+                done(s, data);
+                true
+            },
+            false,
+        );
+    }
+    /// Periodic background probes must complete accounting without forcing
+    /// a UI redraw when their visible state did not change.
+    fn job_if_changed<T: Send + 'static>(
+        &mut self,
+        run: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> bool + Send + 'static,
+    ) {
+        self.enqueue_job(run, done, true);
+    }
+    fn enqueue_job<T: Send + 'static>(
+        &mut self,
+        run: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> bool + Send + 'static,
+        quiet: bool,
+    ) {
         let tx = self.tx.clone();
         self.pending += 1;
+        if quiet {
+            self.quiet_pending += 1;
+        }
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("后台任务异常终止")));
-            let _ = tx.send(Box::new(move |s| match result {
-                Ok(data) => done(s, data),
-                Err(e) => s.report(Err(e)),
+            let _ = tx.send(Box::new(move |s| {
+                if quiet {
+                    s.quiet_pending = s.quiet_pending.saturating_sub(1);
+                }
+                match result {
+                    Ok(data) => done(s, data),
+                    Err(e) => {
+                        s.report(Err(e));
+                        true
+                    }
+                }
             }));
         });
     }
@@ -558,8 +595,7 @@ impl Studio {
         let mut redraw = self.page == Settings && self.settings_panel.poll_update_progress();
         while let Ok(update) = self.rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
-            update(self);
-            redraw = true;
+            redraw |= update(self);
         }
         let media_revision = media::revision();
         if self.media_revision != media_revision {
@@ -890,6 +926,12 @@ impl Studio {
             self.page = Connect;
             self.info("先选择一个本地项目");
             return Ok(());
+        }
+        if self.page == Chat && p != Chat {
+            // Leave the composer focused while the reader is typing. On real
+            // navigation, explicitly restore workbench focus so a detached
+            // input's caret cannot continue requesting frames.
+            w.focus(&self.workbench_focus);
         }
         match p {
             Chat if self.session.is_none() => return self.create(w, cx),

@@ -1478,7 +1478,7 @@ impl Render for Studio {
             .child(div().h_4().w(px(1.)).bg(rgb(LINE)))
             .child(title(label).when(compact_header, |d| d.text_size(px(14.))))
             .child(spacer())
-            .when(self.pending > 0 && !compact_header, |d| {
+            .when(self.pending > self.quiet_pending && !compact_header, |d| {
                 d.child(hint("处理中…"))
             })
             .child(

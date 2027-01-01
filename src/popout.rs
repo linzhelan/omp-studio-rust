@@ -1,6 +1,6 @@
 // A secondary window shares the running agent and history, but keeps an independent saved draft.
 use super::*;
-use chat::transcript::{PREVIEW_BYTES, Pager, live_preview, preview};
+use chat::transcript::{Pager, live_preview, needs_preview, preview};
 struct Popout {
     studio: Entity<Studio>,
     session: usize,
@@ -47,7 +47,7 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                 cx.observe(&studio, |view, _, cx| {
                     if view
                         .pager
-                        .should_follow(chat::transcript_position(&view.scroll))
+                        .take_follow_correction(chat::transcript_position(&view.scroll))
                     {
                         view.scroll.scroll_to_bottom();
                     }
@@ -60,7 +60,7 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                         if this
                             .update(cx, |view, cx| {
                                 let position = chat::transcript_position(&view.scroll);
-                                if view.pager.should_follow(position) && !position.at_bottom() {
+                                if view.pager.take_follow_correction(position) {
                                     view.scroll.scroll_to_bottom();
                                     cx.notify();
                                 }
@@ -450,7 +450,10 @@ impl Render for Popout {
                 .range(total, chat::transcript_position(&self.scroll));
             let tail = self.pager.is_tail();
             let following = self.pager.following();
-            if following && !chat::transcript_position(&self.scroll).at_bottom() {
+            if self
+                .pager
+                .take_follow_correction(chat::transcript_position(&self.scroll))
+            {
                 self.scroll.scroll_to_bottom();
             }
             let live = studio.agents.get(&i).map(|a| &a.state);
@@ -471,7 +474,7 @@ impl Render for Popout {
                             display.to_owned(),
                             full,
                             shortened,
-                            message.text.len() > PREVIEW_BYTES,
+                            shortened || (full && needs_preview(&message.text)),
                             message.images.clone(),
                             message.images_omitted,
                         )
@@ -627,7 +630,7 @@ impl Render for Popout {
                             w,
                             cx,
                         ))
-                        .when(partial.len() > PREVIEW_BYTES, |d| {
+                        .when(shortened || (full && needs_preview(&partial)), |d| {
                             d.child(
                                 row()
                                     .gap_2()
