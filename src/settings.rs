@@ -55,6 +55,8 @@ pub struct Panel {
     preview: Option<SkillPreview>,
     skill_editing: bool,
     confirm_skill: Option<PathBuf>,
+    skill_update_pending: Option<SkillRow>,
+    skill_update_ready: Option<native::PreparedSkillUpdate>,
     probe_pending: Option<native::ModelRow>,
     active_probe: Option<ActiveProbe>,
     probe_result: Option<(String, String, bool)>,
@@ -136,6 +138,10 @@ impl Studio {
     fn reload_settings(&mut self, online: bool) {
         if self.settings_panel.busy {
             return;
+        }
+        if self.settings_panel.loaded_project != self.project {
+            self.settings_panel.skill_update_pending = None;
+            self.discard_skill_stage();
         }
         self.settings_panel.busy = true;
         self.settings_panel.attempted = true;
@@ -411,6 +417,8 @@ impl Studio {
             .child(tab(cx, "全局", scope == Scope::User, |s, _, _| {
                 s.settings_panel.scope = Scope::User;
                 s.settings_panel.editing_mcp = None;
+                s.settings_panel.skill_update_pending = None;
+                s.discard_skill_stage();
                 Ok(())
             }))
             .when(self.project.is_dir(), |d| {
@@ -421,6 +429,8 @@ impl Studio {
                     |s, _, _| {
                         s.settings_panel.scope = Scope::Project;
                         s.settings_panel.editing_mcp = None;
+                        s.settings_panel.skill_update_pending = None;
+                        s.discard_skill_stage();
                         Ok(())
                     },
                 ))
@@ -813,7 +823,7 @@ impl Studio {
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
-                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;
+                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -1451,6 +1461,84 @@ impl Studio {
         }
         col().gap_4().child(servers).child(form).child(transfer)
     }
+    fn discard_skill_stage(&mut self) {
+        if let Some(stage) = self.settings_panel.skill_update_ready.take() {
+            std::thread::spawn(move || drop(stage));
+        }
+    }
+    fn prepare_selected_skill_update(&mut self) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
+            "请等待当前配置操作完成"
+        );
+        let row = self
+            .settings_panel
+            .skill_update_pending
+            .take()
+            .context("请选择技能")?;
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新原生技能目录")?;
+        ensure!(
+            inv.project == self.project
+                && inv.runtime == self.store.runtime
+                && row.native == Some(self.settings_panel.scope),
+            "项目、作用域或 Runtime 已改变，请刷新"
+        );
+        let agent = inv.agent.clone();
+        let project = self.project.clone();
+        let runtime = self.store.runtime.clone();
+        let expected_project = project.clone();
+        let expected_scope = self.settings_panel.scope;
+        self.settings_panel.busy = true;
+        self.discard_skill_stage();
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    native::prepare_skill_update(&agent, &project, &row)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("技能暂存操作异常终止")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.settings_panel.busy = false;
+                if s.project != expected_project
+                    || s.store.runtime != runtime
+                    || s.settings_panel.scope != expected_scope
+                {
+                    if let Ok(stage) = result {
+                        std::thread::spawn(move || drop(stage));
+                    }
+                    return;
+                }
+                match result {
+                    Ok(stage) => {
+                        s.settings_panel.skill_update_ready = Some(stage);
+                        s.info("暂存检查已完成；原技能未修改，请审查预览");
+                    }
+                    Err(error) => s.report(Err(error)),
+                }
+            },
+        );
+        Ok(())
+    }
+    fn apply_selected_skill_update(&mut self) -> Result<()> {
+        ensure!(!self.settings_panel.busy, "请等待当前配置操作");
+        let prepared = self
+            .settings_panel
+            .skill_update_ready
+            .take()
+            .context("没有已暂存的更新")?;
+        ensure!(prepared.changed(), "仓库仍是同一提交，无需更新");
+        self.settings_panel.preview = None;
+        self.settings_panel.skill_editing = false;
+        self.settings_work(
+            "技能已更新，旧版本及原启用状态已备份；新版本保持关闭",
+            move |agent, project| native::apply_skill_update(agent, project, prepared),
+        )
+    }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let mut list=card().child(section_title("已安装 Skills","原生全局/项目技能可管理；插件和其他来源通过 OMP 管理。目录开启不代表当前会话一定加载。"))
@@ -1469,6 +1557,7 @@ impl Studio {
             });
             for (i, r) in rows.enumerate().take(150) {
                 let preview = r.clone();
+                let update = r.clone();
                 let toggle = r.clone();
                 let remove = r.clone();
                 let confirmed = state.confirm_skill.as_ref() == Some(&r.file);
@@ -1494,7 +1583,53 @@ impl Studio {
                                         r.description
                                     ))
                                     .truncate(),
-                                ),
+                                )
+                                .when(r.provenance.is_some(), |d| {
+                                    let receipt = r.provenance.as_ref().unwrap();
+                                    d.child(
+                                        hint(format!(
+                                            "{} · {}",
+                                            receipt.source,
+                                            &receipt.commit[..receipt.commit.len().min(12)]
+                                        ))
+                                        .truncate(),
+                                    )
+                                    .when(
+                                        receipt.backup.is_some(),
+                                        |d| {
+                                            d.child(
+                                                hint(format!(
+                                                    "备份：{}",
+                                                    receipt.backup.as_deref().unwrap_or_default()
+                                                ))
+                                                .truncate(),
+                                            )
+                                        },
+                                    )
+                                })
+                                .when(r.native.is_some() && r.provenance.is_none(), |d| {
+                                    d.child(
+                                        hint("无可靠 GitHub 来源记录；仅支持手动备份重装")
+                                            .truncate(),
+                                    )
+                                }),
+                        )
+                        .when(
+                            r.provenance.is_some() && r.native.is_some() && !state.busy,
+                            |d| {
+                                d.child(action(
+                                    cx,
+                                    format!("skill-update-{i}"),
+                                    "检查更新",
+                                    move |s, _, _| {
+                                        ensure!(!s.settings_panel.busy, "请等待当前配置操作");
+                                        s.discard_skill_stage();
+                                        s.settings_panel.skill_update_pending =
+                                            Some(update.clone());
+                                        Ok(())
+                                    },
+                                ))
+                            },
                         )
                         .child(action(
                             cx,
@@ -1557,7 +1692,7 @@ impl Studio {
                 "技能目录名（英文、数字、短横线）",
             ))
             .child(hint(
-                "同名不会覆盖。更新前先卸载旧版本至恢复目录，再安装新版本并审核启用。",
+                "同名不会覆盖。新 GitHub 安装记录公开仓库及提交。没有可靠来源记录或已有本地修改的旧技能，请手动备份重装。",
             ))
             .child(primary_btn(
                 cx,
@@ -1573,6 +1708,70 @@ impl Studio {
                 },
             ));
         let mut result = col().gap_4().child(list).child(install);
+        if let Some(pending) = &state.skill_update_pending {
+            if let Some(receipt) = &pending.provenance {
+                result=result.child(card().child(title(format!("检查 {} 更新",pending.name)))
+                    .child(hint(format!("来源：{} · 当前提交：{}",receipt.source,receipt.commit)))
+                    .child(hint(format!("原目录：{}",pending.file.parent().unwrap_or(&pending.file).display())))
+                    .child(hint("已记录来源，下载前还会核对当前目录的文件与权限指纹；有本地修改、无法证明提交继承关系或内容不安全则拒绝。只下载和检查，不运行脚本。"))
+                    .child(row().child(action(cx,"skill-update-cancel","取消",|s,_,_|{s.settings_panel.skill_update_pending=None;Ok(())}))
+                        .child(action(cx,"skill-update-download","确认下载暂存版本",|s,_,_|s.prepare_selected_skill_update()))));
+            }
+        }
+        if let Some(stage) = &state.skill_update_ready {
+            let (files, bytes, executables) = stage.stats();
+            let mut review = card()
+                .child(title("暂存版本审查"))
+                .child(hint(format!("来源：{}", stage.source())))
+                .child(hint(format!(
+                    "旧提交：{}\n新提交：{}",
+                    stage.old_commit(),
+                    stage.new_commit()
+                )))
+                .child(hint(format!("原目录：{}", stage.original().display())))
+                .child(hint(format!("暂存目录：{}", stage.staged_dir().display())))
+                .child(hint(format!(
+                    "{} 个文件 · {} 字节 · 仓库中 {} 个可执行文件（复制时不保留 Unix 执行权限）",
+                    files, bytes, executables
+                )))
+                .child(hint(if stage.was_enabled() {
+                    "旧版此前启用；会随备份记录。新版默认关闭，须重新审查后启用。"
+                } else {
+                    "旧版此前关闭；新版也保持关闭。"
+                }))
+                .child(hint("暂存 SKILL.md 内容（不执行）："))
+                .child(mono(stage.preview.chars().take(12000).collect::<String>()))
+                .child(hint(
+                    "文件清单（最多 200 项；可在上述暂存目录进一步审查脚本）",
+                ));
+            for item in &stage.manifest {
+                review = review.child(hint(item));
+            }
+            review = review.child(
+                row()
+                    .child(action(
+                        cx,
+                        "skill-stage-cancel",
+                        "丢弃暂存",
+                        |s, _, _| {
+                            s.discard_skill_stage();
+                            Ok(())
+                        },
+                    ))
+                    .when(stage.changed(), |d| {
+                        d.child(action(
+                            cx,
+                            "skill-stage-apply",
+                            "备份旧版并安装关闭版本",
+                            |s, _, _| s.apply_selected_skill_update(),
+                        ))
+                    })
+                    .when(!stage.changed(), |d| {
+                        d.child(hint("当前提交已经是最新，无需更新"))
+                    }),
+            );
+            result = result.child(review);
+        }
         if let Some(preview) = &state.preview {
             let original = preview.original.clone();
             let skill = preview.row.clone();

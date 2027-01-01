@@ -4,7 +4,12 @@
 use crate::{data, rpc};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+#[path = "settings_skill.rs"]
+mod skill_update;
 use serde_json::{Map, Value as V, json};
+pub use skill_update::{
+    PreparedSkillUpdate, SkillProvenance, apply_skill_update, prepare_skill_update,
+};
 use std::{
     fs,
     io::{Read, Write},
@@ -117,6 +122,7 @@ pub struct SkillRow {
     pub source: String,
     pub native: Option<Scope>,
     pub enabled: bool,
+    pub provenance: Option<SkillProvenance>,
 }
 #[derive(Clone)]
 pub struct SkillPreview {
@@ -1181,12 +1187,19 @@ fn skill_root(
     enabled: bool,
     create: bool,
 ) -> Result<PathBuf> {
-    let path = scope_dir(agent, project, scope, create)?.join(if enabled {
+    let base = scope_dir(agent, project, scope, create)?;
+    if base.try_exists()? {
+        skill_update::safe_metadata(&base, true)?;
+    }
+    let path = base.join(if enabled {
         "skills"
     } else {
         ".studio-disabled-skills"
     });
     plain_dir(&path, create)?;
+    if path.try_exists()? {
+        skill_update::safe_metadata(&path, true)?;
+    }
     Ok(path)
 }
 fn skill_dir(row: &SkillRow, agent: &Path, project: &Path) -> Result<PathBuf> {
@@ -1202,7 +1215,8 @@ fn skill_dir(row: &SkillRow, agent: &Path, project: &Path) -> Result<PathBuf> {
         dir == root.join(name) && row.file == dir.join("SKILL.md"),
         "技能路径不在原生技能目录"
     );
-    plain_dir(dir, false)?;
+    skill_update::safe_metadata(&root, true)?;
+    skill_update::safe_metadata(dir, true)?;
     ensure!(dir.is_dir(), "技能目录已不存在");
     Ok(dir.to_path_buf())
 }
@@ -1214,7 +1228,8 @@ fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Res
     let mut rows = Vec::new();
     for entry in fs::read_dir(root)?.take(MAX_SKILL_FILES) {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        if !entry.file_type()?.is_dir() || skill_update::safe_metadata(&entry.path(), true).is_err()
+        {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1222,6 +1237,9 @@ fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Res
             continue;
         }
         let file = entry.path().join("SKILL.md");
+        if skill_update::safe_metadata(&file, false).is_err() {
+            continue;
+        }
         if let Ok(Some(content)) = bytes(&file, MAX_CONFIG) {
             let description = String::from_utf8_lossy(&content)
                 .lines()
@@ -1232,12 +1250,15 @@ fn scan_skills(agent: &Path, project: &Path, scope: Scope, enabled: bool) -> Res
                 .take(350)
                 .collect();
             rows.push(SkillRow {
-                name,
+                name: name.clone(),
                 description,
                 file,
                 source: scope.label().into(),
                 native: Some(scope),
                 enabled,
+                provenance: skill_update::load_receipt(agent, project, scope, &name)
+                    .ok()
+                    .flatten(),
             });
         }
     }
@@ -1248,26 +1269,29 @@ fn github_repo(value: &str) -> bool {
     let Some(p) = value.strip_prefix("https://github.com/") else {
         return false;
     };
-    let p = p.trim_end_matches('/').trim_end_matches(".git");
+    let p = p.trim_end_matches('/');
+    let p = p.strip_suffix(".git").unwrap_or(p);
     let parts: Vec<_> = p.split('/').collect();
     parts.len() == 2 && parts.iter().all(|s| known_name(s))
 }
 fn copy_skill(src: &Path, dest: &Path, count: &mut usize, total: &mut u64) -> Result<()> {
-    plain_dir(src, false)?;
+    skill_update::safe_metadata(src, true)?;
     fs::create_dir(dest)?;
+    skill_update::private_permissions(dest, true)?;
+    let mut folded = std::collections::BTreeSet::new();
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let filename = entry.file_name();
-        let name = filename.to_string_lossy();
-        if matches!(
-            name.as_ref(),
-            ".git" | "node_modules" | ".env" | ".ssh" | ".npmrc" | "credentials.json"
-        ) || name.starts_with(".env.")
-        {
+        let name = filename.to_str().context("技能包含不可移植的文件名")?;
+        if skill_update::excluded(name) {
             continue;
         }
+        ensure!(
+            skill_update::safe_component(name) && folded.insert(name.to_lowercase()),
+            "技能文件名不安全、不可移植或有大小写冲突"
+        );
         let kind = entry.file_type()?;
-        ensure!(!kind.is_symlink(), "技能包含符号链接，未安装");
+        skill_update::safe_metadata(&entry.path(), kind.is_dir())?;
         *count += 1;
         ensure!(*count <= MAX_SKILL_FILES, "技能包含超过 2000 个文件/目录");
         let out = dest.join(&filename);
@@ -1283,6 +1307,7 @@ fn copy_skill(src: &Path, dest: &Path, count: &mut usize, total: &mut u64) -> Re
                 .create_new(true)
                 .open(out)?;
             file.write_all(&data)?;
+            skill_update::private_permissions(&dest.join(&filename), false)?;
         }
     }
     Ok(())
@@ -1302,44 +1327,14 @@ pub fn install_skill(
         "同名技能已经存在"
     );
     let temp = tempfile::tempdir_in(&disabled)?;
-    let source_path = if source.starts_with("https://") {
-        ensure!(
-            github_repo(source),
-            "只支持 GitHub 仓库根地址；子目录请先下载至本地"
-        );
-        let dst = temp.path().join("checkout");
-        let mut cmd = rpc::command("git");
-        cmd.args([
-            "-c",
-            "core.hooksPath=.git/studio-no-hooks",
-            "-c",
-            "protocol.file.allow=never",
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "filter.lfs.smudge=",
-            "-c",
-            "filter.lfs.required=false",
-            "clone",
-            "--depth",
-            "1",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-            source,
-        ])
-        .arg(&dst)
-        .env("GIT_TERMINAL_PROMPT", "0");
-        command_output(cmd, Duration::from_secs(90))?;
-        dst
+    let (source_path, github) = if source.starts_with("https://") {
+        let checkout = skill_update::clone_github(source, temp.path(), None)?;
+        (checkout.path.clone(), Some(checkout))
     } else {
         let input = PathBuf::from(source);
         ensure!(input.is_dir(), "请填写本地技能目录或 GitHub 仓库地址");
-        ensure!(
-            !fs::symlink_metadata(&input)?.file_type().is_symlink(),
-            "不支持符号链接技能目录"
-        );
-        input.canonicalize()?
+        skill_update::safe_metadata(&input, true)?;
+        (input.canonicalize()?, None)
     };
     ensure!(
         !disabled.canonicalize()?.starts_with(&source_path),
@@ -1348,12 +1343,30 @@ pub fn install_skill(
     let _ = bytes(&source_path.join("SKILL.md"), MAX_CONFIG)?.context("目录根缺少 SKILL.md")?;
     let staging = temp.path().join("skill");
     copy_skill(&source_path, &staging, &mut 0, &mut 0)?;
+    let receipt = if let Some(checkout) = github {
+        Some(skill_update::new_receipt(
+            agent, project, scope, name, &checkout, &staging,
+        )?)
+    } else {
+        None
+    };
     let target = disabled.join(name);
     ensure!(
         !target.try_exists()? && !active.join(name).try_exists()?,
         "同名技能已安装"
     );
     fs::rename(&staging, &target)?;
+    // Publish only Studio-generated provenance. A local reinstall must not
+    // inherit a stale GitHub receipt from a removed same-name skill.
+    if let Err(e) = skill_update::commit_initial_receipt(agent, project, scope, name, receipt) {
+        if fs::rename(&target, &staging).is_err() {
+            bail!(
+                "来源记录写入失败；已保留关闭技能于 {}，请手动检查",
+                target.display()
+            );
+        }
+        return Err(e);
+    }
     Ok(())
 }
 pub fn toggle_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
@@ -1375,6 +1388,7 @@ pub fn uninstall_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<(
     let scope = row.native.context("非原生技能")?;
     let trash = scope_dir(agent, project, scope, true)?.join(".studio-removed-skills");
     plain_dir(&trash, true)?;
+    skill_update::safe_metadata(&trash, true)?;
     fs::rename(
         &source,
         trash.join(format!("{}-{}", row.name, uuid::Uuid::new_v4())),
@@ -1382,6 +1396,7 @@ pub fn uninstall_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<(
     Ok(())
 }
 pub fn skill_preview(row: SkillRow) -> Result<SkillPreview> {
+    skill_update::safe_metadata(&row.file, false)?;
     let original = String::from_utf8(bytes(&row.file, MAX_CONFIG)?.context("技能文件已不存在")?)
         .context("技能文件不是 UTF-8")?;
     Ok(SkillPreview { row, original })
@@ -1393,6 +1408,7 @@ pub fn save_skill(
     content: String,
 ) -> Result<()> {
     skill_dir(&preview.row, agent, project)?;
+    skill_update::safe_metadata(&preview.row.file, false)?;
     ensure!(
         content.len() as u64 <= MAX_CONFIG && !content.trim().is_empty(),
         "技能内容为空或超过 4 MiB"
@@ -1474,6 +1490,7 @@ pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inve
                             source: text(&entry["source"]),
                             native: None,
                             enabled: true,
+                            provenance: None,
                         });
                     }
                 }
