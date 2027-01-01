@@ -2,10 +2,16 @@
 //! for sign-in / OAuth / MCP diagnostics; the GUI does not invent desktop RPC extensions.
 #[path = "settings_native.rs"]
 mod native;
+#[path = "settings_probe.rs"]
+mod probe;
 use super::*;
 use native::{
     Auth, Inventory, McpEdit, McpRow, ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow,
     Transport,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -42,6 +48,25 @@ pub struct Panel {
     preview: Option<SkillPreview>,
     skill_editing: bool,
     confirm_skill: Option<PathBuf>,
+    probe_pending: Option<native::ModelRow>,
+    active_probe: Option<ActiveProbe>,
+    probe_result: Option<(String, String, bool)>,
+    account_runtime: String,
+    account_busy: bool,
+    account_providers: Vec<probe::LoginProvider>,
+    account_provider: Option<String>,
+    accounts: Vec<probe::Account>,
+    confirm_logout: Option<probe::Account>,
+    account_status: String,
+}
+struct ActiveProbe {
+    key: String,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for ActiveProbe {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 impl Panel {
     pub fn needs_refresh(&self) -> bool {
@@ -450,6 +475,325 @@ impl Studio {
                 .child(tab(cx,"开启",self.store.checkpoints,|s,_,_|{s.store.checkpoints=true;s.save();Ok(())}))))
                 .child(hint("开启后按会话记录本机代码备份，备份可能含项目敏感内容。")))
     }
+    fn start_model_test(&mut self) -> Result<()> {
+        ensure!(
+            self.settings_panel.active_probe.is_none(),
+            "请等待当前测试完成"
+        );
+        let target = self
+            .settings_panel
+            .probe_pending
+            .take()
+            .context("请先选择模型")?;
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先读取模型列表")?;
+        ensure!(
+            inv.runtime == self.store.runtime
+                && inv.project == self.project
+                && inv.models.iter().any(|m| m.key() == target.key()),
+            "模型目录已改变，请刷新后重试"
+        );
+        let runtime = self.store.runtime.clone();
+        let expected_runtime = runtime.clone();
+        let key = target.key();
+        let display_key = key.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.settings_panel.probe_result = None;
+        self.settings_panel.active_probe = Some(ActiveProbe {
+            key,
+            cancel: cancel.clone(),
+        });
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe::test_model(
+                        &runtime,
+                        &target.provider,
+                        &target.id,
+                        &target.key(),
+                        &cancel,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("测试进程异常终止")));
+                Ok((result, cancel.load(Ordering::Acquire)))
+            },
+            move |s, (result, cancelled)| {
+                let cancelled = cancelled
+                    || s.settings_panel
+                        .active_probe
+                        .as_ref()
+                        .is_some_and(|p| p.cancel.load(Ordering::Acquire));
+                s.settings_panel.active_probe = None;
+                if s.store.runtime != expected_runtime {
+                    return;
+                }
+                let (message, success) = if cancelled {
+                    (
+                        "测试已取消。已发送的服务端请求可能仍计费。".to_owned(),
+                        false,
+                    )
+                } else {
+                    match result {
+                        Ok(r) => (
+                            format!(
+                                "实际模型回复成功（{} 毫秒）{}",
+                                r.elapsed_ms,
+                                if r.exact_ok {
+                                    " · 返回 OK"
+                                } else {
+                                    " · 返回非空文本"
+                                }
+                            ),
+                            true,
+                        ),
+                        Err(e) => (format!("实际模型测试失败：{e}"), false),
+                    }
+                };
+                s.settings_panel.probe_result = Some((display_key, message, success));
+            },
+        );
+        Ok(())
+    }
+    fn load_account_providers(&mut self) -> Result<()> {
+        ensure!(!self.settings_panel.account_busy, "请等待当前账号操作");
+        let runtime = self.store.runtime.clone();
+        let expected = runtime.clone();
+        self.settings_panel.account_busy = true;
+        self.settings_panel.account_runtime = runtime.clone();
+        self.settings_panel.account_provider = None;
+        self.settings_panel.accounts.clear();
+        self.settings_panel.confirm_logout = None;
+        self.settings_panel.account_providers.clear();
+        self.settings_panel.account_status = "正在读取 OMP 登录服务商".into();
+        self.job(
+            move || Ok(probe::providers(&runtime)),
+            move |s, result| {
+                s.settings_panel.account_busy = false;
+                if s.store.runtime != expected {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.settings_panel.account_status =
+                            format!("已读取 {} 个登录服务商", rows.len());
+                        s.settings_panel.account_providers = rows;
+                    }
+                    Err(error) => s.settings_panel.account_status = format!("读取失败：{error}"),
+                }
+            },
+        );
+        Ok(())
+    }
+    fn load_provider_accounts(&mut self, provider: String) -> Result<()> {
+        ensure!(
+            !self.settings_panel.account_busy
+                && self.settings_panel.account_runtime == self.store.runtime,
+            "请等待账号操作或重新读取服务商"
+        );
+        ensure!(
+            self.settings_panel
+                .account_providers
+                .iter()
+                .any(|p| p.id == provider),
+            "该服务商未在 OMP 列表中"
+        );
+        let runtime = self.store.runtime.clone();
+        let expected = runtime.clone();
+        let p = provider.clone();
+        self.settings_panel.account_busy = true;
+        self.settings_panel.account_provider = Some(provider);
+        self.settings_panel.accounts.clear();
+        self.settings_panel.confirm_logout = None;
+        self.settings_panel.account_status = "正在读取账号列表".into();
+        self.job(
+            move || Ok(probe::accounts(&runtime, &p)),
+            move |s, result| {
+                s.settings_panel.account_busy = false;
+                if s.store.runtime != expected {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.settings_panel.account_status = format!(
+                            "已读取 {} 个已存储账号；环境变量等外部凭据不在此列表",
+                            rows.len()
+                        );
+                        s.settings_panel.accounts = rows;
+                    }
+                    Err(e) => s.settings_panel.account_status = format!("读取失败：{e}"),
+                }
+            },
+        );
+        Ok(())
+    }
+    fn confirm_account_logout(&mut self) -> Result<()> {
+        ensure!(
+            !self.settings_panel.account_busy
+                && self.settings_panel.account_runtime == self.store.runtime,
+            "账号目录已改变，请刷新"
+        );
+        let account = self
+            .settings_panel
+            .confirm_logout
+            .take()
+            .context("未选择退出的账号")?;
+        let provider = self
+            .settings_panel
+            .account_provider
+            .clone()
+            .context("未选择服务商")?;
+        ensure!(
+            self.settings_panel
+                .accounts
+                .iter()
+                .any(|a| a.id == account.id && a.label == account.label),
+            "账号目录已改变，请刷新"
+        );
+        let runtime = self.store.runtime.clone();
+        let expected = runtime.clone();
+        self.settings_panel.account_busy = true;
+        self.settings_panel.account_status = "正在退出指定账号；请勿重复操作".into();
+        self.job(
+            move || Ok(probe::logout(&runtime, &provider, &account)),
+            move |s, result| {
+                s.settings_panel.account_busy = false;
+                // A partial failure or timeout can still remove the local credential.
+                // Invalidate views and require an explicit refresh rather than retry automatically.
+                s.settings_panel.account_provider = None;
+                s.settings_panel.account_providers.clear();
+                s.settings_panel.accounts.clear();
+                s.settings_panel.attempted = false;
+                s.settings_panel.inventory = None;
+                if s.store.runtime != expected {
+                    return;
+                }
+                s.settings_panel.account_status = match result {
+                    Ok(true) => {
+                        "本地凭据已由 OMP 移除，但远端撤销失败；请在服务商官网检查授权并刷新列表"
+                            .into()
+                    }
+                    Ok(false) => {
+                        "OMP 确认账号已退出。请刷新列表及模型目录；现有会话可能需要重新启动。"
+                            .into()
+                    }
+                    Err(e) => format!("退出结果未知或失败：{e}。请刷新核对，不要重复退出。"),
+                };
+            },
+        );
+        Ok(())
+    }
+    fn accounts_settings(&self, cx: &C) -> Div {
+        let state = &self.settings_panel;
+        let matching = state.account_runtime == self.store.runtime;
+        let mut panel=card().child(section_title("已登录账号","使用 OMP 官方 RPC，仅读取服务商和账号标识，不读取或显示密钥。退出可能撤销远端授权并刷新该服务商。"))
+            .child(row().child(primary_btn(cx,"读取登录服务商",I::Redo2,|s,_,_|s.load_account_providers())).child(spacer())
+                .when(state.account_busy,|d| d.child(hint("处理中…"))))
+            .when(matching && !state.account_status.is_empty(),|d|d.child(hint(&state.account_status)));
+        if matching {
+            for provider in &state.account_providers {
+                let id = provider.id.clone();
+                let active = state.account_provider.as_deref() == Some(provider.id.as_str());
+                panel = panel.child(
+                    row()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .py_2()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(text(if provider.name.is_empty() {
+                                    provider.id.clone()
+                                } else {
+                                    provider.name.clone()
+                                }))
+                                .child(hint(format!(
+                                    "{} · {}",
+                                    provider.id,
+                                    if provider.authenticated {
+                                        "存在认证来源"
+                                    } else if provider.available {
+                                        "可登录"
+                                    } else {
+                                        "不可用"
+                                    }
+                                ))),
+                        )
+                        .child(action(
+                            cx,
+                            format!("account-provider-{}", provider.id),
+                            if active {
+                                "刷新账号"
+                            } else {
+                                "查看账号"
+                            },
+                            move |s, _, _| s.load_provider_accounts(id.clone()),
+                        )),
+                );
+                if active {
+                    let mut list = col().gap_2().pl_4();
+                    for account in &state.accounts {
+                        let a = account.clone();
+                        let label = if account.label.is_empty() {
+                            format!("账号 #{}", account.id)
+                        } else {
+                            account.label.clone()
+                        };
+                        list = list.child(
+                            row()
+                                .child(col().flex_1().min_w_0().child(text(label)).child(hint(
+                                    format!(
+                                        "凭据 #{} · {}",
+                                        account.id,
+                                        if account.oauth { "OAuth" } else { "API Key" }
+                                    ),
+                                )))
+                                .child(action(
+                                    cx,
+                                    format!("logout-{}-{}", provider.id, account.id),
+                                    "退出账号",
+                                    move |s, _, _| {
+                                        ensure!(!s.settings_panel.account_busy, "请等待当前操作");
+                                        s.settings_panel.confirm_logout = Some(a.clone());
+                                        Ok(())
+                                    },
+                                )),
+                        );
+                    }
+                    if let Some(a) = &state.confirm_logout {
+                        list = list.child(
+                            card()
+                                .child(
+                                    text(format!("确认退出 {} · 凭据 #{}？", provider.id, a.id))
+                                        .text_color(rgb(RED)),
+                                )
+                                .child(hint(
+                                    "此操作可能撤销服务端授权并影响当前正在使用此账号的会话。",
+                                ))
+                                .child(
+                                    row()
+                                        .child(action(cx, "logout-cancel", "取消", |s, _, _| {
+                                            s.settings_panel.confirm_logout = None;
+                                            Ok(())
+                                        }))
+                                        .child(action(
+                                            cx,
+                                            "logout-confirm",
+                                            "确认退出指定账号",
+                                            |s, _, _| s.confirm_account_logout(),
+                                        )),
+                                ),
+                        );
+                    }
+                    panel = panel.child(list);
+                }
+            }
+        }
+        panel.child(hint("账号由 OMP 自动选择与轮换。添加 API Key 或 OAuth 请走官方登录。OMP 原生 RPC 不支持秘密输入；Studio 不会通过普通输入框接收密钥。Vault 加密由 OMP 设置 auth.encrypt: true 控制。"))
+    }
     fn runtime_settings(&self, cx: &C) -> Div {
         col().gap_4().child(card()
             .child(row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
@@ -457,7 +801,9 @@ impl Studio {
             .child(hint(format!("当前检测路径：{}",self.runtime_path)))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
+                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
                 s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
+                s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
@@ -470,7 +816,8 @@ impl Studio {
                 .child(row()
                     .child(btn(cx,"检查更新",I::Redo2,|s,w,cx|s.settings_terminal("OMP 更新",&["update"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
-                .child(hint("账号切换与退出使用 OMP 的登录界面或 /logout，模型与服务商的可用状态由运行时决定。")))
+                .child(hint("官方登录支持 OAuth 和提供商实际支持的密钥输入；请在 OMP 中完成。Vault 加密是否启用由 OMP 配置与操作系统决定。")))
+            .child(self.accounts_settings(cx))
     }
     fn models_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
@@ -510,7 +857,39 @@ impl Studio {
             )
             .child(hint(
                 "在线发现会联系已配置的提供商，并由 OMP 解析其凭据。请仅在信任的配置中使用。",
-            ));
+            ))
+            .child(hint("实际连接测试：在独立无工具会话发送固定短消息，核对所选模型真实回复。仅在确认后发起，可能产生 Token 用量和计费。"));
+        if let Some(pending) = &state.probe_pending {
+            catalog=catalog.child(card().child(text(format!("测试 {}？",pending.key())))
+                .child(hint("将通过 OMP 联系服务商并解析其凭据；不发送项目文件或历史对话，不加载 MCP / Skills。仅限可信配置，取消不能撤销已发生的计费。"))
+                .child(row().child(action(cx,"model-test-cancel-pending","取消",|s,_,_|{s.settings_panel.probe_pending=None;Ok(())}))
+                    .child(action(cx,"model-test-confirm","确认发送测试请求",|s,_,_|s.start_model_test()))));
+        }
+        if let Some(active) = &state.active_probe {
+            catalog = catalog.child(
+                row()
+                    .child(hint(format!("正在测试 {}（最长 60 秒）", active.key)))
+                    .child(spacer())
+                    .child(action(
+                        cx,
+                        "model-test-cancel",
+                        "取消测试",
+                        |s, _, _| {
+                            if let Some(active) = &s.settings_panel.active_probe {
+                                active.cancel.store(true, Ordering::Release);
+                            }
+                            Ok(())
+                        },
+                    )),
+            );
+        }
+        if let Some((key, result, ok)) = &state.probe_result {
+            catalog = catalog.child(
+                card()
+                    .child(text(key.clone()))
+                    .child(text(result.clone()).text_color(rgb(if *ok { 0x16A34A } else { RED }))),
+            );
+        }
         if let Some(inv) = inv {
             let q = self.val("model_search", cx).to_lowercase();
             let mut models: Vec<_> = inv
@@ -533,6 +912,7 @@ impl Studio {
                 let current = self.store.model == key;
                 let k = key.clone();
                 let set_key = key.clone();
+                let test_target = (**m).clone();
                 catalog = catalog.child(
                     row()
                         .border_b_1()
@@ -576,6 +956,21 @@ impl Studio {
                                 Ok(())
                             },
                         ))
+                        .when(state.active_probe.is_none(), |d| {
+                            d.child(action(
+                                cx,
+                                format!("test-{key}"),
+                                "测试",
+                                move |s, _, _| {
+                                    ensure!(
+                                        s.settings_panel.active_probe.is_none(),
+                                        "请等待当前连接测试"
+                                    );
+                                    s.settings_panel.probe_pending = Some(test_target.clone());
+                                    Ok(())
+                                },
+                            ))
+                        })
                         .child(action(
                             cx,
                             format!("default-{key}"),
