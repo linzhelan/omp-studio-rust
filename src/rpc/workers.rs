@@ -11,12 +11,117 @@ pub(super) struct Hub {
     pub(super) notes: HashMap<String, String>,
     pub(super) errors: HashMap<String, String>,
     pub(super) todos: HashMap<String, V>,
+    output: HashMap<String, WorkerOutput>,
+    parent_tools: HashMap<String, V>,
+    parent_order: VecDeque<String>,
     pub(super) parent_todos: Option<V>,
     pub(super) subscription: Option<bool>,
     pub(super) confirm_stop: Option<String>,
 }
 const RETAIN_INACTIVE: usize = 100;
 const MAX_PROGRESS_DEPTH: usize = 2;
+
+const LIVE_TEXT_LIMIT: usize = 16_000;
+#[derive(Default)]
+struct WorkerOutput {
+    partial: String,
+    latest: String,
+    streaming: bool,
+    incomplete: bool,
+    message_id: Option<String>,
+    ended_id: Option<String>,
+}
+impl WorkerOutput {
+    fn append(&mut self, delta: &str) {
+        let remain = LIVE_TEXT_LIMIT.saturating_sub(self.partial.len());
+        self.partial
+            .push_str(&delta[..delta.floor_char_boundary(remain.min(delta.len()))]);
+    }
+    fn start(&mut self, event: &V) {
+        self.partial.clear();
+        self.streaming = true;
+        self.message_id = event["messageId"].as_str().map(str::to_owned);
+    }
+    fn update(&mut self, event: &V) {
+        let assistant = &event["assistantMessageEvent"];
+        if assistant["type"] != "text_delta" {
+            return;
+        }
+        let id = event["messageId"].as_str();
+        if id.is_some() && id == self.ended_id.as_deref() {
+            return;
+        }
+        if !self.streaming
+            || (id.is_some() && self.message_id.is_some() && id != self.message_id.as_deref())
+        {
+            self.start(event);
+        }
+        self.append(string(&assistant["delta"]));
+    }
+    fn end(&mut self, event: &V) {
+        let id = event["messageId"].as_str();
+        if id.is_some() && id == self.ended_id.as_deref() {
+            return;
+        }
+        if self.message_id.is_some() && id.is_some() && id != self.message_id.as_deref() {
+            return;
+        }
+        let m = &event["message"];
+        let mut final_text = String::new();
+        if let Some(t) = m["content"].as_str() {
+            final_text = t[..t.floor_char_boundary(LIVE_TEXT_LIMIT.min(t.len()))].to_owned();
+        } else {
+            for b in m["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| b["type"] == "text")
+            {
+                let t = string(&b["text"]);
+                let remain = LIVE_TEXT_LIMIT.saturating_sub(final_text.len());
+                if remain == 0 {
+                    break;
+                }
+                final_text.push_str(&t[..t.floor_char_boundary(remain.min(t.len()))]);
+            }
+        }
+        if final_text.is_empty() {
+            final_text = std::mem::take(&mut self.partial);
+        }
+        if !final_text.is_empty() {
+            self.latest = final_text;
+            self.incomplete = matches!(string(&m["stopReason"]), "error" | "aborted");
+        }
+        self.partial.clear();
+        self.streaming = false;
+        self.message_id = None;
+        self.ended_id = id.map(str::to_owned);
+    }
+    fn stop(&mut self) {
+        if self.streaming && !self.partial.is_empty() {
+            self.latest = std::mem::take(&mut self.partial);
+            self.incomplete = true;
+        }
+        self.streaming = false;
+        self.message_id = None;
+    }
+    fn view(&self) -> Option<(&'static str, &str)> {
+        if self.streaming && !self.partial.is_empty() {
+            Some(("正在接收原生文本", &self.partial))
+        } else if !self.latest.is_empty() {
+            Some((
+                if self.incomplete {
+                    "最近原生文本（可能不完整）"
+                } else {
+                    "最近原生回复"
+                },
+                &self.latest,
+            ))
+        } else {
+            None
+        }
+    }
+}
 
 pub(super) fn running(row: &V) -> bool {
     matches!(string(&row["status"]), "running" | "pending")
@@ -191,6 +296,12 @@ fn error_update(event: &V) -> Option<String> {
 }
 
 impl Live {
+    pub fn worker_parent_tool(&self, id: &str) -> Option<&V> {
+        self.hub.parent_tools.get(id)
+    }
+    pub fn worker_output(&self, id: &str) -> Option<(&'static str, &str)> {
+        self.hub.output.get(id).and_then(WorkerOutput::view)
+    }
     pub fn worker_note(&self, id: &str) -> Option<&str> {
         self.hub.notes.get(id).map(String::as_str)
     }
@@ -301,6 +412,7 @@ impl Live {
         self.hub.notes.remove(id);
         self.hub.errors.remove(id);
         self.hub.todos.remove(id);
+        self.hub.output.remove(id);
         if self.worker_confirming(id) {
             self.hub.confirm_stop = None;
         }
@@ -371,6 +483,11 @@ impl Live {
             // the observed terminal outcome, not an invented start time.
             self.workers.push(row);
             self.new_worker_instance(id);
+        }
+        if status != "started" {
+            if let Some(output) = self.hub.output.get_mut(id) {
+                output.stop();
+            }
         }
         if status != "started" && self.worker_confirming(id) {
             self.hub.confirm_stop = None;
@@ -473,6 +590,9 @@ impl Live {
                 // Absence only establishes not listed; it does not prove success/failure.
                 w["status"] = json!("not_listed");
             }
+            if let Some(output) = self.hub.output.get_mut(&id) {
+                output.stop();
+            }
             self.bump_worker(&id);
         }
         self.prune_workers();
@@ -485,6 +605,26 @@ impl Live {
             return;
         }
         let e = &p["event"];
+        let active = self
+            .workers
+            .iter()
+            .find(|row| worker_id(row) == Some(id))
+            .is_some_and(running);
+        if e["type"] == "turn_start" && active {
+            self.hub.output.entry(id.into()).or_default().start(e);
+        }
+        if e["message"]["role"] == "assistant" {
+            match string(&e["type"]) {
+                "message_start" if active => self.hub.output.entry(id.into()).or_default().start(e),
+                "message_update" if active => {
+                    self.hub.output.entry(id.into()).or_default().update(e)
+                }
+                // The live v19.9.2 child event bus forwards turn_end.message,
+                // not necessarily assistant message_end. Both are authoritative.
+                "message_end" | "turn_end" => self.hub.output.entry(id.into()).or_default().end(e),
+                _ => {}
+            }
+        }
         if let Some(t) = todo_update(e) {
             self.hub.todos.insert(id.to_owned(), t);
         }
@@ -500,6 +640,54 @@ impl Live {
     pub(super) fn worker_parent_event(&mut self, e: &V) {
         if let Some(t) = todo_update(e) {
             self.hub.parent_todos = Some(t);
+        }
+        let kind = string(&e["type"]);
+        if !matches!(kind, "tool_execution_start" | "tool_execution_end") {
+            return;
+        }
+        let Some(id) = e["toolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            return;
+        };
+        // An asynchronous task tool can return long before its child completes.
+        // Keep only native identity, name, intent and observed result state, never tool args.
+        let record = self
+            .hub
+            .parent_tools
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({"toolCallId":id}));
+        if e["toolName"].is_string() {
+            record["toolName"] = project_text(&e["toolName"], 200);
+        }
+        if e["intent"].is_string() {
+            record["intent"] = project_text(&e["intent"], 500);
+        }
+        record["status"] = json!(if kind == "tool_execution_start" {
+            "running"
+        } else if e["isError"] == true {
+            "error"
+        } else {
+            "returned"
+        });
+        self.hub.parent_order.retain(|old| old != id);
+        self.hub.parent_order.push_back(id.to_owned());
+        while self.hub.parent_order.len() > 256 {
+            let index = self
+                .hub
+                .parent_order
+                .iter()
+                .position(|old| {
+                    !self
+                        .workers
+                        .iter()
+                        .any(|w| w["parentToolCallId"] == old.as_str())
+                })
+                .unwrap_or(0);
+            if let Some(old) = self.hub.parent_order.remove(index) {
+                self.hub.parent_tools.remove(&old);
+            }
         }
     }
     pub(super) fn worker_failure(&mut self, p: &Pending, error: &str) {
@@ -679,5 +867,43 @@ mod tests {
         s.worker_lifecycle(&json!({"id":"a","status":"completed","parentToolCallId":"p"}));
         s.worker_lifecycle(&start("a", "new"));
         assert!(s.worker_messages.get("a").is_none());
+    }
+    #[test]
+    fn native_child_deltas_and_turn_end_are_bounded_and_owner_scoped() {
+        let mut s = Live::default();
+        s.worker_lifecycle(&start("a", "p"));
+        s.worker_lifecycle(&start("b", "p"));
+        s.worker_event(&json!({"id":"a","event":{"type":"turn_start"}}));
+        s.worker_event(&json!({"id":"a","event":{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"Native tange"}}}));
+        assert_eq!(
+            s.worker_output("a"),
+            Some(("正在接收原生文本", "Native tange"))
+        );
+        assert!(s.worker_output("b").is_none());
+        s.worker_event(&json!({"id":"a","event":{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Native tangent child output."}],"stopReason":"stop"}}}));
+        s.worker_lifecycle(&json!({"id":"a","status":"completed","parentToolCallId":"p"}));
+        assert_eq!(
+            s.worker_output("a"),
+            Some(("最近原生回复", "Native tangent child output."))
+        );
+        s.worker_event(&json!({"id":"b","event":{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"中".repeat(20_000)}}}));
+        assert!(s.worker_output("b").unwrap().1.len() <= LIVE_TEXT_LIMIT);
+        s.worker_lifecycle(&json!({"id":"b","status":"aborted","parentToolCallId":"p"}));
+        assert_eq!(
+            s.worker_output("b").unwrap().0,
+            "最近原生文本（可能不完整）"
+        );
+    }
+    #[test]
+    fn async_parent_tool_return_does_not_erase_child_hierarchy() {
+        let mut s = Live::default();
+        s.worker_parent_event(&json!({"type":"tool_execution_start","toolCallId":"p","toolName":"task","intent":"delegate","args":{"secret":"must not retain"}}));
+        s.worker_lifecycle(&start("child", "p"));
+        s.worker_parent_event(&json!({"type":"tool_execution_end","toolCallId":"p","toolName":"task","isError":false}));
+        let t = s.worker_parent_tool("p").unwrap();
+        assert_eq!(t["toolName"], "task");
+        assert_eq!(t["status"], "returned");
+        assert!(t.get("args").is_none());
+        assert!(running(&s.workers[0]));
     }
 }

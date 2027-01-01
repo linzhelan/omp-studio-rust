@@ -1,5 +1,8 @@
 //! Standard OMP JSONL RPC, not the patched Studio Host bridge.
 //! Wire reference: can1357/oh-my-pi v19.9.2 docs/rpc.md and wire/{commands,events,frames,state}.ts.
+#[cfg(test)]
+#[path = "rpc/agent_smoke.rs"]
+mod agent_smoke;
 #[path = "rpc/workers.rs"]
 mod workers;
 use crate::{
