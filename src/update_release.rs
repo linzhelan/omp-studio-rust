@@ -162,6 +162,40 @@ fn native_asset() -> Option<&'static str> {
         _ => None,
     }
 }
+/// Build-time pinned official asset metadata. This is intentionally distinct
+/// from the live release API and makes no assertion about the latest version.
+/// Only platforms whose exact official artifact has been independently checked
+/// are offered here. The ordinary download validator and hash check still apply.
+pub(super) fn pinned_runtime_asset() -> Option<Asset> {
+    let asset = pinned_runtime_for_name(native_asset()?)?;
+    validate_download_asset(&asset).ok()?;
+    Some(asset)
+}
+fn pinned_runtime_for_name(name: &str) -> Option<Asset> {
+    let (name, size, digest) = match name {
+        "omp-windows-x64.exe" => (
+            "omp-windows-x64.exe",
+            394484480,
+            "0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04",
+        ),
+        "omp-linux-x64" => (
+            "omp-linux-x64",
+            394013200,
+            "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f",
+        ),
+        _ => return None,
+    };
+    let target = Target::RuntimeStable;
+    let tag = "v19.9.2";
+    Some(Asset {
+        target,
+        tag: tag.into(),
+        name: name.into(),
+        size,
+        digest: digest.into(),
+        url: format!("https://github.com/{RUNTIME_REPO}/releases/download/{tag}/{name}"),
+    })
+}
 fn stable_version(tag: &str) -> Option<Version> {
     // Strict, path-safe semver tags only. No embedded URI syntax or path traversal.
     if tag.len() > 64
@@ -1183,6 +1217,49 @@ pub(super) fn reveal_download(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pinned_runtime_only_offers_exact_verified_native_platform() {
+        let linux = super::pinned_runtime_for_name("omp-linux-x64").unwrap();
+        let windows = super::pinned_runtime_for_name("omp-windows-x64.exe").unwrap();
+        assert_eq!(linux.tag, "v19.9.2");
+        assert_eq!(linux.size, 394013200);
+        assert_eq!(
+            linux.digest,
+            "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f"
+        );
+        assert_eq!(windows.size, 394484480);
+        assert_eq!(
+            windows.digest,
+            "0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04"
+        );
+        assert_eq!(
+            windows.url,
+            "https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-windows-x64.exe"
+        );
+        assert_eq!(
+            linux.url,
+            "https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-linux-x64"
+        );
+        for unverified in [
+            "omp-windows-arm64.exe",
+            "omp-linux-musl-x64",
+            "omp-linux-arm64",
+            "omp-darwin-arm64",
+            "../omp-linux-x64",
+        ] {
+            assert!(super::pinned_runtime_for_name(unverified).is_none());
+        }
+        if let Some(asset) = super::pinned_runtime_asset() {
+            assert!(asset.is_native_runtime());
+            super::validate_download_asset(&asset).unwrap();
+        } else {
+            assert!(!matches!(
+                super::native_asset(),
+                Some("omp-windows-x64.exe" | "omp-linux-x64")
+            ));
+        }
+    }
+
     use super::*;
     fn raw(target: Target, tag: &str, name: &str, bytes: &[u8]) -> ApiAsset {
         ApiAsset {
