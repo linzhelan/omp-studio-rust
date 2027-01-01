@@ -122,10 +122,10 @@ pub fn project_reference(root: &Path, input: &Path) -> Result<Reference> {
     })
 }
 
-/// Guard local mentions immediately before submitting. Upstream OMP uses the
-/// same quoted/unquoted syntax and auto-reads real files, so a stale symlink,
-/// an external absolute path, or an accidentally pasted credential reference
-/// must never become an implicit attachment. Non-file @names remain prose.
+/// Guard local mentions immediately before submitting. RPC transports literal
+/// path hints; OMP may expand bounded file previews, including in no-tools mode. Validate these
+/// paths before submitting so a stale symlink, external path or credential
+/// reference is not inadvertently suggested. Non-file @names remain prose.
 pub fn validate_prompt_mentions(root: &Path, text: &str) -> Result<()> {
     static MENTIONS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"@(?:"([^"]+)"|'([^']+)'|([^\s@]+))"#).unwrap());
