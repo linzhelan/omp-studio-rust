@@ -4,13 +4,13 @@
 
 ![原生 GPUI 工作台实机截图（Linux 测试桌面）](docs/workbench.png)
 
-## 首个 Windows 预览安全提示
+## Windows 预览下载与安全提示
 
-OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。当前源码已将默认设置 inventory 修复为纯本地、无 OMP 子进程、无自动模型/插件查询的读取，主动模型目录查询需二次明确确认；等待该修复版本的 Windows 构建验证。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
+OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。第二版 [windows-preview-5908d27c](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 已修复：默认设置 inventory 纯本地、无 OMP 子进程、无自动模型/插件查询，主动模型目录查询需二次明确确认。请使用第二版代替首版；五项 Windows 构建检查已通过。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
 
 ## Windows 快速开始
 
-1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。首个经 Windows 完整门禁构建的预览版 [直接下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d5c23e10)（包含 ZIP、MSI 与 SHA256SUMS）。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
+1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。第二版：[免安装 ZIP](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-5908d27c/OMP-Studio-Windows-x64.zip)、[MSI 安装程序](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-5908d27c/OMP-Studio-Windows-x64.msi)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-5908d27c/SHA256SUMS.txt)。首版与第二版 MSI 的产品版本相同，已有首版时先卸载旧程序，或将 ZIP 解压至新目录试用；不要删除 OMP 配置。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 登录账号」。在终端右上角点击向上箭头查看服务商列表，输入对应序号，按回车并按提示授权。之后回到工作台新建对话。
@@ -48,7 +48,7 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ## 当前边界
 
-本轮新增 OMP 原生模型服务商（环境变量凭证、原生 OAuth）、MCP/Skills 配置管理、三栏拖动布局与恢复、项目会话分组、Git 常用操作及快照回滚。完整模型多账号及系统密钥库、自动更新、全部消息操作、长对话优化、真实多服务商和 Windows DPI/IME 验收仍未完成。使用官方 OMP JSON RPC，未移植 Studio 专用运行时补丁；不复制 Web、远程 IDE、浏览器、语音和复杂浮窗。详见功能表。
+本轮新增 OMP 原生模型服务商（环境变量凭证、原生 OAuth）、MCP/Skills 配置管理、三栏拖动布局与恢复、项目会话分组、Git 常用操作及快照回滚。图形化系统密钥库、全部消息操作、长对话优化、真实多服务商和 Windows DPI/IME 实机验收仍未完成；当前版本支持校验官方发布并下载，尚不自动执行安装。使用官方 OMP JSON RPC，未移植 Studio 专用运行时补丁；不复制 Web、远程 IDE、浏览器、语音和复杂浮窗。详见功能表。
 
 会话、编辑备份和最近连接信息以明文存储在系统本地数据目录下的 omp-studio-rust 中，具体路径见设置。OMP 自行管理其账号和会话。应用启动时使用 OS 文件锁防止多个进程同时写入同一份数据。可设置 OMP_STUDIO_HOME 指定独立数据目录。
 

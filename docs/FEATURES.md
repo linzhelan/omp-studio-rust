@@ -125,3 +125,10 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 ### 默认网络访问安全修复
 
 根据官方 OMP v19.9.2 源码，`models` 在缓存缺失时默认 online-if-uncached，因此不能作为自动离线枚举。新版默认设置读取仅解析本地已知原生配置与技能目录，不运行 OMP 或任意凭据命令；显式二次确认后才进行普通在线目录查询（不采用强制 refresh）。定位含糊的 profile 或 dotenv 覆盖时拒绝猜测写入。真正的官方会话启动可能包含其原生背景发现，仍由用户配置/明确启动决定。详见 [OFFLINE.md](OFFLINE.md)。之前触发的未知域安全拦截没有绕过；首版已发安全提示。第二轮发布等待新版全部 Windows 构建门禁。
+
+
+### 第二版 Windows 安全预览已发布（2027-01-02）
+
+- 源码 `5908d27c8b29628d0e66ec7e041a3d053b7ece66`，[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53202225579) 两个任务全部成功；fmt、all-targets、Clippy、test --locked 和 release build --locked 五项全过。Windows 单测 71 通过、0 失败、2 个外部烟测默认忽略（此前在 Linux 分别运行成功）。
+- [第二版发布](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 实际发布 ZIP（207928452 字节）、MSI（204288000 字节）、SHA256SUMS；下载清单的 SHA256 与 GitHub API 一致，ZIP/MSI 清单摘要与发布 API 一致。
+- 纯本地设置修复已经包含在第二版。尚未实际执行 Windows MSI 安装/卸载或 Windows 桌面 DPI/IME 回归。首版和第二版 MSI 产品版本相同，已安装首版者建议先卸载旧应用或改用新目录的 ZIP。下一轮将递增版本并增加实际安装/卸载门禁。
