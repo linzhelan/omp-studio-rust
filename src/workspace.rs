@@ -4,10 +4,12 @@ use crate::rpc::command;
 mod conpty_probe;
 use anyhow::{Context as _, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use std::io::Write;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::mpsc::{Receiver, sync_channel},
     thread,
@@ -1491,91 +1493,48 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_pty_windows_conpty_resize_unicode_colors_selection_and_restart() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         use std::time::{Duration, Instant};
 
-        // A console-subsystem child, with no user PowerShell profile, no
-        // interactive host prompts, no commands from the user's repository,
-        // no downloaded executable, and no actual OMP/model/SSH/WSL call.
-        // -EncodedCommand is UTF-16LE in Windows PowerShell 5.1.
-        let shell =
-            PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot missing"))
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-        assert!(shell.is_file(), "Windows PowerShell executable missing");
-        let script = r#"
-$ErrorActionPreference = 'Stop'
-$utf8 = [System.Text.UTF8Encoding]::new($false)
-[Console]::InputEncoding = $utf8
-[Console]::OutputEncoding = $utf8
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class StudioConptyFixture {
-    [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetConsoleMode(IntPtr handle, out uint mode);
-    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetConsoleMode(IntPtr handle, uint mode);
-}
-'@
-$h = [StudioConptyFixture]::GetStdHandle(-11)
-[uint32]$mode = 0
-if (-not [StudioConptyFixture]::GetConsoleMode($h, [ref]$mode)) {
-    throw 'output handle is not a real console'
-}
-# ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-if (-not [StudioConptyFixture]::SetConsoleMode($h, ($mode -bor 5))) {
-    throw 'cannot enable VT output'
-}
-[Console]::ForegroundColor = [ConsoleColor]::Gray
-[Console]::WriteLine('STUDIO_PTY_READY')
-$line = [Console]::ReadLine()
-if ($line -cne 'probe中文') {
-    [Console]::WriteLine('STUDIO_PTY_INPUT_FAILED')
-    exit 2
-}
-[Console]::WriteLine('STUDIO_PTY_INPUT_OK')
-$deadline = [DateTime]::UtcNow.AddSeconds(8)
-do {
-    $rows = [Console]::WindowHeight
-    $cols = [Console]::WindowWidth
-    if ($rows -eq 12 -and $cols -eq 70) { break }
-    Start-Sleep -Milliseconds 25
-} while ([DateTime]::UtcNow -lt $deadline)
-[Console]::WriteLine("STUDIO_PTY_SIZE=$($rows)x$($cols)")
-if ($rows -ne 12 -or $cols -ne 70) { exit 3 }
-$esc = [char]27
-[Console]::WriteLine(([string]$esc + '[31m' + '中文' + [string]$esc + '[0m'))
-[Console]::WriteLine('STUDIO_PTY_COLOR_READY')
-if ([Console]::ReadLine() -cne 'quit') { exit 4 }
-[Console]::WriteLine('STUDIO_PTY_EXIT_OK')
-exit 0
-"#;
-        let encoded = STANDARD.encode(
-            script
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<u8>>(),
-        );
-        let args = [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded.as_str(),
-        ];
+        // Build a tiny native console-subsystem child in a temporary
+        // directory using our existing Rust toolchain. No shell profile,
+        // PowerShell/.NET initialization, external binary, or model call.
+        // The direct Win32 child proves real ReadConsoleW/WriteConsoleW
+        // and GetConsoleScreenBufferInfo behavior rather than pipe I/O.
         let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("conpty-fixture.rs");
+        let executable = root.path().join("conpty-fixture.exe");
+        fs::write(&source, include_str!("workspace/conpty_child.rs")).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = crate::rpc::command(rustc)
+            .args([
+                "--edition=2024",
+                "--crate-type",
+                "bin",
+                "--crate-name",
+                "studio_conpty_fixture",
+                "-C",
+                "debuginfo=0",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .expect("could not run the installed Rust compiler");
+        assert!(
+            compiled.status.success(),
+            "could not compile native console fixture: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        assert!(executable.is_file());
 
-        // Terminal::omp is the app's existing explicit local executable/args
-        // constructor, with exact restart replay. Using that path in the
-        // fixture avoids changing the user's normal PowerShell profile policy.
-        // It launches only the synthetic PowerShell above, not OMP.
+        // The app's explicit executable/args terminal entry point has the
+        // normal ConPTY process, resize, input, parser, selection and exact
+        // restart behavior without loading the user's regular shell profile.
         let mut terminal = Terminal::omp(
             root.path(),
-            shell.to_str().unwrap(),
+            executable.to_str().unwrap(),
             "ConPTY fixture",
-            &args,
+            &[],
         )
         .unwrap();
 

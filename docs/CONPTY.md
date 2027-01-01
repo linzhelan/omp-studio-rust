@@ -8,11 +8,11 @@
 
 ## 真实 Windows ConPTY 测试
 
-`workspace::tests::native_pty_windows_conpty_resize_unicode_colors_selection_and_restart` 仅 Windows 编译与执行，使用系统的 Windows PowerShell 5.1，即实际 console-subsystem 子进程。通过已有 `Terminal::omp` 明确本地 exe/参数启动和重启的路径运行合成 PowerShell（不是在运行 OMP），无需改变正常本地终端的用户 profile 策略。[PowerShell.exe 参数官方说明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1)：`-NoProfile -NoLogo -NonInteractive -EncodedCommand`，内联 fixture 为 UTF-16LE 编码。测试只使用临时目录和固定脚本，不运行用户 shell profile、实际 OMP、SSH、WSL 或网络模型。
+`workspace::tests::native_pty_windows_conpty_resize_unicode_colors_selection_and_restart` 仅 Windows 编译与执行，通过现有 Rust toolchain 在测试临时目录将仓库固定的 `src/workspace/conpty_child.rs` 编译为极小的原生 Windows console-subsystem 子进程，通过已有 `Terminal::omp` 明确本地 exe/参数启动和重启的路径运行（不是在运行 OMP）。不调用 PowerShell、.NET、用户 shell profile、实际 OMP、SSH、WSL 或网络模型；不下载额外可执行文件。子程序使用 Win32 `GetConsoleMode` / `SetConsoleMode`、`ReadConsoleW` / `WriteConsoleW` 与 `GetConsoleScreenBufferInfo`；不依赖区域设置或系统代码页。
 
-- 等待真实 PowerShell 通过伪控制台连接输出 READY，验证 resize 后的 **子进程实际 Console.WindowHeight/WindowWidth = 12×70**，而非仅断言 vt100 屏幕/portable-pty 缓存状态。[ResizePseudoConsole 官方文档](https://learn.microsoft.com/en-us/windows/console/resizepseudoconsole)。
-- 用 Studio 终端输入通道发中文，子进程实际精确比较 Unicode 行；子脚本设 UTF-8 编码和 Win32 VT output 模式，输出 SGR31 红色中文。应用通过真实 ConPTY 输出解析获得 CJK 屏幕单元与红色 span（ConPTY 允许重新编码色值），再检查宽字符选择/复制；[Console VT sequences](https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences)。
+- 等待真实 Win32 console 子进程通过伪控制台连接输出 READY，验证 resize 后的 **子进程实际 GetConsoleScreenBufferInfo.srWindow = 12×70**，而非仅断言 vt100 屏幕/portable-pty 缓存状态。[ResizePseudoConsole 官方文档](https://learn.microsoft.com/en-us/windows/console/resizepseudoconsole)。
+- 用 Studio 终端输入通道发中文，子进程实际精确比较 Unicode 行；子进程用 UTF-16 ConsoleW API 和 Win32 VT output 模式，输出 SGR31 红色中文。应用通过真实 ConPTY 输出解析获得 CJK 屏幕单元与红色 span（ConPTY 允许重新编码色值），再检查宽字符选择/复制；[Console VT sequences](https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences)。
 - 真实子进程退出码成功；用应用的 `Terminal::restart()` 重启同一受控命令、保留尺寸，重复验证。所有等待均设置截止时间。
-- 有界 startup probe 与写通道优先顺序的 3 个纯 Rust 单元测试已在 Linux 独立测试执行：3 passed，0 failed。真实 Windows ConPTY 尚需下面的 hosted gate；不将 Linux 纯测试算作 Windows 验证。
+- 有界 startup probe 与写通道优先顺序的 3 个纯 Rust 单元测试已在 Linux 独立测试执行：3 passed，0 failed。包含实际 Unix Terminal 代码与原 resize/Unicode/color/selection/restart 测试的独立 Linux harness 也已通过 4/4；不将 Linux 纯测试或 Unix 回归算作 Windows 验证。首次 Windows hosted 运行（53215516163）实际编译完整应用并执行 1 项测试，ConPTY 输出真实 PowerShell 初始化异常 `System.Net.ServicePointManager` 并迅速退出，测试失败；此故障发生在脚本开始前。已改为独立 Win32 console child，完全去除该 .NET/PowerShell 环境依赖，并重新运行 gate。
 
 独立 `phase6-windows-conpty` 分支的 `.github/workflows/windows-conpty.yml` 只触发该分支 push，runs-on windows-latest，contents read 权限、不发布、不运行打包/升级及真实模型，保留测试日志并在测试没有实际执行 1 项时失败。正式 Windows 主工作流现有默认 `cargo test --locked` 也会覆盖新增测试（合并后）。
