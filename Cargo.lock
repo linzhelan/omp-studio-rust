@@ -3971,6 +3971,7 @@ dependencies = [
  "gpui-component-assets",
  "html5ever",
  "ignore",
+ "image",
  "markup5ever_rcdom",
  "portable-pty",
  "regex",

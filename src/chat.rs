@@ -2,11 +2,13 @@ use super::*;
 use chrono::Local;
 use gpui_component::text::TextView;
 mod approval;
-mod references;
 mod attachments;
-pub use attachments::Attachment;
-use attachments::{payload_mode, ATTACHMENT_LIMIT, ATTACHMENT_COUNT, ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, PROMPT_WIRE_LIMIT};
+mod references;
 use approval::{FieldKind, Form, FormOption};
+pub use attachments::Attachment;
+use attachments::{
+    ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, ATTACHMENT_COUNT, PROMPT_WIRE_LIMIT, payload_mode,
+};
 
 /// Panels are local UI only; they never create or switch the OMP session UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,7 +463,9 @@ impl Studio {
                         };
                     match result {
                         Ok(()) => {
-                            if include_files { s.attachments.remove(&i); }
+                            if include_files {
+                                s.attachments.remove(&i);
+                            }
                             s.track_snapshot(i, &snapshot);
                             let session = &mut s.store.sessions[i];
                             if session.title == "新对话" {
@@ -592,47 +596,68 @@ impl Studio {
     }
     fn can_edit_attachments(&self, i: usize) -> Result<()> {
         ensure!(self.save_enabled, "历史记录目前只读");
-        let session=self.store.sessions.get(i).filter(|s| !s.deleted && !s.archived).context("会话已关闭")?;
-        ensure!(!self.project_io_busy(&session.project), "项目正在准备或发送任务，请稍候");
+        let session = self
+            .store
+            .sessions
+            .get(i)
+            .filter(|s| !s.deleted && !s.archived)
+            .context("会话已关闭")?;
+        ensure!(
+            !self.project_io_busy(&session.project),
+            "项目正在准备或发送任务，请稍候"
+        );
         Ok(())
     }
     fn set_attachments(&mut self, i: usize, next: Vec<Attachment>) -> Result<()> {
-        let others=self.attachments.iter().filter(|(key,_)| **key!=i).flat_map(|(_,files)| files);
-        let count=others.clone().count()+next.len();
-        let size=others.chain(next.iter()).map(Attachment::memory).sum::<usize>();
-        ensure!(count<=ALL_DRAFT_ITEMS && size<=ALL_DRAFT_BYTES, "待发送附件的总内存已满，请先发送或移除其他会话的附件");
-        payload_mode("",&next,"followUp")?;
-        self.attachments.insert(i,next);
+        let others = self
+            .attachments
+            .iter()
+            .filter(|(key, _)| **key != i)
+            .flat_map(|(_, files)| files);
+        let count = others.clone().count() + next.len();
+        let size = others
+            .chain(next.iter())
+            .map(Attachment::memory)
+            .sum::<usize>();
+        ensure!(
+            count <= ALL_DRAFT_ITEMS && size <= ALL_DRAFT_BYTES,
+            "待发送附件的总内存已满，请先发送或移除其他会话的附件"
+        );
+        payload_mode("", &next, "followUp")?;
+        self.attachments.insert(i, next);
         Ok(())
     }
     pub fn add_attachments(&mut self, i: usize, paths: Vec<PathBuf>) -> Result<()> {
         self.can_edit_attachments(i)?;
-        ensure!(paths.len()<=ATTACHMENT_COUNT, "一次最多添加 {ATTACHMENT_COUNT} 个附件");
-        let mut next=self.attachments.get(&i).cloned().unwrap_or_default();
+        ensure!(
+            paths.len() <= ATTACHMENT_COUNT,
+            "一次最多添加 {ATTACHMENT_COUNT} 个附件"
+        );
+        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
         for path in paths {
-            let item=Attachment::file(&path, attachments::remaining(&next))?;
-            attachments::push(&mut next,item)?;
+            let item = Attachment::file(&path, attachments::remaining(&next))?;
+            attachments::push(&mut next, item)?;
         }
-        self.set_attachments(i,next)
+        self.set_attachments(i, next)
     }
-    fn paste_attachment(&mut self,i:usize,item:ClipboardItem)->Result<()> {
+    fn paste_attachment(&mut self, i: usize, item: ClipboardItem) -> Result<()> {
         self.can_edit_attachments(i)?;
-        let mut next=self.attachments.get(&i).cloned().unwrap_or_default();
-        let mut found=false;
+        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
+        let mut found = false;
         for entry in item.into_entries() {
-            if let ClipboardEntry::Image(image)=entry {
-                found=true;
-                let file=Attachment::clipboard(image,attachments::remaining(&next))?;
-                attachments::push(&mut next,file)?;
+            if let ClipboardEntry::Image(image) = entry {
+                found = true;
+                let file = Attachment::clipboard(image, attachments::remaining(&next))?;
+                attachments::push(&mut next, file)?;
             }
         }
-        ensure!(found,"剪贴板没有可用图片；请先复制图片");
-        self.set_attachments(i,next)
+        ensure!(found, "剪贴板没有可用图片；请先复制图片");
+        self.set_attachments(i, next)
     }
-    fn remove_attachment(&mut self,i:usize,id:&str)->Result<()> {
+    fn remove_attachment(&mut self, i: usize, id: &str) -> Result<()> {
         self.can_edit_attachments(i)?;
-        let files=self.attachments.get_mut(&i).context("附件已移除")?;
-        files.retain(|file| file.id!=id);
+        let files = self.attachments.get_mut(&i).context("附件已移除")?;
+        files.retain(|file| file.id != id);
 
         Ok(())
     }
@@ -1896,68 +1921,126 @@ impl Studio {
                     })),
             );
         }
-        let mut composer = card().p_3().border_color(rgb(0xb9ccef))
+        let mut composer = card()
+            .p_3()
+            .border_color(rgb(0xb9ccef))
             .id("composer-drop")
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0xe9f2ff)).border_color(rgb(0x4f7fc9)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.bg(rgb(0xe9f2ff)).border_color(rgb(0x4f7fc9))
+            })
             .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                let result=s.add_attachments(i,paths.paths().to_vec());
+                let result = s.add_attachments(i, paths.paths().to_vec());
                 s.report(result);
                 cx.notify();
             }))
             .child(
-            div()
-                .key_context("StudioPrompt")
-                .on_action(cx.listener(|s, _: &SendPrompt, w, cx| {
-                    if composer_is_composing(&s.fields["prompt"], w, cx) {
-                        return;
-                    }
-                    if s.session.is_some() {
-                        let result = s.submit(w, cx);
-                        s.report(result);
-                        cx.notify();
-                    }
-                }))
-                .capture_action(cx.listener(move |s, _: &gpui_component::input::Paste, w, cx| {
-                    // Do not change normal text or mixed clipboard input semantics.
-                    // This is scoped to the focused prompt input, never approval fields.
-                    let Some(item)=cx.read_from_clipboard() else { cx.propagate(); return; };
-                    if item.text().is_some_and(|text| !text.is_empty()) || !attachments::contains_image(&item) {
-                        cx.propagate(); return;
-                    }
-                    cx.stop_propagation();
-                    if composer_is_composing(&s.fields["prompt"], w, cx) { return; }
-                    let result=s.paste_attachment(i,item);
-                    s.report(result);
-                    cx.notify();
-                }))
-                .child(self.input("prompt").appearance(false)),
-        )
-        .child(hint("拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件"));
-        if let Some(files)=self.attachments.get(&i).filter(|files| !files.is_empty()) {
-            let bytes=files.iter().map(Attachment::len).sum::<usize>();
-            composer=composer.child(hint(format!("附件 {} 项 · {:.1} KB / 680 KB",files.len(),bytes as f64/1000.)));
-            let mut list=div().flex().flex_wrap().gap_2().max_h(px(156.)).id("attachment-previews").overflow_y_scroll();
+                div()
+                    .key_context("StudioPrompt")
+                    .on_action(cx.listener(|s, _: &SendPrompt, w, cx| {
+                        if composer_is_composing(&s.fields["prompt"], w, cx) {
+                            return;
+                        }
+                        if s.session.is_some() {
+                            let result = s.submit(w, cx);
+                            s.report(result);
+                            cx.notify();
+                        }
+                    }))
+                    .capture_action(cx.listener(
+                        move |s, _: &gpui_component::input::Paste, w, cx| {
+                            // Do not change normal text or mixed clipboard input semantics.
+                            // This is scoped to the focused prompt input, never approval fields.
+                            let Some(item) = cx.read_from_clipboard() else {
+                                cx.propagate();
+                                return;
+                            };
+                            if item.text().is_some_and(|text| !text.is_empty())
+                                || !attachments::contains_image(&item)
+                            {
+                                cx.propagate();
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if composer_is_composing(&s.fields["prompt"], w, cx) {
+                                return;
+                            }
+                            let result = s.paste_attachment(i, item);
+                            s.report(result);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.input("prompt").appearance(false)),
+            )
+            .child(hint(
+                "拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件",
+            ));
+        if let Some(files) = self.attachments.get(&i).filter(|files| !files.is_empty()) {
+            let bytes = files.iter().map(Attachment::len).sum::<usize>();
+            composer = composer.child(hint(format!(
+                "附件 {} 项 · {:.1} KB / 680 KB",
+                files.len(),
+                bytes as f64 / 1000.
+            )));
+            let mut list = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .max_h(px(156.))
+                .id("attachment-previews")
+                .overflow_y_scroll();
             for file in files {
-                let id=file.id.clone();
-                let mut item=row().max_w(px(348.)).min_w(px(210.)).p_2().gap_2().rounded_md().border_1().border_color(rgb(0xd8e3f2));
-                if let Some(preview)=&file.preview {
-                    item=item.child(img(preview.clone()).w(px(52.)).h(px(52.)).object_fit(ObjectFit::Contain).rounded_sm());
+                let id = file.id.clone();
+                let mut item = row()
+                    .max_w(px(348.))
+                    .min_w(px(210.))
+                    .p_2()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0xd8e3f2));
+                if let Some(preview) = &file.preview {
+                    item = item.child(
+                        img(preview.clone())
+                            .w(px(52.))
+                            .h(px(52.))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded_sm(),
+                    );
                 } else {
-                    item=item.child(icon(I::File));
+                    item = item.child(icon(I::File));
                 }
-                let details=match file.dimensions {
-                    Some((w,h))=>format!("{} · {}×{} · {:.1} KB",file.source,w,h,file.len() as f64/1000.),
-                    None=>format!("{} · UTF-8 · {:.1} KB",file.source,file.len() as f64/1000.),
+                let details = match file.dimensions {
+                    Some((w, h)) => format!(
+                        "{} · {}×{} · {:.1} KB",
+                        file.source,
+                        w,
+                        h,
+                        file.len() as f64 / 1000.
+                    ),
+                    None => format!(
+                        "{} · UTF-8 · {:.1} KB",
+                        file.source,
+                        file.len() as f64 / 1000.
+                    ),
                 };
-                let mut description=col().flex_1().min_w(px(0.)).gap_1()
-                    .child(text(&file.label).truncate()).child(hint(details));
-                if let Some(snippet)=file.text_preview() {
-                    description=description.child(hint(snippet).truncate());
+                let mut description = col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap_1()
+                    .child(text(&file.label).truncate())
+                    .child(hint(details));
+                if let Some(snippet) = file.text_preview() {
+                    description = description.child(hint(snippet).truncate());
                 }
-                item=item.child(description).child(click(cx,format!("remove-{}",file.id),move|s,_,_|s.remove_attachment(i,&id)).child(icon(I::Close)));
-                list=list.child(item);
+                item = item.child(description).child(
+                    click(cx, format!("remove-{}", file.id), move |s, _, _| {
+                        s.remove_attachment(i, &id)
+                    })
+                    .child(icon(I::Close)),
+                );
+                list = list.child(item);
             }
-            composer=composer.child(list);
+            composer = composer.child(list);
         }
         composer = composer.child(
             row()
@@ -1969,9 +2052,9 @@ impl Studio {
                     .p_2()
                     .child(icon(I::Plus)),
                 )
-                .child(btn(cx,"粘贴图片",I::Plus,move|s,_,cx|{
-                    let item=cx.read_from_clipboard().context("剪贴板为空")?;
-                    s.paste_attachment(i,item)
+                .child(btn(cx, "粘贴图片", I::Plus, move |s, _, cx| {
+                    let item = cx.read_from_clipboard().context("剪贴板为空")?;
+                    s.paste_attachment(i, item)
                 }))
                 .child(
                     click(cx, "models", |s, _, _| {
@@ -2453,7 +2536,7 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 
 #[cfg(test)]
 mod tests {
-    use super::{prompt_history,message_matches};
+    use super::{message_matches, prompt_history};
 
     #[test]
     fn prompt_history_is_local_unique_and_never_uses_tool_output() {

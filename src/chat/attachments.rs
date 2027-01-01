@@ -320,8 +320,8 @@ mod tests {
     fn wire_expansion_is_checked_and_duplicates_are_not_added() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("slashes.txt");
-        std::fs::write(&f, "\\\\\\\"".repeat(190_000)).unwrap();
-        // 3 bytes each, then escaping expands the JSON beyond the frame limit.
+        std::fs::write(&f, vec![b'\\'; 600_000]).unwrap();
+        // 600 KB unescaped expands to 1.2 MB of JSON.
         let item = Attachment::file(&f, ATTACHMENT_LIMIT).unwrap();
         let mut files = vec![item.clone()];
         push(&mut files, item).unwrap();

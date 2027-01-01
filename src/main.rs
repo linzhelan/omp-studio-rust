@@ -919,7 +919,10 @@ impl Studio {
         ensure!(self.save_enabled, "本地历史为只读");
         self.ensure_idle_session(i)?;
         ensure!(!self.store.sessions[i].deleted, "会话已删除");
-        ensure!(self.attachments.get(&i).is_none_or(Vec::is_empty), "请先发送或移除待发送附件");
+        ensure!(
+            self.attachments.get(&i).is_none_or(Vec::is_empty),
+            "请先发送或移除待发送附件"
+        );
         self.agents.remove(&i);
         self.invalidate_snapshot(i, "会话已归档");
         self.store.sessions[i].archived = !self.store.sessions[i].archived;
