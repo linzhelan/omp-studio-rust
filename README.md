@@ -62,11 +62,14 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 - [原生消息节点历史分页、分支和父子会话验证](docs/PHASE5-ENTRY-FORK-GUI-SMOKE.md)
 - [实际 MCP 会话能力和重连](docs/MCP.md)
+- [Skills 范围保护和实际原生技能调用](docs/SKILLS-SMOKE.md)
 - [自动更新检测的真实持久化和网络失败状态](docs/UPDATE-WATCH.md)
 
 ![选择较早的原生消息节点分页](docs/screenshots/phase5-entry-fork/07-older-page.png)
 
 ![MCP 当前会话实际工具与 prompt](docs/screenshots/phase5-mcp-inventory.png)
+
+![实际 OMP 原生技能加载及聊天回复](docs/skills-smoke/gui-native-skill.png)
 
 ![版本检测重启后节流（网络失败测试）](docs/update-watch-restart-throttled.png)
 
