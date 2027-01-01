@@ -42,7 +42,11 @@ impl LayoutPrefs {
     }
 }
 fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
-    if value.is_finite() { value.clamp(min, max) } else { default }
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -147,8 +151,13 @@ impl Session {
     }
     pub fn last_activity(&self) -> &str {
         if self.updated.is_empty() {
-            self.messages.last().map(|m| m.time.as_str()).unwrap_or(&self.created)
-        } else { &self.updated }
+            self.messages
+                .last()
+                .map(|m| m.time.as_str())
+                .unwrap_or(&self.created)
+        } else {
+            &self.updated
+        }
     }
     pub fn export(&self) -> String {
         self.messages
@@ -179,9 +188,14 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
 /// Hold this lock for the lifetime of the Studio process. The OS releases it even after a crash.
 pub fn acquire_store_lock(dir: &Path) -> Result<File> {
     fs::create_dir_all(dir)?;
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(dir.join("studio.lock"))?;
-    lock.try_lock().context("另一窗口进程正在使用本地数据，已暂停保存以保护会话")?;
+    lock.try_lock()
+        .context("另一窗口进程正在使用本地数据，已暂停保存以保护会话")?;
     Ok(lock)
 }
 impl Store {
@@ -232,14 +246,21 @@ impl Store {
         // Sessions are deliberately retained in history.
     }
     pub fn session_order(&self, project: Option<&Path>, archived: bool) -> Vec<usize> {
-        let mut indices: Vec<_> = self.sessions.iter().enumerate()
-            .filter(|(_, s)| !s.deleted && s.archived == archived
-                && project.is_none_or(|p| s.project == p))
-            .map(|(i, _)| i).collect();
+        let mut indices: Vec<_> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !s.deleted && s.archived == archived && project.is_none_or(|p| s.project == p)
+            })
+            .map(|(i, _)| i)
+            .collect();
         indices.sort_by(|a, b| {
             let a_session = &self.sessions[*a];
             let b_session = &self.sessions[*b];
-            b_session.favorite.cmp(&a_session.favorite)
+            b_session
+                .favorite
+                .cmp(&a_session.favorite)
                 .then_with(|| b_session.last_activity().cmp(a_session.last_activity()))
                 .then_with(|| b.cmp(a))
         });
@@ -247,7 +268,9 @@ impl Store {
     }
     pub fn restore_session(&self, project: &Path) -> Option<usize> {
         let id = self.last_session.as_ref()?;
-        self.sessions.iter().position(|s| &s.id == id && !s.deleted && !s.archived && s.project == project)
+        self.sessions
+            .iter()
+            .position(|s| &s.id == id && !s.deleted && !s.archived && s.project == project)
     }
     pub fn create(&mut self, path: &Path) -> usize {
         self.sessions.push(Session {
@@ -274,25 +297,37 @@ impl Document {
     pub fn open(root: &Path, path: &Path) -> Result<Self> {
         let canonical_root = root.canonicalize()?;
         let relative = if path.is_absolute() {
-            path.strip_prefix(root).or_else(|_| path.strip_prefix(&canonical_root))?
+            path.strip_prefix(root)
+                .or_else(|_| path.strip_prefix(&canonical_root))?
         } else {
             path
         };
         ensure!(
-            relative.components().all(|c| matches!(c, Component::Normal(_))),
+            relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
             "只能打开项目内的文件"
         );
         let joined = canonical_root.join(relative);
         let path = joined.canonicalize()?;
-        ensure!(path == joined && path.starts_with(&canonical_root) && path.is_file(),
-            "不允许通过符号链接或项目外路径编辑文件");
+        ensure!(
+            path == joined && path.starts_with(&canonical_root) && path.is_file(),
+            "不允许通过符号链接或项目外路径编辑文件"
+        );
         ensure!(path.metadata()?.len() <= 2_000_000, "文件超过 2 MB");
         let original = fs::read_to_string(&path)?;
         ensure!(!original.contains('\0'), "无法编辑二进制文件");
-        Ok(Self { root: canonical_root, path, original })
+        Ok(Self {
+            root: canonical_root,
+            path,
+            original,
+        })
     }
     pub fn save(&mut self, text: String, backup: &Path) -> Result<()> {
-        ensure!(text.len() <= 2_000_000 && !text.contains('\0'), "文件过大或含有二进制内容");
+        ensure!(
+            text.len() <= 2_000_000 && !text.contains('\0'),
+            "文件过大或含有二进制内容"
+        );
         self.verify_original()?;
         fs::create_dir_all(backup)?;
         atomic(

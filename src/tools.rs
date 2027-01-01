@@ -526,7 +526,7 @@ impl Studio {
                 Ok(())
             }));
         }
-        let mut d = col()
+        let d = col()
             .flex_1()
             .min_h_0()
             .gap_3()

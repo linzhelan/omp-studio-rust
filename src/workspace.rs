@@ -647,7 +647,7 @@ impl Terminal {
         Self::spawn(project, host, Launch::Shell(host.into()), c)
     }
     pub fn omp(project: &Path, runtime: &str, label: &str, args: &[&str]) -> Result<Self> {
-        let mut c = CommandBuilder::new(crate::rpc::binary(runtime));
+        let mut c = CommandBuilder::new(crate::rpc::resolve_binary(runtime)?);
         c.args(args);
         c.cwd(if project.is_dir() && args != ["login"] {
             project.to_owned()

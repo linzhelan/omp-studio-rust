@@ -41,7 +41,10 @@ impl Mode {
         };
         #[cfg(not(unix))]
         let unix = None;
-        Self { readonly: meta.permissions().readonly(), unix }
+        Self {
+            readonly: meta.permissions().readonly(),
+            unix,
+        }
     }
     fn apply(&self, file: &File) -> Result<()> {
         let mut permissions = file.metadata()?.permissions();
@@ -68,67 +71,131 @@ pub enum State {
 }
 impl State {
     fn unknown(reason: impl Into<String>) -> Self {
-        Self::Unknown { reason: reason.into() }
+        Self::Unknown {
+            reason: reason.into(),
+        }
     }
     pub fn text(&self) -> Option<&str> {
-        match self { Self::Text { contents, .. } => Some(contents), _ => None }
+        match self {
+            Self::Text { contents, .. } => Some(contents),
+            _ => None,
+        }
     }
-    pub fn restorable(&self) -> bool { !matches!(self, Self::Unknown { .. }) }
+    pub fn restorable(&self) -> bool {
+        !matches!(self, Self::Unknown { .. })
+    }
     pub fn unknown_reason(&self) -> Option<&str> {
-        match self { Self::Unknown { reason } => Some(reason), _ => None }
+        match self {
+            Self::Unknown { reason } => Some(reason),
+            _ => None,
+        }
     }
 }
 
 // Git paths must name plain children. Reject VCS metadata and Windows alternate
 // streams even on Unix so persisted snapshots remain safe across platforms.
 fn valid(path: &Path) -> bool {
-    !path.as_os_str().is_empty() && path.components().all(|c| match c {
-        Component::Normal(s) => s.to_str().is_some_and(|s| {
-            let lower = s.to_ascii_lowercase();
-            // Reject components that can alias a different filesystem path
-            // through Windows trailing dots/spaces, device or short names.
-            let unaliased = s.trim_end_matches(['.', ' ']) == s
-                && lower != ".git"
-                && !lower.trim_start_matches('.').strip_prefix("git~").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            let basename = lower.split('.').next().unwrap_or("");
-            let reserved = cfg!(windows) && (matches!(basename, "con" | "prn" | "aux" | "nul")
-                || basename.strip_prefix("com").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-                || basename.strip_prefix("lpt").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")));
-            unaliased && !reserved && !s.contains(':') && !s.contains('\\')
-        }),
-        _ => false,
-    })
+    !path.as_os_str().is_empty()
+        && path.components().all(|c| match c {
+            Component::Normal(s) => s.to_str().is_some_and(|s| {
+                let lower = s.to_ascii_lowercase();
+                // Reject components that can alias a different filesystem path
+                // through Windows trailing dots/spaces, device or short names.
+                let unaliased = s.trim_end_matches(['.', ' ']) == s
+                    && lower != ".git"
+                    && !lower
+                        .trim_start_matches('.')
+                        .strip_prefix("git~")
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                let basename = lower.split('.').next().unwrap_or("");
+                let reserved = cfg!(windows)
+                    && (matches!(basename, "con" | "prn" | "aux" | "nul")
+                        || basename.strip_prefix("com").is_some_and(|n| {
+                            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                        })
+                        || basename.strip_prefix("lpt").is_some_and(|n| {
+                            matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                        }));
+                unaliased && !reserved && !s.contains(':') && !s.contains('\\')
+            }),
+            _ => false,
+        })
 }
 
 // Names of commonly credential-bearing local configuration and private key
 // files are excluded even when explicitly tracked. Samples and docs/code named
 // auth are not blanket-excluded. This is defense in depth, not secret detection.
 fn sensitive(path: &Path) -> bool {
-    let components: Vec<_> = path.components().filter_map(|c| match c {
-        Component::Normal(s) => s.to_str().map(str::to_ascii_lowercase),
-        _ => None,
-    }).collect();
-    let Some(name) = components.last().map(String::as_str) else { return false; };
-    if components.iter().any(|p| matches!(p.as_str(), ".ssh" | ".aws" | ".gnupg" | ".credentials" | ".secrets" | ".tokens")) {
+    let components: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str().map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect();
+    let Some(name) = components.last().map(String::as_str) else {
+        return false;
+    };
+    if components.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".credentials" | ".secrets" | ".tokens"
+        )
+    }) {
         return true;
     }
     if name == ".env" || name.starts_with(".env.") {
-        return ![".example", ".sample", ".template"].iter().any(|suffix| name.ends_with(*suffix));
+        return ![".example", ".sample", ".template"]
+            .iter()
+            .any(|suffix| name.ends_with(*suffix));
     }
-    if matches!(name, ".npmrc" | ".pypirc" | ".netrc" | ".git-credentials" |
-        ".auth" | ".credentials" | ".token" | "auth" | "credentials" |
-        "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa" |
-        "application_default_credentials.json" | "service-account.json" |
-        "serviceaccountkey.json" | "auth_tokens.json" | "access_tokens.json") {
+    if matches!(
+        name,
+        ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".git-credentials"
+            | ".auth"
+            | ".credentials"
+            | ".token"
+            | "auth"
+            | "credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "application_default_credentials.json"
+            | "service-account.json"
+            | "serviceaccountkey.json"
+            | "auth_tokens.json"
+            | "access_tokens.json"
+    ) {
         return true;
     }
     let extension = name.rsplit_once('.').map(|(stem, ext)| (stem, ext));
     if let Some((stem, ext)) = extension {
-        if matches!(ext, "pem" | "key" | "pfx" | "p12") { return true; }
-        if matches!(stem, "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa") && ext != "pub" { return true; }
-        if matches!(stem, "auth" | "credentials" | "credential" | "tokens" |
-            "token" | "secrets" | "secret" | "auth_token" | "access_token" | "refresh_token")
-            && matches!(ext, "json" | "yaml" | "yml" | "toml" | "ini" | "txt" | "xml" | "cfg") {
+        if matches!(ext, "pem" | "key" | "pfx" | "p12") {
+            return true;
+        }
+        if matches!(stem, "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa") && ext != "pub" {
+            return true;
+        }
+        if matches!(
+            stem,
+            "auth"
+                | "credentials"
+                | "credential"
+                | "tokens"
+                | "token"
+                | "secrets"
+                | "secret"
+                | "auth_token"
+                | "access_token"
+                | "refresh_token"
+        ) && matches!(
+            ext,
+            "json" | "yaml" | "yml" | "toml" | "ini" | "txt" | "xml" | "cfg"
+        ) {
             return true;
         }
     }
@@ -137,18 +204,25 @@ fn sensitive(path: &Path) -> bool {
 const SENSITIVE_REASON: &str = "可能含凭据的路径，不记录文本";
 
 fn is_link(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() { return true; }
-    #[cfg(windows)] {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::MetadataExt;
         // Directory junctions and other reparse points are not necessarily symlinks.
-        if meta.file_attributes() & 0x400 != 0 { return true; }
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
     }
     false
 }
 fn same_root(root: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(root)?;
-    ensure!(meta.is_dir() && !is_link(&meta) && root.canonicalize()? == root,
-            "项目根目录已改变或是链接");
+    ensure!(
+        meta.is_dir() && !is_link(&meta) && root.canonicalize()? == root,
+        "项目根目录已改变或是链接"
+    );
     Ok(())
 }
 // Validate each component, not just the final canonical path. Missing parents
@@ -162,15 +236,28 @@ fn checked_target(root: &Path, relative: &Path) -> Result<PathBuf> {
         cursor.push(component.as_os_str());
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
-                ensure!(!is_link(&meta), "路径包含符号链接或重解析点：{}", relative.display());
-                ensure!(cursor == full || meta.is_dir(),
-                        "父路径不是普通目录：{}", relative.display());
+                ensure!(
+                    !is_link(&meta),
+                    "路径包含符号链接或重解析点：{}",
+                    relative.display()
+                );
+                ensure!(
+                    cursor == full || meta.is_dir(),
+                    "父路径不是普通目录：{}",
+                    relative.display()
+                );
                 let canonical = cursor.canonicalize()?;
                 ensure!(canonical.starts_with(root), "路径已离开项目");
                 #[cfg(windows)]
-                ensure!(canonical.to_string_lossy().to_lowercase() == cursor.to_string_lossy().to_lowercase(),
-                        "Windows 路径短名称或别名不安全");
-                ensure!(!sensitive(canonical.strip_prefix(root)?), "{SENSITIVE_REASON}");
+                ensure!(
+                    canonical.to_string_lossy().to_lowercase()
+                        == cursor.to_string_lossy().to_lowercase(),
+                    "Windows 路径短名称或别名不安全"
+                );
+                ensure!(
+                    !sensitive(canonical.strip_prefix(root)?),
+                    "{SENSITIVE_REASON}"
+                );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(e.into()),
@@ -189,21 +276,36 @@ fn read_state(root: &Path, path: &Path) -> Result<State> {
     };
     ensure!(!is_link(&meta) && meta.is_file(), "不是普通文件");
     ensure!(meta.len() <= MAX_TEXT, "文件超过 2 MB");
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
-        ensure!(meta.permissions().mode() & 0o7000 == 0, "文件具有特殊权限，不读取或恢复");
+        ensure!(
+            meta.permissions().mode() & 0o7000 == 0,
+            "文件具有特殊权限，不读取或恢复"
+        );
     }
     let mut bytes = Vec::new();
-    File::open(&full)?.take(MAX_TEXT + 1).read_to_end(&mut bytes)?;
+    File::open(&full)?
+        .take(MAX_TEXT + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_TEXT, "读取时文件超出限制");
     checked_target(root, path)?;
     let after = fs::symlink_metadata(&full)?;
-    ensure!(!is_link(&after) && after.is_file() && meta.len() == after.len() && meta.len() == bytes.len() as u64
-        && meta.modified().ok() == after.modified().ok() && Mode::from_meta(&meta) == Mode::from_meta(&after),
-        "文件在读取过程中发生变化");
+    ensure!(
+        !is_link(&after)
+            && after.is_file()
+            && meta.len() == after.len()
+            && meta.len() == bytes.len() as u64
+            && meta.modified().ok() == after.modified().ok()
+            && Mode::from_meta(&meta) == Mode::from_meta(&after),
+        "文件在读取过程中发生变化"
+    );
     let contents = String::from_utf8(bytes).context("不是 UTF-8 文本")?;
     ensure!(!contents.contains('\0'), "二进制文件");
-    Ok(State::Text { contents, mode: Mode::from_meta(&meta) })
+    Ok(State::Text {
+        contents,
+        mode: Mode::from_meta(&meta),
+    })
 }
 fn observed(root: &Path, path: &Path) -> State {
     read_state(root, path).unwrap_or_else(|e| State::unknown(format!("{e:#}")))
@@ -220,15 +322,28 @@ struct Manifest {
 }
 impl Manifest {
     fn state(&self, path: &Path) -> State {
-        if sensitive(path) { return State::unknown(SENSITIVE_REASON); }
-        if let Some(state) = self.entries.get(path) { return state.clone(); }
-        let aliases_existing = self.entries.keys().any(|p| p != path &&
-            p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase());
-        let unknown_ancestor = path.ancestors().skip(1).any(|p| {
-            matches!(self.entries.get(p), Some(State::Unknown { .. }))
+        if sensitive(path) {
+            return State::unknown(SENSITIVE_REASON);
+        }
+        if let Some(state) = self.entries.get(path) {
+            return state.clone();
+        }
+        let aliases_existing = self.entries.keys().any(|p| {
+            p != path && p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
         });
-        if !self.new_paths_known || aliases_existing || unknown_ancestor ||
-            self.ignored.iter().any(|p| path.ancestors().any(|a| a.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase())) {
+        let unknown_ancestor = path
+            .ancestors()
+            .skip(1)
+            .any(|p| matches!(self.entries.get(p), Some(State::Unknown { .. })));
+        if !self.new_paths_known
+            || aliases_existing
+            || unknown_ancestor
+            || self.ignored.iter().any(|p| {
+                path.ancestors().any(|a| {
+                    a.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase()
+                })
+            })
+        {
             State::unknown("此前未纳入快照范围，无法确认原本不存在")
         } else {
             State::Missing
@@ -246,9 +361,15 @@ fn bounded_git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()?;
     let mut out = Vec::new();
-    let read = child.stdout.take().context("Git 没有输出流")?
-        .take(MAX_PATH_OUTPUT + 1).read_to_end(&mut out);
-    if read.is_err() || out.len() as u64 > MAX_PATH_OUTPUT { let _ = child.kill(); }
+    let read = child
+        .stdout
+        .take()
+        .context("Git 没有输出流")?
+        .take(MAX_PATH_OUTPUT + 1)
+        .read_to_end(&mut out);
+    if read.is_err() || out.len() as u64 > MAX_PATH_OUTPUT {
+        let _ = child.kill();
+    }
     let status = child.wait()?;
     read?;
     ensure!(out.len() as u64 <= MAX_PATH_OUTPUT, "Git 文件清单超过 8 MB");
@@ -258,24 +379,51 @@ fn bounded_git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 fn parse_paths(raw: Vec<u8>) -> Result<BTreeSet<PathBuf>> {
     let raw = String::from_utf8(raw).context("项目含非 UTF-8 路径，快照无法安全定位文件")?;
     ensure!(raw.is_empty() || raw.ends_with('\0'), "Git 文件清单不完整");
-    raw.split_terminator('\0').map(|path| {
-        let p = PathBuf::from(path.trim_end_matches('/'));
-        ensure!(valid(&p), "Git 文件名不安全：{}", p.display());
-        Ok(p)
-    }).collect()
+    raw.split_terminator('\0')
+        .map(|path| {
+            let p = PathBuf::from(path.trim_end_matches('/'));
+            ensure!(valid(&p), "Git 文件名不安全：{}", p.display());
+            Ok(p)
+        })
+        .collect()
 }
 fn capture_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Result<Manifest> {
     same_root(root)?;
     let prefix = bounded_git(root, &["rev-parse", "--show-prefix"])?;
-    ensure!(prefix.iter().all(u8::is_ascii_whitespace), "请打开 Git 仓库根目录以记录快照");
-    let mut paths = parse_paths(bounded_git(root,
-        &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."])?)?;
+    ensure!(
+        prefix.iter().all(u8::is_ascii_whitespace),
+        "请打开 Git 仓库根目录以记录快照"
+    );
+    let mut paths = parse_paths(bounded_git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ],
+    )?)?;
     paths.extend(extra);
     ensure!(paths.len() <= MAX_ENTRIES, "快照超出 5000 个文件限制");
     // --directory keeps whole ignored directories such as target/ and
     // node_modules/ as a prefix; do not read private/ignored contents.
-    let ignored = bounded_git(root, &["ls-files", "-z", "--others", "--ignored",
-        "--exclude-standard", "--directory", "--", "."]).and_then(parse_paths);
+    let ignored = bounded_git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--",
+            ".",
+        ],
+    )
+    .and_then(parse_paths);
     let new_paths_known = ignored.is_ok();
     let ignored = ignored.unwrap_or_default().into_iter().collect();
     let mut entries = BTreeMap::new();
@@ -286,7 +434,11 @@ fn capture_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Re
         ensure!(bytes <= MAX_MANIFEST, "快照超出 32 MB 文本限制");
         entries.insert(path, state);
     }
-    Ok(Manifest { entries, ignored, new_paths_known })
+    Ok(Manifest {
+        entries,
+        ignored,
+        new_paths_known,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,8 +455,14 @@ pub struct Snapshot {
 }
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { project: PathBuf::new(), version: 0, before: Manifest::default(),
-            after: None, invalid_reason: None, entries: vec![] }
+        Self {
+            project: PathBuf::new(),
+            version: 0,
+            before: Manifest::default(),
+            after: None,
+            invalid_reason: None,
+            entries: vec![],
+        }
     }
 }
 fn store_dir(dir: &Path) -> Result<PathBuf> {
@@ -319,7 +477,10 @@ fn snapshot_paths(dir: &Path, id: &str) -> Result<(PathBuf, PathBuf)> {
 }
 fn regular(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => { ensure!(meta.is_file() && !is_link(&meta), "快照存储路径不安全"); Ok(true) }
+        Ok(meta) => {
+            ensure!(meta.is_file() && !is_link(&meta), "快照存储路径不安全");
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -327,44 +488,62 @@ fn regular(path: &Path) -> Result<bool> {
 fn read_snapshot(path: &Path) -> Result<Snapshot> {
     ensure!(regular(path)?, "快照已清理或不存在");
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_ON_DISK + 1).read_to_end(&mut bytes)?;
+    File::open(path)?
+        .take(MAX_ON_DISK + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_ON_DISK, "快照文件超出读取限制");
     Ok(serde_json::from_slice(&bytes)?)
 }
 // Only delete recognized snapshot / recovery filenames. Never prune an active
 // pending capture less than 24 hours old (crash leftovers can expire).
 fn prune(dir: &Path, incoming: u64, budget: u64, protected: &[&Path]) -> Result<()> {
-    ensure!(incoming <= budget && incoming <= MAX_ON_DISK, "快照/备份超过存储限制");
+    ensure!(
+        incoming <= budget && incoming <= MAX_ON_DISK,
+        "快照/备份超过存储限制"
+    );
     let mut files = Vec::new();
     let mut total = 0u64;
     let mut count = 0usize;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue; };
+        let Some(name) = name.to_str() else {
+            continue;
+        };
         let pending = name.ends_with(".pending");
         let stem = name.strip_suffix(".pending").unwrap_or(name);
-        if Uuid::parse_str(stem).is_err() { continue; }
+        if Uuid::parse_str(stem).is_err() {
+            continue;
+        }
         let meta = fs::symlink_metadata(entry.path())?;
-        if !meta.is_file() || is_link(&meta) { continue; }
+        if !meta.is_file() || is_link(&meta) {
+            continue;
+        }
         let path = entry.path();
         let time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         total = total.saturating_add(meta.len());
         count += 1;
-        if protected.contains(&path.as_path()) ||
-            (pending && time.elapsed().unwrap_or_default() < PENDING_LIFETIME) { continue; }
+        if protected.contains(&path.as_path())
+            || (pending && time.elapsed().unwrap_or_default() < PENDING_LIFETIME)
+        {
+            continue;
+        }
         files.push((time, path, meta.len()));
     }
     files.sort_by_key(|e| e.0);
     for (_, path, len) in files {
-        if total.saturating_add(incoming) <= budget && count < MAX_STORE_COUNT { break; }
+        if total.saturating_add(incoming) <= budget && count < MAX_STORE_COUNT {
+            break;
+        }
         ensure!(regular(&path)?, "清理快照时文件已改变");
         fs::remove_file(&path)?;
         total = total.saturating_sub(len);
         count -= 1;
     }
-    ensure!(total.saturating_add(incoming) <= budget && count < MAX_STORE_COUNT,
-        "快照存储已满（正在运行的任务不会被清理）");
+    ensure!(
+        total.saturating_add(incoming) <= budget && count < MAX_STORE_COUNT,
+        "快照存储已满（正在运行的任务不会被清理）"
+    );
     Ok(())
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -380,7 +559,12 @@ impl Snapshot {
         let dir = store_dir(dir)?;
         ensure!(!dir.starts_with(&root), "快照目录必须位于项目之外");
         let before = capture_manifest(&root, [])?;
-        let snap = Self { project: root, version: 1, before, ..Self::default() };
+        let snap = Self {
+            project: root,
+            version: 1,
+            before,
+            ..Self::default()
+        };
         let bytes = serde_json::to_vec(&snap)?;
         prune(&dir, bytes.len() as u64, SNAPSHOT_BUDGET, &[])?;
         let id = Uuid::new_v4().to_string();
@@ -391,14 +575,26 @@ impl Snapshot {
     pub fn load(root: &Path, dir: &Path, id: &str) -> Result<Self> {
         let dir = store_dir(dir)?;
         let (final_path, pending) = snapshot_paths(&dir, id)?;
-        let mut snap = read_snapshot(if regular(&final_path)? { &final_path } else { &pending })?;
+        let mut snap = read_snapshot(if regular(&final_path)? {
+            &final_path
+        } else {
+            &pending
+        })?;
         ensure!(snap.project == root.canonicalize()?, "快照不属于当前项目");
         if snap.version == 0 {
             let entries = std::mem::take(&mut snap.entries);
             for (p, contents) in entries {
                 if valid(&p) && contents.len() as u64 <= MAX_TEXT {
-                    snap.before.entries.insert(p, State::Text { contents,
-                        mode: Mode { readonly: false, unix: None } });
+                    snap.before.entries.insert(
+                        p,
+                        State::Text {
+                            contents,
+                            mode: Mode {
+                                readonly: false,
+                                unix: None,
+                            },
+                        },
+                    );
                 }
             }
             snap.invalid_reason = Some("旧快照没有任务结束时的记录，只能比较/复制".into());
@@ -410,18 +606,29 @@ impl Snapshot {
         // require explicit cleanup or will age out under the retention cap).
         for manifest in std::iter::once(&mut snap.before).chain(snap.after.iter_mut()) {
             for (path, state) in &mut manifest.entries {
-                if sensitive(path) { *state = State::unknown(SENSITIVE_REASON); }
-                if !valid(path) { *state = State::unknown("不安全的历史路径"); }
+                if sensitive(path) {
+                    *state = State::unknown(SENSITIVE_REASON);
+                }
+                if !valid(path) {
+                    *state = State::unknown("不安全的历史路径");
+                }
             }
         }
-        ensure!(snap.before.entries.len() <= MAX_ENTRIES &&
-            snap.after.as_ref().is_none_or(|a| a.entries.len() <= MAX_ENTRIES),
-            "快照文件清单超出限制");
+        ensure!(
+            snap.before.entries.len() <= MAX_ENTRIES
+                && snap
+                    .after
+                    .as_ref()
+                    .is_none_or(|a| a.entries.len() <= MAX_ENTRIES),
+            "快照文件清单超出限制"
+        );
         Ok(snap)
     }
     fn publish_pending(dir: &Path, id: &str, snap: &Self) -> Result<()> {
         let (final_path, pending) = snapshot_paths(dir, id)?;
-        if regular(&final_path)? { return Ok(()); }
+        if regular(&final_path)? {
+            return Ok(());
+        }
         ensure!(regular(&pending)?, "快照已过期或不存在");
         let bytes = serde_json::to_vec(snap)?;
         prune(dir, bytes.len() as u64, SNAPSHOT_BUDGET, &[&pending])?;
@@ -433,7 +640,9 @@ impl Snapshot {
     pub fn finish(root: &Path, dir: &Path, id: &str) -> Result<()> {
         let dir = store_dir(dir)?;
         let mut snap = Self::load(root, &dir, id)?;
-        if snap.after.is_some() || snap.invalid_reason.is_some() { return Ok(()); }
+        if snap.after.is_some() || snap.invalid_reason.is_some() {
+            return Ok(());
+        }
         match capture_manifest(&snap.project, snap.before.entries.keys().cloned()) {
             Ok(after) => snap.after = Some(after),
             Err(e) => {
@@ -447,7 +656,9 @@ impl Snapshot {
     pub fn invalidate(root: &Path, dir: &Path, id: &str, reason: &str) -> Result<()> {
         let dir = store_dir(dir)?;
         let mut snap = Self::load(root, &dir, id)?;
-        if snap.after.is_some() || snap.invalid_reason.is_some() { return Ok(()); }
+        if snap.after.is_some() || snap.invalid_reason.is_some() {
+            return Ok(());
+        }
         snap.invalid_reason = Some(reason.into());
         Self::publish_pending(&dir, id, &snap)
     }
@@ -482,9 +693,13 @@ impl Change {
             Current::ReadOnly
         } else {
             let current = observed(project, &self.path);
-            if current == self.before { Current::Restored }
-            else if current == self.after { Current::Ready }
-            else { Current::Conflict }
+            if current == self.before {
+                Current::Restored
+            } else if current == self.after {
+                Current::Ready
+            } else {
+                Current::Conflict
+            }
         };
     }
 }
@@ -492,15 +707,31 @@ impl Change {
 fn run_diff(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
     let output = crate::rpc::command("git")
         .current_dir(root)
-        .args(["--no-pager", "-c", "color.ui=false", "-c", "core.quotePath=false",
-            "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-renames", "--text"])
+        .args([
+            "--no-pager",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--text",
+        ])
         .args(arguments)
         .output()?;
-    ensure!(matches!(output.status.code(), Some(0 | 1)), "Git 生成快照差异失败");
+    ensure!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "Git 生成快照差异失败"
+    );
     Ok(output.stdout)
 }
 fn write_diff_file(dir: &Path, name: &str, state: &State) -> Result<()> {
-    if let Some(text) = state.text() { fs::write(dir.join(name), text)?; }
+    if let Some(text) = state.text() {
+        fs::write(dir.join(name), text)?;
+    }
     Ok(())
 }
 // A single Git invocation computes accurate line counts for all materialized
@@ -512,9 +743,13 @@ fn count_changes(changes: &mut [Change]) -> Result<()> {
     fs::create_dir(&before)?;
     fs::create_dir(&after)?;
     for (index, change) in changes.iter_mut().enumerate() {
-        if !change.before.restorable() || !change.after.restorable() { continue; }
+        if !change.before.restorable() || !change.after.restorable() {
+            continue;
+        }
         change.counts = Some((0, 0));
-        if change.before.text() == change.after.text() { continue; }
+        if change.before.text() == change.after.text() {
+            continue;
+        }
         write_diff_file(&before, &index.to_string(), &change.before)?;
         write_diff_file(&after, &index.to_string(), &change.after)?;
     }
@@ -522,25 +757,38 @@ fn count_changes(changes: &mut [Change]) -> Result<()> {
     let mut parts = std::str::from_utf8(&raw)?.split_terminator('\0');
     while let Some(row) = parts.next() {
         let mut fields = row.splitn(3, '\t');
-        let add = fields.next().context("差异统计缺少新增行数")?.parse::<usize>()?;
-        let del = fields.next().context("差异统计缺少删除行数")?.parse::<usize>()?;
+        let add = fields
+            .next()
+            .context("差异统计缺少新增行数")?
+            .parse::<usize>()?;
+        let del = fields
+            .next()
+            .context("差异统计缺少删除行数")?
+            .parse::<usize>()?;
         let p = fields.next().context("差异统计缺少路径")?;
         let p = if p.is_empty() {
             let old = parts.next().context("差异统计缺少旧路径")?;
             let new = parts.next().context("差异统计缺少新路径")?;
             if new == "/dev/null" { old } else { new }
-        } else { p };
-        let index = Path::new(p).file_name().and_then(|p| p.to_str())
-            .context("差异统计路径错误")?.parse::<usize>()?;
+        } else {
+            p
+        };
+        let index = Path::new(p)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .context("差异统计路径错误")?
+            .parse::<usize>()?;
         changes.get_mut(index).context("差异统计索引错误")?.counts = Some((add, del));
     }
     Ok(())
 }
 pub fn patch(change: &Change) -> Result<String> {
     if !change.before.restorable() || !change.after.restorable() {
-        return Ok(format!("无法生成完整差异。任务前：{}；任务后：{}",
+        return Ok(format!(
+            "无法生成完整差异。任务前：{}；任务后：{}",
             change.before.unknown_reason().unwrap_or("已记录"),
-            change.after.unknown_reason().unwrap_or("已记录")));
+            change.after.unknown_reason().unwrap_or("已记录")
+        ));
     }
     let dir = tempfile::tempdir()?;
     let before = dir.path().join("before");
@@ -552,9 +800,19 @@ pub fn patch(change: &Change) -> Result<String> {
     let raw = run_diff(dir.path(), &["--unified=3", "--", "before", "after"])?;
     let raw = String::from_utf8(raw)?;
     let path = change.path.to_string_lossy();
-    let mut result = format!("--- {}\n+++ {}\n",
-        if matches!(change.before, State::Missing) { "/dev/null".into() } else { format!("a/{path}") },
-        if matches!(change.after, State::Missing) { "/dev/null".into() } else { format!("b/{path}") });
+    let mut result = format!(
+        "--- {}\n+++ {}\n",
+        if matches!(change.before, State::Missing) {
+            "/dev/null".into()
+        } else {
+            format!("a/{path}")
+        },
+        if matches!(change.after, State::Missing) {
+            "/dev/null".into()
+        } else {
+            format!("b/{path}")
+        }
+    );
     let mut lines = raw.lines().skip_while(|line| !line.starts_with("@@"));
     for line in lines.by_ref().take(PATCH_LINES) {
         if result.len() + line.len() > PATCH_BYTES {
@@ -564,7 +822,9 @@ pub fn patch(change: &Change) -> Result<String> {
         result.push_str(line);
         result.push('\n');
     }
-    if lines.next().is_some() { result.push_str("… 差异显示已截短，恢复仍使用完整快照。\n"); }
+    if lines.next().is_some() {
+        result.push_str("… 差异显示已截短，恢复仍使用完整快照。\n");
+    }
     if change.before.text() == change.after.text() {
         result.push_str("文本内容相同，文件状态或权限发生变化。\n");
     }
@@ -593,14 +853,31 @@ impl ReviewData {
                 &live
             }
         };
-        let paths: BTreeSet<_> = snap.before.entries.keys().chain(after.entries.keys()).cloned().collect();
+        let paths: BTreeSet<_> = snap
+            .before
+            .entries
+            .keys()
+            .chain(after.entries.keys())
+            .cloned()
+            .collect();
         let mut changes = vec![];
         for path in paths {
             let before_state = snap.before.state(&path);
             let after_state = after.state(&path);
-            if before_state == after_state || (snap.version == 0 && before_state.text().is_some() && before_state.text() == after_state.text()) { continue; }
-            let mut change = Change { path, before: before_state, after: after_state,
-                counts: None, current: Current::ReadOnly };
+            if before_state == after_state
+                || (snap.version == 0
+                    && before_state.text().is_some()
+                    && before_state.text() == after_state.text())
+            {
+                continue;
+            }
+            let mut change = Change {
+                path,
+                before: before_state,
+                after: after_state,
+                counts: None,
+                current: Current::ReadOnly,
+            };
             change.refresh(&snap.project, completed);
             changes.push(change);
         }
@@ -608,17 +885,29 @@ impl ReviewData {
         let notice = if completed {
             "记录的是任务前后磁盘差异，不保证每项均由 AI 产生。任务结束后的修改会阻止恢复。".into()
         } else {
-            format!("{}；仅比较当前磁盘，不能自动恢复。",
-                snap.invalid_reason.as_deref().unwrap_or("尚未记录任务结束状态"))
+            format!(
+                "{}；仅比较当前磁盘，不能自动恢复。",
+                snap.invalid_reason
+                    .as_deref()
+                    .unwrap_or("尚未记录任务结束状态")
+            )
         };
-        Ok(Self { id: id.to_owned(), project: snap.project, changes,
-            recorded: snap.before.entries.len(), completed, notice })
+        Ok(Self {
+            id: id.to_owned(),
+            project: snap.project,
+            changes,
+            recorded: snap.before.entries.len(),
+            completed,
+            notice,
+        })
     }
     pub fn counts(&self) -> (usize, usize, usize) {
-        self.changes.iter().fold((self.changes.len(), 0, 0), |(n, a, d), c| {
-            let (add, del) = c.counts.unwrap_or_default();
-            (n, a + add, d + del)
-        })
+        self.changes
+            .iter()
+            .fold((self.changes.len(), 0, 0), |(n, a, d), c| {
+                let (add, del) = c.counts.unwrap_or_default();
+                (n, a + add, d + del)
+            })
     }
 }
 
@@ -646,13 +935,19 @@ fn create_parents(root: &Path, relative: &Path) -> Result<()> {
 }
 fn apply_one(project: &Path, change: &Change) -> Result<()> {
     let full = checked_target(project, &change.path)?;
-    ensure!(read_state(project, &change.path)? == change.after,
-        "文件在恢复前已改变：{}", change.path.display());
+    ensure!(
+        read_state(project, &change.path)? == change.after,
+        "文件在恢复前已改变：{}",
+        change.path.display()
+    );
     match &change.before {
         State::Missing => {
             // Only a proven newly created, unchanged regular file can be removed.
             checked_target(project, &change.path)?;
-            ensure!(read_state(project, &change.path)? == change.after, "文件已改变");
+            ensure!(
+                read_state(project, &change.path)? == change.after,
+                "文件已改变"
+            );
             fs::remove_file(&full)?;
         }
         State::Text { contents, mode } => {
@@ -662,8 +957,11 @@ fn apply_one(project: &Path, change: &Change) -> Result<()> {
             temp.write_all(contents.as_bytes())?;
             mode.apply(temp.as_file())?;
             temp.as_file().sync_all()?;
-            ensure!(checked_target(project, &change.path)? == full &&
-                read_state(project, &change.path)? == change.after, "文件在恢复前已改变");
+            ensure!(
+                checked_target(project, &change.path)? == full
+                    && read_state(project, &change.path)? == change.after,
+                "文件在恢复前已改变"
+            );
             if matches!(change.after, State::Missing) {
                 temp.persist_noclobber(&full)?;
             } else {
@@ -672,43 +970,79 @@ fn apply_one(project: &Path, change: &Change) -> Result<()> {
         }
         State::Unknown { .. } => bail!("任务前内容未记录"),
     }
-    ensure!(read_state(project, &change.path)? == change.before,
-        "恢复写入后校验失败：{}", change.path.display());
+    ensure!(
+        read_state(project, &change.path)? == change.before,
+        "恢复写入后校验失败：{}",
+        change.path.display()
+    );
     Ok(())
 }
 pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Result<PathBuf> {
     ensure!(data.completed, "只有完整任务快照可以恢复");
-    ensure!(!paths.is_empty() && paths.len() <= MAX_ENTRIES, "请选择需要恢复的文件");
+    ensure!(
+        !paths.is_empty() && paths.len() <= MAX_ENTRIES,
+        "请选择需要恢复的文件"
+    );
     same_root(&data.project)?;
     let mut seen = BTreeSet::new();
     let mut changes = vec![];
     for path in paths {
-        ensure!(valid(path) && !sensitive(path) && seen.insert(path.to_string_lossy().to_lowercase()),
-            "恢复列表含重复或不安全路径");
-        let change = data.changes.iter().find(|c| &c.path == path).context("未记录的文件")?;
-        ensure!(change.before.restorable() && change.after.restorable(),
-            "文件没有完整快照：{}", path.display());
-        ensure!(read_state(&data.project, path)? == change.after,
-            "文件已被其他任务或程序修改，未恢复任何文件：{}", path.display());
+        ensure!(
+            valid(path) && !sensitive(path) && seen.insert(path.to_string_lossy().to_lowercase()),
+            "恢复列表含重复或不安全路径"
+        );
+        let change = data
+            .changes
+            .iter()
+            .find(|c| &c.path == path)
+            .context("未记录的文件")?;
+        ensure!(
+            change.before.restorable() && change.after.restorable(),
+            "文件没有完整快照：{}",
+            path.display()
+        );
+        ensure!(
+            read_state(&data.project, path)? == change.after,
+            "文件已被其他任务或程序修改，未恢复任何文件：{}",
+            path.display()
+        );
         changes.push(change);
     }
     // Disallow path/ancestor conflicts in a batch, regardless of case.
     for path in paths {
-        ensure!(!path.ancestors().skip(1).any(|p| seen.contains(&p.to_string_lossy().to_lowercase())),
-            "恢复列表含文件与父路径冲突");
+        ensure!(
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|p| seen.contains(&p.to_string_lossy().to_lowercase())),
+            "恢复列表含文件与父路径冲突"
+        );
     }
     let dir = store_dir(backup_dir)?;
-    ensure!(!dir.starts_with(&data.project), "恢复备份目录必须位于项目之外");
-    let backup = Backup { project: &data.project, snapshot: &data.id,
-        files: changes.iter().map(|c| (c.path.as_path(), &c.after, &c.before)).collect() };
+    ensure!(
+        !dir.starts_with(&data.project),
+        "恢复备份目录必须位于项目之外"
+    );
+    let backup = Backup {
+        project: &data.project,
+        snapshot: &data.id,
+        files: changes
+            .iter()
+            .map(|c| (c.path.as_path(), &c.after, &c.before))
+            .collect(),
+    };
     let bytes = serde_json::to_vec(&backup)?;
     prune(&dir, bytes.len() as u64, BACKUP_BUDGET, &[])?;
     let backup_path = dir.join(Uuid::new_v4().to_string());
     write_new(&backup_path, &bytes)?;
     for (n, change) in changes.into_iter().enumerate() {
         if let Err(e) = apply_one(&data.project, change) {
-            bail!("恢复在第 {} 项停止（前 {} 项已处理）。为避免覆盖外部修改，不继续写入。\n备份：{}\n{e:#}",
-                n + 1, n, backup_path.display());
+            bail!(
+                "恢复在第 {} 项停止（前 {} 项已处理）。为避免覆盖外部修改，不继续写入。\n备份：{}\n{e:#}",
+                n + 1,
+                n,
+                backup_path.display()
+            );
         }
     }
     Ok(backup_path)
@@ -744,15 +1078,28 @@ mod tests {
         assert!(review.completed);
         assert_eq!(review.counts(), (3, 3, 2));
         assert!(review.changes.iter().all(|c| c.current == Current::Ready));
-        let modified = review.changes.iter().find(|c| c.path == Path::new("modified")).unwrap();
+        let modified = review
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new("modified"))
+            .unwrap();
         assert!(patch(modified).unwrap().contains("-my unsaved-to-git edit"));
         let paths: Vec<_> = review.changes.iter().map(|c| c.path.clone()).collect();
         let backup = recover(&review, &paths, &temp.path().join("backup")).unwrap();
         assert!(backup.is_file());
-        assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "my unsaved-to-git edit\n");
-        assert_eq!(fs::read_to_string(root.join("deleted")).unwrap(), "restore me\n");
+        assert_eq!(
+            fs::read_to_string(root.join("modified")).unwrap(),
+            "my unsaved-to-git edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("deleted")).unwrap(),
+            "restore me\n"
+        );
         assert!(!root.join("new").exists());
-        assert_eq!(fs::read_to_string(root.join("untracked")).unwrap(), "mine\n");
+        assert_eq!(
+            fs::read_to_string(root.join("untracked")).unwrap(),
+            "mine\n"
+        );
         assert!(recover(&review, &paths, &temp.path().join("backup")).is_err());
     }
     #[test]
@@ -767,7 +1114,12 @@ mod tests {
         Snapshot::finish(&root, &store, &id).unwrap();
         fs::write(root.join("b"), "manual later").unwrap();
         let review = ReviewData::load(&root, &store, &id).unwrap();
-        assert!(review.changes.iter().any(|c| c.current == Current::Conflict));
+        assert!(
+            review
+                .changes
+                .iter()
+                .any(|c| c.current == Current::Conflict)
+        );
         let backup = temp.path().join("backup");
         assert!(recover(&review, &[PathBuf::from("a"), PathBuf::from("b")], &backup).is_err());
         assert!(!backup.exists());
@@ -791,22 +1143,43 @@ mod tests {
         fs::write(root.join(".gitignore"), "").unwrap();
         Snapshot::finish(&root, &store, &id).unwrap();
         let review = ReviewData::load(&root, &store, &id).unwrap();
-        let c = review.changes.iter().find(|c| c.path == Path::new("private/user")).unwrap();
+        let c = review
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new("private/user"))
+            .unwrap();
         assert_eq!(c.current, Current::ReadOnly);
         assert!(recover(&review, &[c.path.clone()], &temp.path().join("backup")).is_err());
-        assert_eq!(fs::read_to_string(root.join("private/user")).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(root.join("private/user")).unwrap(),
+            "secret"
+        );
     }
     #[test]
     fn credential_paths_are_not_stored_or_reviewed() {
         let (_temp, root, store) = repo();
-        let private = [".env", ".env.local", ".npmrc", ".pypirc", ".ssh/id_ed25519",
-            "keys/private.pem", "auth.json", "credentials.toml", ".docker/config.json"];
+        let private = [
+            ".env",
+            ".env.local",
+            ".npmrc",
+            ".pypirc",
+            ".ssh/id_ed25519",
+            "keys/private.pem",
+            "auth.json",
+            "credentials.toml",
+            ".docker/config.json",
+        ];
         for path in private {
             let target = root.join(path);
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, "SECRET_SNAPSHOT_DO_NOT_STORE").unwrap();
         }
-        for path in [".env.example", ".env.production.sample", "src/auth.rs", "docs/auth.md"] {
+        for path in [
+            ".env.example",
+            ".env.production.sample",
+            "src/auth.rs",
+            "docs/auth.md",
+        ] {
             let target = root.join(path);
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, "public text").unwrap();
@@ -814,34 +1187,75 @@ mod tests {
         crate::workspace::git(&root, &["add", "."]).unwrap();
         let id = Snapshot::capture(&root, &store).unwrap();
         let (_, pending) = snapshot_paths(&store, &id).unwrap();
-        assert!(!fs::read_to_string(&pending).unwrap().contains("SECRET_SNAPSHOT_DO_NOT_STORE"));
+        assert!(
+            !fs::read_to_string(&pending)
+                .unwrap()
+                .contains("SECRET_SNAPSHOT_DO_NOT_STORE")
+        );
         let snap = Snapshot::load(&root, &store, &id).unwrap();
         for path in private {
-            assert!(matches!(snap.before.state(Path::new(path)), State::Unknown { .. }));
+            assert!(matches!(
+                snap.before.state(Path::new(path)),
+                State::Unknown { .. }
+            ));
         }
-        for path in [".env.example", ".env.production.sample", "src/auth.rs", "docs/auth.md"] {
-            assert_eq!(snap.before.state(Path::new(path)).text(), Some("public text"));
+        for path in [
+            ".env.example",
+            ".env.production.sample",
+            "src/auth.rs",
+            "docs/auth.md",
+        ] {
+            assert_eq!(
+                snap.before.state(Path::new(path)).text(),
+                Some("public text")
+            );
         }
         fs::write(root.join(".env"), "SECRET_SNAPSHOT_DO_NOT_STORE_CHANGED").unwrap();
         Snapshot::finish(&root, &store, &id).unwrap();
         let (final_path, _) = snapshot_paths(&store, &id).unwrap();
-        assert!(!fs::read_to_string(final_path).unwrap().contains("SECRET_SNAPSHOT_DO_NOT_STORE"));
-        assert!(ReviewData::load(&root, &store, &id).unwrap().changes.iter().all(|c| c.path != Path::new(".env")));
+        assert!(
+            !fs::read_to_string(final_path)
+                .unwrap()
+                .contains("SECRET_SNAPSHOT_DO_NOT_STORE")
+        );
+        assert!(
+            ReviewData::load(&root, &store, &id)
+                .unwrap()
+                .changes
+                .iter()
+                .all(|c| c.path != Path::new(".env"))
+        );
 
         // Existing v0 disk records are redacted when read by the new review UI.
         let legacy_id = Uuid::new_v4().to_string();
-        fs::write(store.join(&legacy_id), serde_json::to_vec(&serde_json::json!({
-            "project": root, "entries": [[".env", "old secret"]]
-        })).unwrap()).unwrap();
+        fs::write(
+            store.join(&legacy_id),
+            serde_json::to_vec(&serde_json::json!({
+                "project": root, "entries": [[".env", "old secret"]]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let legacy = Snapshot::load(&root, &store, &legacy_id).unwrap();
-        assert!(matches!(legacy.before.state(Path::new(".env")), State::Unknown { .. }));
+        assert!(matches!(
+            legacy.before.state(Path::new(".env")),
+            State::Unknown { .. }
+        ));
         assert!(!valid(Path::new(".git/objects/file")));
         assert!(!valid(Path::new(".git./objects/file")));
         assert!(!valid(Path::new("../file")));
         assert!(!valid(Path::new("GIT~2/objects")));
-        let mut manifest = Manifest { new_paths_known: true, ..Manifest::default() };
-        manifest.entries.insert(PathBuf::from("File"), State::Missing);
-        assert!(matches!(manifest.state(Path::new("file")), State::Unknown { .. }));
+        let mut manifest = Manifest {
+            new_paths_known: true,
+            ..Manifest::default()
+        };
+        manifest
+            .entries
+            .insert(PathBuf::from("File"), State::Missing);
+        assert!(matches!(
+            manifest.state(Path::new("file")),
+            State::Unknown { .. }
+        ));
     }
     #[cfg(unix)]
     #[test]
@@ -856,7 +1270,17 @@ mod tests {
         fs::rename(root.join("sub"), temp.path().join("outside")).unwrap();
         symlink(temp.path().join("outside"), root.join("sub")).unwrap();
         let review = ReviewData::load(&root, &store, &id).unwrap();
-        assert!(recover(&review, &[PathBuf::from("sub/a")], &temp.path().join("backup")).is_err());
-        assert_eq!(fs::read_to_string(temp.path().join("outside/a")).unwrap(), "new");
+        assert!(
+            recover(
+                &review,
+                &[PathBuf::from("sub/a")],
+                &temp.path().join("backup")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("outside/a")).unwrap(),
+            "new"
+        );
     }
 }

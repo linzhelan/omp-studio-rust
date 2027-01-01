@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod chat;
 mod data;
@@ -114,7 +115,8 @@ impl Studio {
         let status = if let Err(e) = &lock {
             format!("无法获取数据写入权限，已暂停保存以保护历史记录。{e:#}")
         } else {
-            load.as_ref().err()
+            load.as_ref()
+                .err()
                 .map(|e| format!("历史记录读取失败，已暂停保存以保护原文件。{e:#}"))
                 .unwrap_or_default()
         };
@@ -134,7 +136,10 @@ impl Studio {
             }
             store.visit(p);
         }
-        let project = store.last_project.clone().filter(|p| p.is_dir())
+        let project = store
+            .last_project
+            .clone()
+            .filter(|p| p.is_dir())
             .or_else(|| store.projects.iter().find(|p| p.is_dir()).cloned())
             .unwrap_or_default();
         let session = store.restore_session(&project);
@@ -240,8 +245,14 @@ impl Studio {
             let initial = match id {
                 "runtime" => app.store.runtime.clone(),
                 "model" => app.store.model.clone(),
-                "prompt" => app.session.map(|i| app.store.sessions[i].draft.clone()).unwrap_or_default(),
-                "title" => app.session.map(|i| app.store.sessions[i].title.clone()).unwrap_or_default(),
+                "prompt" => app
+                    .session
+                    .map(|i| app.store.sessions[i].draft.clone())
+                    .unwrap_or_default(),
+                "title" => app
+                    .session
+                    .map(|i| app.store.sessions[i].title.clone())
+                    .unwrap_or_default(),
                 _ => String::new(),
             };
             let field = cx.new(|cx| {
@@ -319,7 +330,9 @@ impl Studio {
         app.detect();
         if app.session.is_some() {
             app.scroll.scroll_to_bottom();
-            if let Some(i) = app.session { app.chat_scrolls.insert(i, app.scroll.clone()); }
+            if let Some(i) = app.session {
+                app.chat_scrolls.insert(i, app.scroll.clone());
+            }
             app.index(cx);
             if app.store.layout.right_changes {
                 app.refresh_git();
@@ -334,7 +347,9 @@ impl Studio {
         self.job(
             move || Ok((setting.clone(), rpc::detect(&setting))),
             |s, (setting, runtime)| {
-                if s.store.runtime != setting { return; }
+                if s.store.runtime != setting {
+                    return;
+                }
                 match runtime {
                     Ok(info) => {
                         s.version = info.version;
@@ -375,14 +390,20 @@ impl Studio {
         }
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
             let before = self.agents[&i].state.settled_count;
-            let result = self.agents.get_mut(&i).unwrap().poll(&mut self.store.sessions[i]);
+            let result = self
+                .agents
+                .get_mut(&i)
+                .unwrap()
+                .poll(&mut self.store.sessions[i]);
             match result {
                 Ok(false) => continue,
                 Ok(true) => {
                     let state = &self.agents[&i].state;
                     let settled = state.settled_count;
                     let failed = state.turn_failed;
-                    let follow = (self.scroll.offset().y.abs() - self.scroll.max_offset().height.abs()).abs()
+                    let follow = (self.scroll.offset().y.abs()
+                        - self.scroll.max_offset().height.abs())
+                    .abs()
                         <= px(64.);
                     if self.session == Some(i) && self.page == Chat && follow {
                         self.agents.get_mut(&i).unwrap().state.unread = false;
@@ -417,11 +438,12 @@ impl Studio {
         if tick % 14 == 0 {
             let now = chrono::Local::now().timestamp();
             for i in 0..self.store.sessions.len() {
-                if !self.store.sessions[i].deleted && !self.store.sessions[i].archived
+                if !self.store.sessions[i].deleted
+                    && !self.store.sessions[i].archived
                     && self.store.sessions[i]
-                    .scheduled
-                    .as_ref()
-                    .is_some_and(|(t, _)| *t <= now)
+                        .scheduled
+                        .as_ref()
+                        .is_some_and(|(t, _)| *t <= now)
                     && !self.agents.get(&i).is_some_and(|a| a.state.busy)
                 {
                     let (_, text) = self.store.sessions[i].scheduled.take().unwrap();
@@ -448,8 +470,12 @@ impl Studio {
     }
     fn collect_save(&mut self) {
         if let Some(worker) = self.save_thread.take() {
-            let result = worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("保存任务异常终止")));
-            if result.is_err() { self.dirty = true; }
+            let result = worker
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("保存任务异常终止")));
+            if result.is_err() {
+                self.dirty = true;
+            }
             self.report(result);
         }
     }
@@ -473,7 +499,9 @@ impl Studio {
         if self.save_enabled && self.dirty {
             self.sync_layout();
             let result = self.store.save(&home());
-            if result.is_ok() { self.dirty = false; }
+            if result.is_ok() {
+                self.dirty = false;
+            }
             self.report(result);
         }
     }
@@ -546,7 +574,11 @@ impl Studio {
         self.git_busy = false;
         self.git_detail.clear();
         self.git_selection.clear();
-        if let Some(i) = self.terminals.iter().rposition(|t| t.project == self.project) {
+        if let Some(i) = self
+            .terminals
+            .iter()
+            .rposition(|t| t.project == self.project)
+        {
             self.term = i;
         }
         self.set("filter", "", w, cx);
@@ -592,7 +624,12 @@ impl Studio {
         }
         match p {
             Chat if self.session.is_none() => return self.create(w, cx),
-            Settings if self.settings_panel.needs_refresh() || !self.settings_panel.project_matches(&self.project) => self.refresh_settings(),
+            Settings
+                if self.settings_panel.needs_refresh()
+                    || !self.settings_panel.project_matches(&self.project) =>
+            {
+                self.refresh_settings()
+            }
             Files => self.index(cx),
             Git => self.refresh_git(),
             Shell => {
@@ -631,7 +668,8 @@ impl Studio {
         }
         self.keep_draft(cx);
         self.session = Some(i);
-        self.store.last_session = (!self.store.sessions[i].archived).then(|| self.store.sessions[i].id.clone());
+        self.store.last_session =
+            (!self.store.sessions[i].archived).then(|| self.store.sessions[i].id.clone());
         self.session_menu = None;
         self.confirm_delete = None;
         self.scroll = self.chat_scrolls.entry(i).or_default().clone();
@@ -650,7 +688,9 @@ impl Studio {
         }
         if self.store.layout.right_visible {
             self.index(cx);
-            if self.store.layout.right_changes { self.refresh_git(); }
+            if self.store.layout.right_changes {
+                self.refresh_git();
+            }
         }
         self.dirty = true;
         Ok(())
@@ -666,7 +706,10 @@ impl Studio {
     pub fn rename_session(&mut self, i: usize, title: String) -> Result<()> {
         ensure!(self.save_enabled, "本地历史为只读");
         let title = title.trim();
-        ensure!(!title.is_empty() && title.chars().count() <= 80, "请输入 1 至 80 字的会话名称");
+        ensure!(
+            !title.is_empty() && title.chars().count() <= 80,
+            "请输入 1 至 80 字的会话名称"
+        );
         let session = self.store.sessions.get_mut(i).context("找不到会话")?;
         ensure!(!session.deleted, "会话已删除");
         session.title = title.to_owned();
@@ -677,7 +720,10 @@ impl Studio {
     fn ensure_idle_session(&self, i: usize) -> Result<()> {
         let session = self.store.sessions.get(i).context("找不到会话")?;
         ensure!(
-            !self.agents.get(&i).is_some_and(|a| a.state.busy || !a.state.requests.is_empty())
+            !self
+                .agents
+                .get(&i)
+                .is_some_and(|a| a.state.busy || !a.state.requests.is_empty())
                 && session.scheduled.is_none(),
             "请先停止运行、完成审批或取消定时任务"
         );
@@ -768,20 +814,27 @@ impl Studio {
     pub fn track_snapshot(&mut self, i: usize, id: &str) {
         let project = self.store.sessions[i].project.clone();
         let dir = home().join("snapshots");
-        let overlapping: Vec<_> = self.pending_snapshots.keys().copied()
-            .filter(|j| self.store.sessions[*j].project == project).collect();
-        let concurrent = self.agents.iter().any(|(j, agent)| *j != i
-            && self.store.sessions[*j].project == project && agent.state.busy);
+        let overlapping: Vec<_> = self
+            .pending_snapshots
+            .keys()
+            .copied()
+            .filter(|j| self.store.sessions[*j].project == project)
+            .collect();
+        let concurrent = self.agents.iter().any(|(j, agent)| {
+            *j != i && self.store.sessions[*j].project == project && agent.state.busy
+        });
         if concurrent || !overlapping.is_empty() {
             for j in overlapping {
                 self.invalidate_snapshot(j, "同一项目同时运行多个任务，无法可靠归因修改");
             }
-            let result = timeline::Snapshot::invalidate(&project, &dir, id, "同一项目同时运行多个任务");
+            let result =
+                timeline::Snapshot::invalidate(&project, &dir, id, "同一项目同时运行多个任务");
             self.report(result);
             return;
         }
         if let Some(agent) = self.agents.get(&i) {
-            self.pending_snapshots.insert(i, (id.to_owned(), agent.state.settled_count));
+            self.pending_snapshots
+                .insert(i, (id.to_owned(), agent.state.settled_count));
         } else {
             let result = timeline::Snapshot::invalidate(&project, &dir, id, "运行时连接未建立");
             self.report(result);
@@ -790,7 +843,11 @@ impl Studio {
     pub fn invalidate_snapshot(&mut self, i: usize, reason: &str) {
         if let Some((id, _)) = self.pending_snapshots.remove(&i) {
             let result = timeline::Snapshot::invalidate(
-                &self.store.sessions[i].project, &home().join("snapshots"), &id, reason);
+                &self.store.sessions[i].project,
+                &home().join("snapshots"),
+                &id,
+                reason,
+            );
             self.report(result);
         }
     }
@@ -799,7 +856,8 @@ impl Studio {
             let project = self.store.sessions[i].project.clone();
             let dir = home().join("snapshots");
             if let Err(error) = timeline::Snapshot::finish(&project, &dir, &id) {
-                let _ = timeline::Snapshot::invalidate(&project, &dir, &id, "结束时无法校验文件快照");
+                let _ =
+                    timeline::Snapshot::invalidate(&project, &dir, &id, "结束时无法校验文件快照");
                 self.report(Err(error));
             }
         }
@@ -812,7 +870,11 @@ impl Studio {
             self.split = false;
         } else {
             ensure!(self.project.is_dir(), "先打开项目");
-            if let Some(i) = self.terminals.iter().rposition(|t| t.project == self.project) {
+            if let Some(i) = self
+                .terminals
+                .iter()
+                .rposition(|t| t.project == self.project)
+            {
                 self.term = i;
             } else {
                 self.terminal("", w)?;
@@ -827,7 +889,11 @@ impl Studio {
     fn toggle_right(&mut self, cx: &mut C) {
         self.store.layout.right_visible = !self.store.layout.right_visible;
         if self.store.layout.right_visible {
-            if self.store.layout.right_changes { self.refresh_git(); } else { self.index(cx); }
+            if self.store.layout.right_changes {
+                self.refresh_git();
+            } else {
+                self.index(cx);
+            }
         }
         self.dirty = true;
     }
@@ -838,17 +904,25 @@ impl Studio {
         self.right_preview = Some((path.clone(), "正在读取…".into()));
         self.job(
             move || {
-                let result = Document::open(&root, &path).map(|doc| {
-                    let max = doc.original.floor_char_boundary(doc.original.len().min(12000));
-                    let truncated = doc.original.len() > max;
-                    let mut text = doc.original[..max].to_owned();
-                    if truncated { text.push_str("\n… 请在文件页打开完整内容"); }
-                    text
-                }).unwrap_or_else(|error| format!("无法预览：{error:#}"));
+                let result = Document::open(&root, &path)
+                    .map(|doc| {
+                        let max = doc
+                            .original
+                            .floor_char_boundary(doc.original.len().min(12000));
+                        let truncated = doc.original.len() > max;
+                        let mut text = doc.original[..max].to_owned();
+                        if truncated {
+                            text.push_str("\n… 请在文件页打开完整内容");
+                        }
+                        text
+                    })
+                    .unwrap_or_else(|error| format!("无法预览：{error:#}"));
                 Ok((generation, path, result))
             },
             |s, (generation, path, text)| {
-                if s.preview_generation == generation { s.right_preview = Some((path, text)); }
+                if s.preview_generation == generation {
+                    s.right_preview = Some((path, text));
+                }
             },
         );
     }
@@ -860,8 +934,10 @@ impl Studio {
     fn shortcut(&mut self, key: &Keystroke, w: &mut Window, cx: &mut C) -> bool {
         // Let the terminal and text/IME widgets consume their own input first.
         if key.key == "escape" && !key.modifiers.modified() {
-            let open = self.project_menu.is_some() || self.session_menu.is_some()
-                || self.show_picker || self.show_options;
+            let open = self.project_menu.is_some()
+                || self.session_menu.is_some()
+                || self.show_picker
+                || self.show_options;
             if open {
                 self.project_menu = None;
                 self.session_menu = None;
@@ -871,11 +947,18 @@ impl Studio {
             }
             return open;
         }
-        if !key.modifiers.secondary() || key.modifiers.alt { return false; }
-        if self.focus.is_focused(w) && key.key != "j" { return false; }
+        if !key.modifiers.secondary() || key.modifiers.alt {
+            return false;
+        }
+        if self.focus.is_focused(w) && key.key != "j" {
+            return false;
+        }
         let result = match (key.key.as_str(), key.modifiers.shift) {
             ("n", false) => self.create(w, cx),
-            ("o", false) => { self.choose(w, cx); Ok(()) }
+            ("o", false) => {
+                self.choose(w, cx);
+                Ok(())
+            }
             ("k" | "f", false) if self.page != Files => {
                 self.page = History;
                 self.focus_field("search", w, cx);
@@ -884,16 +967,24 @@ impl Studio {
             ("p", false) | ("f", false) if self.project.is_dir() => {
                 self.content_search = false;
                 let r = self.go(Files, w, cx);
-                if r.is_ok() { self.focus_field("filter", w, cx); }
+                if r.is_ok() {
+                    self.focus_field("filter", w, cx);
+                }
                 r
             }
             ("f", true) if self.project.is_dir() => {
                 self.content_search = true;
                 let r = self.go(Files, w, cx);
-                if r.is_ok() { self.focus_field("filter", w, cx); }
+                if r.is_ok() {
+                    self.focus_field("filter", w, cx);
+                }
                 r
             }
-            ("b", false) => { self.collapsed = !self.collapsed; self.dirty = true; Ok(()) }
+            ("b", false) => {
+                self.collapsed = !self.collapsed;
+                self.dirty = true;
+                Ok(())
+            }
             ("j", false) => self.toggle_terminal(w, cx),
             ("s", false) if self.doc.is_some() => self.save_document(cx),
             ("," | "comma", false) => self.go(Settings, w, cx),
