@@ -58,6 +58,19 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ![实际更新取消后继续下载](docs/update-resume.png)
 
+第五轮原生 GUI 验收：
+
+- [原生消息节点历史分页、分支和父子会话验证](docs/PHASE5-ENTRY-FORK-GUI-SMOKE.md)
+- [实际 MCP 会话能力和重连](docs/MCP.md)
+- [自动更新检测的真实持久化和网络失败状态](docs/UPDATE-WATCH.md)
+
+![选择较早的原生消息节点分页](docs/screenshots/phase5-entry-fork/07-older-page.png)
+
+![MCP 当前会话实际工具与 prompt](docs/screenshots/phase5-mcp-inventory.png)
+
+![版本检测重启后节流（网络失败测试）](docs/update-watch-restart-throttled.png)
+
+
 [性能实测数据和截图](docs/PERFORMANCE.md)（合成历史，Linux 软件 Vulkan，不代表 Windows 的硬件性能）。
 
 ![原生工作台加载 100003 条合成历史及展开的实际目录树](docs/transcript-100k.png)
