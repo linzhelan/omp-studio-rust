@@ -2,7 +2,6 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
-    println!("cargo:rerun-if-changed=assets/omp-studio.manifest");
     println!("cargo:rerun-if-changed=build.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -10,7 +9,6 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory"));
     let path = |name: &str| root.join(name).to_string_lossy().replace('\\', "/");
     let icon = path("assets/app-icon.ico");
-    let manifest = path("assets/omp-studio.manifest");
     let major = env!("CARGO_PKG_VERSION_MAJOR");
     let minor = env!("CARGO_PKG_VERSION_MINOR");
     let patch = env!("CARGO_PKG_VERSION_PATCH");
@@ -18,7 +16,6 @@ fn main() {
     let rc = format!(
         r#"
 1 ICON "{icon}"
-1 24 "{manifest}"
 1 VERSIONINFO
  FILEVERSION {major},{minor},{patch},0
  PRODUCTVERSION {major},{minor},{patch},0
@@ -50,6 +47,6 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("build output")).join("omp-studio.rc");
     fs::write(&out, rc).expect("write Windows resources");
     embed_resource::compile(&out, embed_resource::NONE)
-        .manifest_required()
-        .expect("embed Windows icon, DPI manifest and version information");
+        .manifest_optional()
+        .expect("embed Windows icon and version information (GPUI owns DPI manifest)");
 }

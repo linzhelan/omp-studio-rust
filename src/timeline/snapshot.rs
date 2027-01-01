@@ -9,6 +9,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 use uuid::Uuid;
@@ -24,6 +25,16 @@ const MAX_STORE_COUNT: usize = 40;
 const PENDING_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const PATCH_LINES: usize = 1200;
 const PATCH_BYTES: usize = 200_000;
+const MARKER_BYTES: u64 = 16_000;
+// Multiple projects may capture/finalize independently. Serialize only disk
+// publication/retention so one worker cannot prune another worker's pending
+// record or exceed the shared retention budget.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+fn store_lock() -> Result<MutexGuard<'static, ()>> {
+    STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("快照存储写入锁已失效"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mode {
@@ -485,6 +496,39 @@ fn regular(path: &Path) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
+
+// Invalidation is an authoritative, write-once sidecar. A late cancellation
+// must override even a final record published by a concurrently running
+// post-turn worker. No large snapshot read/rewrite is needed to invalidate.
+#[derive(Serialize, Deserialize)]
+struct Invalidation {
+    project: PathBuf,
+    reason: String,
+}
+fn marker_path(dir: &Path, id: &str) -> Result<PathBuf> {
+    Ok(dir.join(format!("{}.invalid", Uuid::parse_str(id)?)))
+}
+fn read_invalidation(dir: &Path, id: &str) -> Result<Option<Invalidation>> {
+    let path = marker_path(dir, id)?;
+    if !regular(&path)? {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    File::open(&path)?
+        .take(MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MARKER_BYTES, "快照失效标记过大");
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+fn remove_orphan_marker(dir: &Path, id: &str) -> Result<()> {
+    let (final_path, pending) = snapshot_paths(dir, id)?;
+    let marker = marker_path(dir, id)?;
+    if !regular(&final_path)? && !regular(&pending)? && regular(&marker)? {
+        fs::remove_file(marker)?;
+    }
+    Ok(())
+}
+
 fn read_snapshot(path: &Path) -> Result<Snapshot> {
     ensure!(regular(path)?, "快照已清理或不存在");
     let mut bytes = Vec::new();
@@ -510,6 +554,12 @@ fn prune(dir: &Path, incoming: u64, budget: u64, protected: &[&Path]) -> Result<
         let Some(name) = name.to_str() else {
             continue;
         };
+        if let Some(stem) = name.strip_suffix(".invalid") {
+            if Uuid::parse_str(stem).is_ok() {
+                remove_orphan_marker(dir, stem)?;
+            }
+            continue;
+        }
         let pending = name.ends_with(".pending");
         let stem = name.strip_suffix(".pending").unwrap_or(name);
         if Uuid::parse_str(stem).is_err() {
@@ -523,20 +573,22 @@ fn prune(dir: &Path, incoming: u64, budget: u64, protected: &[&Path]) -> Result<
         let time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         total = total.saturating_add(meta.len());
         count += 1;
+        let invalidated = pending && regular(&marker_path(dir, stem)?)?;
         if protected.contains(&path.as_path())
-            || (pending && time.elapsed().unwrap_or_default() < PENDING_LIFETIME)
+            || (pending && !invalidated && time.elapsed().unwrap_or_default() < PENDING_LIFETIME)
         {
             continue;
         }
-        files.push((time, path, meta.len()));
+        files.push((time, path, meta.len(), stem.to_owned()));
     }
     files.sort_by_key(|e| e.0);
-    for (_, path, len) in files {
+    for (_, path, len, id) in files {
         if total.saturating_add(incoming) <= budget && count < MAX_STORE_COUNT {
             break;
         }
         ensure!(regular(&path)?, "清理快照时文件已改变");
         fs::remove_file(&path)?;
+        remove_orphan_marker(dir, &id)?;
         total = total.saturating_sub(len);
         count -= 1;
     }
@@ -566,6 +618,7 @@ impl Snapshot {
             ..Self::default()
         };
         let bytes = serde_json::to_vec(&snap)?;
+        let _guard = store_lock()?;
         prune(&dir, bytes.len() as u64, SNAPSHOT_BUDGET, &[])?;
         let id = Uuid::new_v4().to_string();
         let (_, pending) = snapshot_paths(&dir, &id)?;
@@ -581,6 +634,7 @@ impl Snapshot {
             &pending
         })?;
         ensure!(snap.project == root.canonicalize()?, "快照不属于当前项目");
+        let invalidated = read_invalidation(&dir, id)?;
         if snap.version == 0 {
             let entries = std::mem::take(&mut snap.entries);
             for (p, contents) in entries {
@@ -600,6 +654,13 @@ impl Snapshot {
             snap.invalid_reason = Some("旧快照没有任务结束时的记录，只能比较/复制".into());
         } else {
             ensure!(snap.version == 1, "不支持的快照版本");
+        }
+        if let Some(invalidated) = invalidated {
+            ensure!(
+                invalidated.project == snap.project,
+                "快照失效标记不属于当前项目"
+            );
+            snap.invalid_reason = Some(invalidated.reason);
         }
         // Older snapshots may already contain sensitive text. Never expose it
         // in review/copy/recovery through the new UI (old on-disk files still
@@ -625,12 +686,13 @@ impl Snapshot {
         Ok(snap)
     }
     fn publish_pending(dir: &Path, id: &str, snap: &Self) -> Result<()> {
+        let bytes = serde_json::to_vec(snap)?;
+        let _guard = store_lock()?;
         let (final_path, pending) = snapshot_paths(dir, id)?;
-        if regular(&final_path)? {
+        if regular(&final_path)? || read_invalidation(dir, id)?.is_some() {
             return Ok(());
         }
         ensure!(regular(&pending)?, "快照已过期或不存在");
-        let bytes = serde_json::to_vec(snap)?;
         prune(dir, bytes.len() as u64, SNAPSHOT_BUDGET, &[&pending])?;
         write_new(&final_path, &bytes)?;
         // A failed removal does not invalidate the immutable final record.
@@ -655,12 +717,30 @@ impl Snapshot {
     }
     pub fn invalidate(root: &Path, dir: &Path, id: &str, reason: &str) -> Result<()> {
         let dir = store_dir(dir)?;
-        let mut snap = Self::load(root, &dir, id)?;
-        if snap.after.is_some() || snap.invalid_reason.is_some() {
+        let project = root.canonicalize()?;
+        let (final_path, pending) = snapshot_paths(&dir, id)?;
+        if let Some(old) = read_invalidation(&dir, id)? {
+            ensure!(old.project == project, "快照失效标记不属于当前项目");
             return Ok(());
         }
-        snap.invalid_reason = Some(reason.into());
-        Self::publish_pending(&dir, id, &snap)
+        ensure!(
+            regular(&final_path)? || regular(&pending)?,
+            "快照已清理或不存在"
+        );
+        let marker = marker_path(&dir, id)?;
+        let reason = &reason[..reason.floor_char_boundary(reason.len().min(2048))];
+        let bytes = serde_json::to_vec(&Invalidation {
+            project: project.clone(),
+            reason: reason.into(),
+        })?;
+        ensure!(bytes.len() as u64 <= MARKER_BYTES, "快照失效标记过大");
+        // No lock shared with a large publication is needed: the marker wins
+        // even if a final file is published concurrently.
+        if let Err(error) = write_new(&marker, &bytes) {
+            let old = read_invalidation(&dir, id)?.ok_or(error)?;
+            ensure!(old.project == project, "快照失效标记不属于当前项目");
+        }
+        Ok(())
     }
 }
 
@@ -833,6 +913,7 @@ pub fn patch(change: &Change) -> Result<String> {
 
 pub struct ReviewData {
     pub id: String,
+    snapshot_dir: PathBuf,
     pub project: PathBuf,
     pub changes: Vec<Change>,
     pub recorded: usize,
@@ -840,8 +921,20 @@ pub struct ReviewData {
     pub notice: String,
 }
 impl ReviewData {
+    pub fn loading(root: PathBuf, id: String, dir: PathBuf, notice: String) -> Self {
+        Self {
+            id,
+            snapshot_dir: dir,
+            project: root,
+            changes: vec![],
+            recorded: 0,
+            completed: false,
+            notice,
+        }
+    }
     pub fn load(root: &Path, dir: &Path, id: &str) -> Result<Self> {
-        let snap = Snapshot::load(root, dir, id)?;
+        let snapshot_dir = store_dir(dir)?;
+        let snap = Snapshot::load(root, &snapshot_dir, id)?;
         let completed = snap.after.is_some() && snap.invalid_reason.is_none();
         // Pending and legacy records are read-only comparisons with the live
         // worktree, never auto-recovery sources.
@@ -886,14 +979,20 @@ impl ReviewData {
             "记录的是任务前后磁盘差异，不保证每项均由 AI 产生。任务结束后的修改会阻止恢复。".into()
         } else {
             format!(
-                "{}；仅比较当前磁盘，不能自动恢复。",
+                "{}；{}，不能自动恢复。",
                 snap.invalid_reason
                     .as_deref()
-                    .unwrap_or("尚未记录任务结束状态")
+                    .unwrap_or("尚未记录任务结束状态"),
+                if snap.after.is_some() {
+                    "任务前后差异仅供查看"
+                } else {
+                    "仅比较当前磁盘"
+                }
             )
         };
         Ok(Self {
             id: id.to_owned(),
+            snapshot_dir,
             project: snap.project,
             changes,
             recorded: snap.before.entries.len(),
@@ -984,6 +1083,17 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
         "请选择需要恢复的文件"
     );
     same_root(&data.project)?;
+    // Keep the authority record and its sidecar from being pruned while this
+    // operation proceeds. This lock only runs inside recovery workers.
+    let _guard = store_lock()?;
+    // Review data may have been opened before an async finalization was
+    // invalidated. Check the authoritative persistent record, not UI state.
+    let authority = Snapshot::load(&data.project, &data.snapshot_dir, &data.id)?;
+    ensure!(
+        authority.invalid_reason.is_none(),
+        "此任务快照已失效，不能恢复"
+    );
+    let post = authority.after.as_ref().context("缺少任务结束快照")?;
     let mut seen = BTreeSet::new();
     let mut changes = vec![];
     for path in paths {
@@ -999,6 +1109,11 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
         ensure!(
             change.before.restorable() && change.after.restorable(),
             "文件没有完整快照：{}",
+            path.display()
+        );
+        ensure!(
+            authority.before.state(path) == change.before && post.state(path) == change.after,
+            "快照内容已变更，请重新打开差异：{}",
             path.display()
         );
         ensure!(
@@ -1036,7 +1151,14 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
     let backup_path = dir.join(Uuid::new_v4().to_string());
     write_new(&backup_path, &bytes)?;
     for (n, change) in changes.into_iter().enumerate() {
-        if let Err(e) = apply_one(&data.project, change) {
+        let result = (|| {
+            ensure!(
+                read_invalidation(&data.snapshot_dir, &data.id)?.is_none(),
+                "此任务快照已失效"
+            );
+            apply_one(&data.project, change)
+        })();
+        if let Err(e) = result {
             bail!(
                 "恢复在第 {} 项停止（前 {} 项已处理）。为避免覆盖外部修改，不继续写入。\n备份：{}\n{e:#}",
                 n + 1,
@@ -1256,6 +1378,31 @@ mod tests {
             manifest.state(Path::new("file")),
             State::Unknown { .. }
         ));
+    }
+    #[test]
+    fn late_invalidation_overrides_finalized_and_stale_review() {
+        let (temp, root, store) = repo();
+        fs::write(root.join("a"), "old").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        fs::write(root.join("a"), "new").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let stale = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(stale.completed);
+        Snapshot::invalidate(&root, &store, &id, "异步结束扫描期间任务重新启动").unwrap();
+        assert!(!ReviewData::load(&root, &store, &id).unwrap().completed);
+        let backup = temp.path().join("backup");
+        assert!(recover(&stale, &[PathBuf::from("a")], &backup).is_err());
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "new");
+
+        // Simulate finish reading the pre-turn snapshot before a cancellation.
+        let pending = Snapshot::capture(&root, &store).unwrap();
+        let mut prepared = Snapshot::load(&root, &store, &pending).unwrap();
+        prepared.after =
+            Some(capture_manifest(&root, prepared.before.entries.keys().cloned()).unwrap());
+        Snapshot::invalidate(&root, &store, &pending, "取消").unwrap();
+        Snapshot::publish_pending(&store, &pending, &prepared).unwrap();
+        assert!(!ReviewData::load(&root, &store, &pending).unwrap().completed);
     }
     #[cfg(unix)]
     #[test]

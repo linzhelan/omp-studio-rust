@@ -5,9 +5,14 @@ use super::*;
 pub use snapshot::Snapshot;
 use snapshot::{Current, ReviewData};
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use uuid::Uuid;
 
 pub struct Review {
     pub data: ReviewData,
+    request: Uuid,
+    loading: bool,
+    load_error: Option<String>,
     selected: BTreeSet<PathBuf>,
     patch_path: Option<PathBuf>,
     patch: String,
@@ -20,14 +25,25 @@ impl std::ops::Deref for Review {
     }
 }
 impl Review {
-    fn new(data: ReviewData) -> Self {
+    fn new(data: ReviewData, request: Uuid) -> Self {
         Self {
             data,
+            request,
+            loading: false,
+            load_error: None,
             selected: BTreeSet::new(),
             patch_path: None,
             patch: String::new(),
             confirm: None,
         }
+    }
+    fn loading(root: PathBuf, id: String, request: Uuid, message: &str) -> Self {
+        let mut review = Self::new(
+            ReviewData::loading(root, id, home().join("snapshots"), message.into()),
+            request,
+        );
+        review.loading = true;
+        review
     }
 }
 
@@ -46,19 +62,39 @@ impl Studio {
     }
     fn open_snapshot(&mut self, id: String) -> Result<()> {
         let root = self.project.clone();
-        self.snapshot = None;
+        let request = Uuid::new_v4();
+        self.snapshot = Some(Review::loading(
+            root.clone(),
+            id.clone(),
+            request,
+            "正在读取任务快照…",
+        ));
         self.page = Timeline;
         self.job(
             move || {
-                Ok(Review::new(ReviewData::load(
-                    &root,
-                    &home().join("snapshots"),
-                    &id,
-                )?))
+                Ok(catch_unwind(AssertUnwindSafe(|| {
+                    ReviewData::load(&root, &home().join("snapshots"), &id)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("读取快照任务异常终止"))))
             },
-            |s, review| {
-                if review.project == s.project && s.page == Timeline {
-                    s.snapshot = Some(review);
+            move |s, result| {
+                // A different turn/project may have been opened while this
+                // worker was running. Never replace a newer review.
+                if !s
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|r| r.request == request && r.project == s.project)
+                {
+                    return;
+                }
+                match result {
+                    Ok(data) => s.snapshot = Some(Review::new(data, request)),
+                    Err(error) => {
+                        if let Some(review) = s.snapshot.as_mut() {
+                            review.loading = false;
+                            review.load_error = Some(format!("{error:#}"));
+                        }
+                    }
                 }
             },
         );
@@ -77,7 +113,7 @@ impl Studio {
             .find(|c| c.path == path)
             .context("没有此文件")?
             .clone();
-        let id = review.id.clone();
+        let request = review.request;
         let path = path.to_owned();
         review.patch_path = Some(path.clone());
         review.patch.clear();
@@ -85,7 +121,7 @@ impl Studio {
             move || snapshot::patch(&change),
             move |s, patch| {
                 if let Some(review) = s.snapshot.as_mut() {
-                    if review.id == id && review.patch_path.as_ref() == Some(&path) {
+                    if review.request == request && review.patch_path.as_ref() == Some(&path) {
                         review.patch = patch;
                     }
                 }
@@ -94,8 +130,15 @@ impl Studio {
         Ok(())
     }
     fn confirm_recovery(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        ensure!(
+            !self.project_io_busy(&self.project),
+            "项目正在处理快照，请等待"
+        );
         let review = self.snapshot.as_mut().context("没有快照")?;
-        ensure!(review.completed && !paths.is_empty(), "没有可恢复的文件");
+        ensure!(
+            review.completed && !review.loading && !paths.is_empty(),
+            "没有可恢复的文件"
+        );
         ensure!(
             paths.iter().all(|path| review
                 .changes
@@ -108,49 +151,100 @@ impl Studio {
     }
     fn apply_recovery(&mut self, cx: &mut C) -> Result<()> {
         self.check_doc(cx)?;
+        let root = self.project.clone();
+        let overlaps = |project: &Path| project.starts_with(&root) || root.starts_with(project);
+        ensure!(!self.project_io_busy(&root), "项目正在处理快照，请等待");
         ensure!(
             !self.pending_snapshots.keys().any(|i| self
                 .store
                 .sessions
                 .get(*i)
-                .is_some_and(|s| s.project == self.project)),
+                .is_some_and(|s| overlaps(&s.project))),
             "请等待任务快照结算完成"
         );
-        // An active agent could write between verification and restoration.
         ensure!(
-            !self.agents.iter().any(|(i, a)| {
-                a.state.busy
-                    && self
-                        .store
-                        .sessions
-                        .get(*i)
-                        .is_some_and(|s| s.project == self.project)
-            }),
+            !self.agents.iter().any(|(i, a)| a.state.busy
+                && self
+                    .store
+                    .sessions
+                    .get(*i)
+                    .is_some_and(|s| overlaps(&s.project))),
             "请先暂停此项目的所有运行任务"
         );
-        let review = self.snapshot.as_mut().context("没有快照")?;
-        ensure!(review.project == self.project, "项目已切换");
-        let paths = review.confirm.take().context("请先确认恢复")?;
-        let backup = snapshot::recover(&review.data, &paths, &home().join("snapshot-recovery"))?;
-        // The editor's cached base might be stale following a successful recovery.
-        if self
-            .doc
-            .as_ref()
-            .is_some_and(|d| d.path.starts_with(&self.project))
-        {
-            self.doc = None;
-        }
-        let completed = review.completed;
-        let root = review.project.clone();
-        for change in &mut review.data.changes {
-            change.refresh(&root, completed);
-        }
-        review.selected.clear();
-        self.info(format!(
-            "已恢复 {} 个文件，恢复前备份：{}",
-            paths.len(),
-            backup.display()
+        let review = self.snapshot.as_ref().context("没有快照")?;
+        ensure!(
+            review.project == root && !review.loading,
+            "项目已切换或快照仍在读取"
+        );
+        let paths = review.confirm.as_ref().context("请先确认恢复")?.clone();
+        let id = review.id.clone();
+        let request = Uuid::new_v4();
+        // Reserve the overlapping project before launching any disk writes.
+        // Root's gate also protects accepted prompts and local write actions.
+        let ticket = self.begin_project_io(&root, "恢复快照")?;
+        let Some(mut review) = self.snapshot.take() else {
+            self.end_project_io(&root, ticket);
+            anyhow::bail!("快照已关闭");
+        };
+        review.confirm = None;
+        self.snapshot = Some(Review::loading(
+            root.clone(),
+            id.clone(),
+            request,
+            "正在验证并恢复文件…",
         ));
+        let worker_root = root.clone();
+        let count = paths.len();
+        self.job(
+            move || {
+                // Always return the reservation's result, including panic,
+                // so the view releases the barrier on every worker outcome.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    snapshot::recover(&review.data, &paths, &home().join("snapshot-recovery"))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("恢复任务异常终止，请检查恢复备份")));
+                let refreshed = catch_unwind(AssertUnwindSafe(|| {
+                    ReviewData::load(&worker_root, &home().join("snapshots"), &id)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("恢复后刷新快照失败")));
+                review.request = request;
+                review.selected.clear();
+                review.patch.clear();
+                review.patch_path = None;
+                match refreshed {
+                    Ok(data) => {
+                        review.data = data;
+                        review.loading = false;
+                        review.load_error = None;
+                    }
+                    Err(error) => {
+                        review.data.completed = false;
+                        review.loading = false;
+                        review.load_error = Some(format!("恢复后刷新失败：{error:#}"));
+                    }
+                }
+                Ok((review, outcome))
+            },
+            move |s, (review, outcome)| {
+                s.end_project_io(&root, ticket);
+                if s.snapshot
+                    .as_ref()
+                    .is_some_and(|r| r.request == request && r.project == s.project)
+                {
+                    s.snapshot = Some(review);
+                }
+                // The user can navigate/type during a worker. Do not clear a
+                // potentially newer editor draft. Document::save checks the
+                // original disk bytes and rejects stale overwrites.
+                match outcome {
+                    Ok(backup) => s.info(format!(
+                        "已恢复 {count} 个文件，恢复前备份：{}。如原文件仍在编辑器中，请重新打开。",
+                        backup.display()
+                    )),
+                    Err(error) => s.report(Err(error)),
+                }
+            },
+        );
         Ok(())
     }
     pub fn timeline(&self, cx: &C) -> Stateful<Div> {
@@ -163,6 +257,20 @@ impl Studio {
         let Some(review) = &self.snapshot else {
             return d.child(hint("在对话中点击消息旁的「代码快照」查看任务前后的差异。"));
         };
+        if review.loading {
+            return d.child(hint(&review.notice));
+        }
+        if let Some(error) = &review.load_error {
+            return d.child(
+                card()
+                    .p_3()
+                    .child(text(error).text_color(rgb(RED)))
+                    .child(btn(cx, "重新读取快照", I::Redo2, |s, _, _| {
+                        let id = s.snapshot.as_ref().context("没有快照")?.id.clone();
+                        s.open_snapshot(id)
+                    })),
+            );
+        }
         let (files, adds, dels) = review.counts();
         let ready = review
             .changes

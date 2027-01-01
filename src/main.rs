@@ -75,6 +75,9 @@ struct Studio {
     period: usize,
     snapshot: Option<timeline::Review>,
     pending_snapshots: HashMap<usize, (String, u64)>,
+    finishing_snapshots: HashMap<usize, (String, u64)>,
+    project_io: HashMap<PathBuf, (u64, &'static str)>,
+    project_io_ticket: u64,
     files: Vec<PathBuf>,
     file_dir: PathBuf,
     file_dirs: HashSet<PathBuf>,
@@ -122,6 +125,14 @@ impl Studio {
         };
         let mut store = load.unwrap_or_default();
         for session in &mut store.sessions {
+            for message in &mut session.messages {
+                if message.role == "准备发送" {
+                    message.role = "发送失败".into();
+                    message
+                        .text
+                        .push_str("\n应用退出时尚未确认发送，请检查后手动重试。");
+                }
+            }
             if let Some((_, message)) = session.scheduled.take() {
                 session.add("应用已退出，定时发送已取消", message);
             }
@@ -173,6 +184,9 @@ impl Studio {
             period: 7,
             snapshot: None,
             pending_snapshots: HashMap::new(),
+            finishing_snapshots: HashMap::new(),
+            project_io: HashMap::new(),
+            project_io_ticket: 0,
             files: vec![],
             file_dir: PathBuf::new(),
             file_dirs: HashSet::new(),
@@ -401,6 +415,8 @@ impl Studio {
                     let state = &self.agents[&i].state;
                     let settled = state.settled_count;
                     let failed = state.turn_failed;
+                    let unexpected_overlap =
+                        state.busy && self.finishing_snapshots.contains_key(&i);
                     let follow = (self.scroll.offset().y.abs()
                         - self.scroll.max_offset().height.abs())
                     .abs()
@@ -409,7 +425,7 @@ impl Studio {
                         self.agents.get_mut(&i).unwrap().state.unread = false;
                         self.scroll.scroll_to_bottom();
                     }
-                    if failed {
+                    if failed || unexpected_overlap {
                         self.invalidate_snapshot(i, "运行时报告失败或任务重叠，无法安全归因修改");
                     } else if let Some((_, generation)) = self.pending_snapshots.get(&i)
                         && settled > *generation
@@ -445,6 +461,7 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|(t, _)| *t <= now)
                     && !self.agents.get(&i).is_some_and(|a| a.state.busy)
+                    && !self.project_io_busy(&self.store.sessions[i].project)
                 {
                     let (_, text) = self.store.sessions[i].scheduled.take().unwrap();
                     if let Err(e) = self.dispatch(i, text.clone(), false) {
@@ -661,6 +678,10 @@ impl Studio {
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
         let session = self.store.sessions.get(i).context("找不到会话")?;
+        ensure!(
+            !self.project_io_busy(&session.project),
+            "请等待项目后台操作完成"
+        );
         ensure!(!session.deleted, "会话已删除");
         let p = session.project.clone();
         if p != self.project {
@@ -809,6 +830,55 @@ impl Studio {
         self.info("已移出最近项目；文件及历史会话均未删除");
         Ok(())
     }
+    fn paths_overlap(a: &Path, b: &Path) -> bool {
+        !a.as_os_str().is_empty()
+            && !b.as_os_str().is_empty()
+            && (a.starts_with(b) || b.starts_with(a))
+    }
+
+    fn project_io_busy(&self, root: &Path) -> bool {
+        self.project_io.keys().any(|p| Self::paths_overlap(p, root))
+    }
+
+    fn begin_project_io(&mut self, root: &Path, phase: &'static str) -> Result<u64> {
+        ensure!(
+            !self.project_io_busy(root),
+            "项目正在处理快照或文件操作，请等待"
+        );
+        self.project_io_ticket = self.project_io_ticket.wrapping_add(1);
+        let ticket = self.project_io_ticket;
+        self.project_io.insert(root.to_owned(), (ticket, phase));
+        Ok(ticket)
+    }
+
+    fn end_project_io(&mut self, root: &Path, ticket: u64) {
+        if self
+            .project_io
+            .get(root)
+            .is_some_and(|(active, _)| *active == ticket)
+        {
+            self.project_io.remove(root);
+        }
+    }
+
+    fn invalidate_project_snapshots(&mut self, root: &Path, reason: &str) {
+        let ids: HashSet<_> = self
+            .pending_snapshots
+            .keys()
+            .chain(self.finishing_snapshots.keys())
+            .copied()
+            .filter(|i| {
+                self.store
+                    .sessions
+                    .get(*i)
+                    .is_some_and(|s| Self::paths_overlap(&s.project, root))
+            })
+            .collect();
+        for i in ids {
+            self.invalidate_snapshot(i, reason);
+        }
+    }
+
     /// A rollback point is trusted only between an isolated accepted prompt and the
     /// runtime's explicit successful quiescence. Concurrent sessions are view-only.
     pub fn track_snapshot(&mut self, i: usize, id: &str) {
@@ -818,10 +888,12 @@ impl Studio {
             .pending_snapshots
             .keys()
             .copied()
-            .filter(|j| self.store.sessions[*j].project == project)
+            .filter(|j| Self::paths_overlap(&self.store.sessions[*j].project, &project))
             .collect();
         let concurrent = self.agents.iter().any(|(j, agent)| {
-            *j != i && self.store.sessions[*j].project == project && agent.state.busy
+            *j != i
+                && Self::paths_overlap(&self.store.sessions[*j].project, &project)
+                && agent.state.busy
         });
         if concurrent || !overlapping.is_empty() {
             for j in overlapping {
@@ -840,8 +912,13 @@ impl Studio {
             self.report(result);
         }
     }
+
     pub fn invalidate_snapshot(&mut self, i: usize, reason: &str) {
-        if let Some((id, _)) = self.pending_snapshots.remove(&i) {
+        let record = self
+            .pending_snapshots
+            .remove(&i)
+            .or_else(|| self.finishing_snapshots.get(&i).cloned());
+        if let Some((id, _)) = record {
             let result = timeline::Snapshot::invalidate(
                 &self.store.sessions[i].project,
                 &home().join("snapshots"),
@@ -851,16 +928,51 @@ impl Studio {
             self.report(result);
         }
     }
+
     fn finish_snapshot(&mut self, i: usize) {
-        if let Some((id, _)) = self.pending_snapshots.remove(&i) {
-            let project = self.store.sessions[i].project.clone();
-            let dir = home().join("snapshots");
-            if let Err(error) = timeline::Snapshot::finish(&project, &dir, &id) {
-                let _ =
-                    timeline::Snapshot::invalidate(&project, &dir, &id, "结束时无法校验文件快照");
+        let Some((id, _)) = self.pending_snapshots.remove(&i) else {
+            return;
+        };
+        let project = self.store.sessions[i].project.clone();
+        let dir = home().join("snapshots");
+        let ticket = match self.begin_project_io(&project, "结算快照") {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                let _ = timeline::Snapshot::invalidate(&project, &dir, &id, "项目存在其他文件操作");
                 self.report(Err(error));
+                return;
             }
-        }
+        };
+        self.finishing_snapshots.insert(i, (id.clone(), ticket));
+        let root = project.clone();
+        let snap = id.clone();
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    timeline::Snapshot::finish(&root, &dir, &snap)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("快照工作线程异常退出")));
+                if result.is_err() {
+                    let _ = timeline::Snapshot::invalidate(
+                        &root,
+                        &dir,
+                        &snap,
+                        "结束时无法校验文件快照",
+                    );
+                }
+                Ok(result)
+            },
+            move |s, result| {
+                s.end_project_io(&project, ticket);
+                if s.finishing_snapshots
+                    .get(&i)
+                    .is_some_and(|(_, active)| *active == ticket)
+                {
+                    s.finishing_snapshots.remove(&i);
+                }
+                s.report(result);
+            },
+        );
     }
     fn toggle_terminal(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
         if self.page != Chat {

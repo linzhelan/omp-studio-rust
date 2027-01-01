@@ -379,6 +379,19 @@ impl Studio {
                 .is_some_and(|s| !s.deleted && !s.archived),
             "会话不存在或已经归档"
         );
+        let project = self.store.sessions[i].project.clone();
+        ensure!(
+            !self.project_io_busy(&project),
+            "项目正在进行快照或文件操作，请等待后重试；草稿保留"
+        );
+        let command = text.trim_start().split_whitespace().next().unwrap_or("");
+        ensure!(
+            !matches!(
+                command,
+                "/new" | "/fork" | "/branch" | "/session" | "/resume"
+            ),
+            "请通过工作台创建或切换会话，避免原生会话 ID 与历史记录不一致"
+        );
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
         } else {
@@ -387,39 +400,126 @@ impl Studio {
         let running = self.agents.get(&i).is_some_and(|a| a.state.busy);
         let steering = running && self.chat_mode.get(&i).copied().unwrap_or(false);
         let v = payload_mode(&text, &paths, if steering { "steer" } else { "followUp" })?;
-        let snapshot = if self.store.checkpoints && !running {
-            Some(timeline::Snapshot::capture(
-                &self.store.sessions[i].project,
-                &home().join("snapshots"),
-            )?)
-        } else {
-            None
-        };
-        if let Err(error) = self.agent(i).and_then(|a| a.send(v)) {
-            if let Some(id) = snapshot.as_ref() {
-                let _ = timeline::Snapshot::invalidate(
-                    &self.store.sessions[i].project,
-                    &home().join("snapshots"),
-                    id,
-                    "任务未发送成功",
-                );
+        if self.store.checkpoints && !running {
+            let ticket = self.begin_project_io(&project, "任务前快照")?;
+            let session_id = self.store.sessions[i].id.clone();
+            let mut display = text.clone();
+            for p in &paths {
+                display.push_str(&format!("\n附件 · {}", name(p)));
             }
-            return Err(error);
-        }
-        if let Some(id) = snapshot.as_ref() {
-            self.track_snapshot(i, id);
-        } else {
-            let project = self.store.sessions[i].project.clone();
-            let overlapping = self
-                .pending_snapshots
-                .keys()
-                .copied()
-                .filter(|j| self.store.sessions[*j].project == project)
-                .collect::<Vec<_>>();
-            for j in overlapping {
-                self.invalidate_snapshot(j, "并发或排队任务，无法安全归因文件修改");
+            let session = &mut self.store.sessions[i];
+            session.add("准备发送", display);
+            let message_idx = session.messages.len() - 1;
+            session.messages[message_idx].original_prompt = Some(text.clone());
+            if include_files {
+                self.attachments.remove(&i);
             }
+            self.dirty = true;
+            let root = project.clone();
+            let prompt = text.clone();
+            self.job(
+                move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        timeline::Snapshot::capture(&root, &home().join("snapshots"))
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("快照工作线程异常终止")));
+                    Ok(result)
+                },
+                move |s, capture| {
+                    let owns = s
+                        .project_io
+                        .get(&project)
+                        .is_some_and(|(active, _)| *active == ticket);
+                    s.end_project_io(&project, ticket);
+                    let valid_session = s.store.sessions.get(i).is_some_and(|session| {
+                        session.id == session_id
+                            && !session.deleted
+                            && !session.archived
+                            && session
+                                .messages
+                                .get(message_idx)
+                                .is_some_and(|m| m.role == "准备发送")
+                    });
+                    let snapshot = match capture {
+                        Ok(id) => id,
+                        Err(error) => {
+                            if valid_session {
+                                s.store.sessions[i].messages[message_idx].role = "发送失败".into();
+                                s.store.sessions[i].messages[message_idx]
+                                    .text
+                                    .push_str(&format!("\n快照失败：{error:#}"));
+                            }
+                            if valid_session && include_files {
+                                let existing = s.attachments.entry(i).or_default();
+                                for path in paths {
+                                    if !existing.contains(&path) {
+                                        existing.push(path);
+                                    }
+                                }
+                            }
+                            s.report(Err(error));
+                            s.dirty = true;
+                            return;
+                        }
+                    };
+                    let result =
+                        if owns && valid_session && !s.agents.get(&i).is_some_and(|a| a.state.busy)
+                        {
+                            s.agent(i).and_then(|a| a.send(v))
+                        } else {
+                            Err(anyhow::anyhow!("会话已改变或任务正在运行，请检查后重试"))
+                        };
+                    match result {
+                        Ok(()) => {
+                            s.track_snapshot(i, &snapshot);
+                            let session = &mut s.store.sessions[i];
+                            if session.title == "新对话" {
+                                session.title = prompt
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(32)
+                                    .collect();
+                            }
+                            let msg = &mut session.messages[message_idx];
+                            msg.role = "你".into();
+                            msg.snapshot = Some(snapshot);
+                            if s.session == Some(i) {
+                                s.scroll.scroll_to_bottom();
+                            }
+                        }
+                        Err(error) => {
+                            let _ = timeline::Snapshot::invalidate(
+                                &project,
+                                &home().join("snapshots"),
+                                &snapshot,
+                                "任务未发送成功",
+                            );
+                            if valid_session {
+                                let msg = &mut s.store.sessions[i].messages[message_idx];
+                                msg.role = "发送失败".into();
+                                msg.text.push_str(&format!("\n{error:#}"));
+                                if include_files {
+                                    let existing = s.attachments.entry(i).or_default();
+                                    for path in paths {
+                                        if !existing.contains(&path) {
+                                            existing.push(path);
+                                        }
+                                    }
+                                }
+                            }
+                            s.report(Err(error));
+                        }
+                    }
+                    s.dirty = true;
+                },
+            );
+            return Ok(());
         }
+        let snapshot = None;
+        self.agent(i)?.send(v)?;
+        self.invalidate_project_snapshots(&project, "并发或排队任务，无法安全归因文件修改");
         let s = &mut self.store.sessions[i];
         if s.title == "新对话" {
             s.title = text.lines().next().unwrap_or("").chars().take(32).collect();
@@ -583,6 +683,10 @@ impl Studio {
         }
     }
     fn reply(&mut self, i: usize, id: &V, value: V) -> Result<()> {
+        ensure!(
+            !self.project_io_busy(&self.store.sessions[i].project),
+            "等待项目快照操作完成"
+        );
         let a = self.agents.get_mut(&i).context("连接已关闭")?;
         a.respond(id, value)?;
         if let Some(id) = id.as_str() {
@@ -1021,6 +1125,10 @@ impl Studio {
                                 "继续上次任务",
                                 I::ArrowRight,
                                 move |s, _, _| {
+                                    ensure!(
+                                        !s.project_io_busy(&s.store.sessions[i].project),
+                                        "等待项目快照操作完成"
+                                    );
                                     let agent = s.agents.get_mut(&i).context("连接已关闭")?;
                                     ensure!(
                                         !agent.state.busy && agent.state.requests.is_empty(),
@@ -1110,27 +1218,32 @@ impl Studio {
                             )
                         })
                         .child(spacer())
-                        .when(m.role == "你", |d| {
-                            d.child(
-                                click(cx, format!("edit-message-{i}-{j}"), move |s, w, cx| {
-                                    let m = &s.store.sessions[i].messages[j];
-                                    let value =
-                                        m.original_prompt.clone().unwrap_or_else(|| m.text.clone());
-                                    ensure!(s.session == Some(i), "会话已改变");
-                                    let previous = s.val("prompt", cx);
-                                    ensure!(
-                                        previous.trim().is_empty(),
-                                        "输入框已有草稿，请先保留或清空"
-                                    );
-                                    s.set("prompt", value, w, cx);
-                                    s.keep_draft(cx);
-                                    s.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
-                                    s.info("已将原始文字放回编辑框；附件需重新选择");
-                                    Ok(())
-                                })
-                                .child(hint("编辑重发")),
-                            )
-                        })
+                        .when(
+                            m.role == "你" || (m.role == "发送失败" && m.original_prompt.is_some()),
+                            |d| {
+                                d.child(
+                                    click(cx, format!("edit-message-{i}-{j}"), move |s, w, cx| {
+                                        let m = &s.store.sessions[i].messages[j];
+                                        let value = m
+                                            .original_prompt
+                                            .clone()
+                                            .unwrap_or_else(|| m.text.clone());
+                                        ensure!(s.session == Some(i), "会话已改变");
+                                        let previous = s.val("prompt", cx);
+                                        ensure!(
+                                            previous.trim().is_empty(),
+                                            "输入框已有草稿，请先保留或清空"
+                                        );
+                                        s.set("prompt", value, w, cx);
+                                        s.keep_draft(cx);
+                                        s.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
+                                        s.info("已将原始文字放回编辑框；附件需重新选择");
+                                        Ok(())
+                                    })
+                                    .child(hint("编辑重发")),
+                                )
+                            },
+                        )
                         .child(
                             click(cx, format!("copy{j}"), move |s, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(

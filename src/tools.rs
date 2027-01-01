@@ -72,6 +72,8 @@ impl Studio {
     }
     fn create_file_entry(&mut self, is_directory: bool, w: &mut Window, cx: &mut C) -> Result<()> {
         ensure!(!self.git_busy, "等待 Git 操作完成");
+        ensure!(!self.project_io_busy(&self.project), "等待项目快照操作完成");
+        self.invalidate_project_snapshots(&self.project.clone(), "任务期间手动创建文件或目录");
         if !is_directory {
             self.check_doc(cx)?;
         }
@@ -141,11 +143,14 @@ impl Studio {
     pub fn save_document(&mut self, cx: &mut C) -> Result<()> {
         ensure!(!self.git_busy, "等待 Git 操作完成后再保存");
         let doc = self.doc.as_ref().context("请先打开文件")?;
+        let root = doc.root.clone();
+        ensure!(!self.project_io_busy(&root), "等待项目快照操作完成");
         let text = self.val("editor", cx);
         if text == doc.original {
             self.info("没有需要保存的修改");
             return Ok(());
         }
+        self.invalidate_project_snapshots(&root, "任务期间手动保存文件");
         self.doc
             .as_mut()
             .unwrap()
@@ -422,6 +427,9 @@ impl Studio {
         action: impl FnOnce(&Path) -> Result<String> + Send + 'static,
     ) -> Result<()> {
         ensure!(!self.git_busy, "已有 Git 操作正在进行");
+        let project = self.project.clone();
+        let ticket = self.begin_project_io(&project, "Git 操作")?;
+        self.invalidate_project_snapshots(&project, "任务期间手动执行 Git 操作");
         self.git_busy = true;
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
@@ -431,10 +439,12 @@ impl Studio {
         self.git_selection.clear();
         self.job(
             move || {
-                let result = action(&p);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&p)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Git 后台操作异常终止")));
                 Ok((p, generation, result))
             },
-            |s, (p, generation, result)| {
+            move |s, (p, generation, result)| {
+                s.end_project_io(&p, ticket);
                 if p != s.project || generation != s.git_generation {
                     return;
                 }
@@ -773,6 +783,7 @@ impl Studio {
     }
     pub fn terminal(&mut self, host: &str, w: &mut Window) -> Result<()> {
         ensure!(self.project.is_dir(), "请先打开本地工作目录");
+        ensure!(!self.project_io_busy(&self.project), "等待项目快照操作完成");
         ensure!(
             self.terminals.len() < 16,
             "终端数量已达到上限，请先关闭不用的终端"
@@ -786,6 +797,14 @@ impl Studio {
     }
     pub fn send_terminal_line(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
         let value = self.val("terminal_input", cx);
+        let project = self
+            .terminals
+            .get(self.term)
+            .context("请先打开终端")?
+            .project
+            .clone();
+        ensure!(!self.project_io_busy(&project), "等待项目快照操作完成");
+        self.invalidate_project_snapshots(&project, "任务期间用户向终端发送命令");
         let t = self.terminals.get_mut(self.term).context("请先打开终端")?;
         t.paste(&value)?;
         t.input("\r")?;
@@ -794,6 +813,16 @@ impl Studio {
         Ok(())
     }
     fn key(&mut self, k: &Keystroke, cx: &mut C) -> Result<()> {
+        let project = self
+            .terminals
+            .get(self.term)
+            .context("终端已关闭")?
+            .project
+            .clone();
+        ensure!(!self.project_io_busy(&project), "等待项目快照操作完成");
+        if k.key == "enter" || k.key == "return" || k.key == "v" || k.key == "insert" {
+            self.invalidate_project_snapshots(&project, "任务期间用户向终端发送输入");
+        }
         let t = self.terminals.get_mut(self.term).context("终端已关闭")?;
         let ctrl = k.modifiers.control;
         let shift = k.modifiers.shift;
