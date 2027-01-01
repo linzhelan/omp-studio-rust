@@ -13,6 +13,12 @@
 - 等待真实 Win32 console 子进程通过伪控制台连接输出 READY，验证 resize 后的 **子进程实际 GetConsoleScreenBufferInfo.srWindow = 12×70**，而非仅断言 vt100 屏幕/portable-pty 缓存状态。[ResizePseudoConsole 官方文档](https://learn.microsoft.com/en-us/windows/console/resizepseudoconsole)。
 - 用 Studio 终端输入通道发中文，子进程实际精确比较 Unicode 行；子进程用 UTF-16 ConsoleW API 和 Win32 VT output 模式，输出 SGR31 红色中文。应用通过真实 ConPTY 输出解析获得 CJK 屏幕单元与红色 span（ConPTY 允许重新编码色值），再检查宽字符选择/复制；[Console VT sequences](https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences)。
 - 真实子进程退出码成功；用应用的 `Terminal::restart()` 重启同一受控命令、保留尺寸，重复验证。所有等待均设置截止时间。
-- 有界 startup probe 与写通道优先顺序的 3 个纯 Rust 单元测试已在 Linux 独立测试执行：3 passed，0 failed。包含实际 Unix Terminal 代码与原 resize/Unicode/color/selection/restart 测试的独立 Linux harness 也已通过 4/4；不将 Linux 纯测试或 Unix 回归算作 Windows 验证。首次 Windows hosted 运行（53215516163）实际编译完整应用并执行 1 项测试，ConPTY 输出真实 PowerShell 初始化异常 `System.Net.ServicePointManager` 并迅速退出，测试失败；此故障发生在脚本开始前。已改为独立 Win32 console child，完全去除该 .NET/PowerShell 环境依赖，并重新运行 gate。
+- 有界 startup probe 与写通道优先顺序的 3 个纯 Rust 单元测试已在 Linux 独立测试执行：3 passed，0 failed。包含实际 Unix Terminal 代码与原 resize/Unicode/color/selection/restart 测试的独立 Linux harness 也已通过 4/4；不将 Linux 纯测试或 Unix 回归算作 Windows 验证。首次 Windows hosted 运行（53215516163）实际编译完整应用并执行 1 项测试，ConPTY 输出真实 PowerShell 初始化异常 `System.Net.ServicePointManager` 并迅速退出，测试失败；此故障发生在脚本开始前。改为独立 Win32 console child，完全去除该 .NET/PowerShell 环境依赖后，第二次 hosted gate **真实通过**。
+
+## Hosted Windows 验收结果
+
+代码提交 [`35a5b3e9590dc77bc613d0731be53ae9d2998130`](https://github.com/linzhelan/omp-studio-rust/commit/35a5b3e9590dc77bc613d0731be53ae9d2998130) 在 [Windows run 53216026280 / job 164795528366](https://github.com/linzhelan/omp-studio-rust/actions/runs/53216026280/job/164795528366) 实际完整编译 Windows Rust 应用、执行该 1 项 Windows-only 测试，状态 **success**。Runner: Microsoft Windows Server 2025，image `windows-2025-vs2026` version `20261213.340.1`。日志两轮均显示 `actual child resize=12x70, Unicode input/output, red ANSI cell, selection, clean exit`，随后 `ConPTY restart passed: identical controlled command and preserved size`，最终 **1 passed, 0 failed, 0 ignored; 0.89s**。测试日志 artifact `18432201126` 已保存。无发布、无真实模型调用。
+
+此项是当前 hosted Windows 的真实伪控制台应用测试，不是跨编译/模拟。纯启动解析器测试覆盖相应控制序列；本次真实测试证明当前宿主启动、交互与重启通过，不代表所有旧 Windows/conhost 版本的关闭行为、任意程序的终端查询或系统 PowerShell 5.1 初始化问题均已覆盖。
 
 独立 `phase6-windows-conpty` 分支的 `.github/workflows/windows-conpty.yml` 只触发该分支 push，runs-on windows-latest，contents read 权限、不发布、不运行打包/升级及真实模型，保留测试日志并在测试没有实际执行 1 项时失败。正式 Windows 主工作流现有默认 `cargo test --locked` 也会覆盖新增测试（合并后）。

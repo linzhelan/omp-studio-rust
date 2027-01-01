@@ -2,6 +2,7 @@ name: Windows ConPTY live smoke (development branch)
 on:
   push:
     branches: [phase6-windows-conpty]
+    paths-ignore: ['**.md', 'docs/**']
 permissions:
   contents: read
 concurrency:
