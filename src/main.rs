@@ -390,6 +390,8 @@ impl Studio {
                         this.keep_draft(cx);
                     } else if id == "attached" {
                         this.schedule_reference_search(cx);
+                    } else if id == "model_search" {
+                        this.settings_panel.reset_model_page();
                     }
                     cx.notify();
                 }
@@ -888,8 +890,9 @@ impl Studio {
                 }
             }
             Settings
-                if self.settings_panel.needs_refresh()
-                    || !self.settings_panel.project_matches(&self.project) =>
+                if self.settings_panel.section_needs_inventory()
+                    && (self.settings_panel.needs_refresh()
+                        || !self.settings_panel.project_matches(&self.project)) =>
             {
                 self.refresh_settings()
             }

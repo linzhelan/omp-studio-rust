@@ -209,6 +209,12 @@ impl Drop for ActiveProbe {
     }
 }
 impl Panel {
+    pub fn section_needs_inventory(&self) -> bool {
+        self.section.needs_inventory()
+    }
+    pub fn reset_model_page(&mut self) {
+        self.model_page = 0;
+    }
     pub fn needs_refresh(&self) -> bool {
         !self.attempted && !self.busy
     }
@@ -241,7 +247,9 @@ fn action(
         || label.contains("退出登录")
         || label.contains("退出指定账号");
     let fg = if destructive { RED } else { BLUE };
-    click(cx, id, f)
+    row()
+        .id(SharedString::from(id.into()))
+        .cursor_pointer()
         .border_1()
         .border_color(rgb(LINE))
         .rounded(px(8.))
@@ -256,6 +264,14 @@ fn action(
                 .text_color(rgb(fg))
         })
         .child(label)
+        .on_click(cx.listener(move |s, _, w, cx| {
+            s.status.clear();
+            let result = f(s, w, cx);
+            s.report(result);
+            s.dirty = true;
+            s.usage_stale = true;
+            cx.notify();
+        }))
 }
 fn choice(
     cx: &C,
@@ -437,13 +453,17 @@ impl Studio {
                 }
                 match result {
                     Ok(inv) => {
-                        let message = if inv.online_catalog {
-                            "已完成明确触发的 OMP 目录查询"
-                        } else {
-                            "已读取本地 OMP 配置（在线目录需明确查询）"
-                        };
+                        let queried = inv.online_catalog;
                         s.settings_panel.inventory = Some(inv);
-                        s.info(message);
+                        // Offline inventory status is visible within settings. Avoid
+                        // shifting every navigation row when the background read completes.
+                        if queried {
+                            s.info("已完成明确触发的 OMP 目录查询");
+                        } else if s.page != Settings {
+                            s.info("已读取本地 OMP 配置（在线目录需明确查询）");
+                        } else if !s.error {
+                            s.status.clear();
+                        }
                     }
                     Err(err) => {
                         s.settings_panel.inventory = None;
@@ -1598,8 +1618,9 @@ impl Studio {
             .when(self.settings_panel.inventory.is_some(),|d|d.child(hint(format!("本地 OMP 配置目录：{}",self.settings_panel.inventory.as_ref().unwrap().agent.display()))))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(settings_row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
+                ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
-                s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
+                s.store.runtime=s.val("runtime",cx).trim().into();s.dirty=true;s.save();s.detect();
                 s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
@@ -1760,11 +1781,13 @@ impl Studio {
                             format!("fav-{key}"),
                             if favorite { "已收藏" } else { "收藏" },
                             move |s, _, _| {
+                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                                 if s.store.model_favorites.contains(&k) {
                                     s.store.model_favorites.retain(|v| v != &k);
                                 } else {
                                     s.store.model_favorites.push(k.clone());
                                 }
+                                s.dirty = true;
                                 s.save();
                                 Ok(())
                             },
@@ -1789,8 +1812,10 @@ impl Studio {
                             format!("default-{key}"),
                             if current { "默认" } else { "设为默认" },
                             move |s, w, cx| {
+                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                                 s.store.model = set_key.clone();
                                 s.set("model", set_key.clone(), w, cx);
+                                s.dirty = true;
                                 s.save();
                                 Ok(())
                             },
@@ -2733,7 +2758,7 @@ impl Studio {
                 "settings-nav-{}",
                 section.scroll_id()
             )))
-            .h(px(if compact { 32. } else { 36. }))
+            .h(px(32.))
             .px_2()
             .gap_2()
             .rounded(px(8.))
@@ -2759,6 +2784,9 @@ impl Studio {
             .child(section.label())
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.settings_panel.section = section;
+                if !s.error {
+                    s.status.clear();
+                }
                 if section.needs_inventory()
                     && !s.settings_panel.project_matches(&s.project)
                     && !s.settings_panel.busy
@@ -2791,7 +2819,7 @@ impl Studio {
         } else {
             let mut list = scroll_list("settings-nav-scroll").gap_1();
             for (label, sections) in Section::GROUPS {
-                list = list.child(hint(*label).px_2().pt_3().pb_1());
+                list = list.child(hint(*label).px_2().pt_2().pb_1());
                 for section in *sections {
                     list = list.child(self.settings_nav(*section, false, cx));
                 }
@@ -2848,7 +2876,25 @@ impl Studio {
                     .child(title(section.label()).text_size(px(22.)))
                     .child(hint(section.description())),
             )
-            .when(state.busy, |d| d.child(pill("后台处理中")));
+            .when(section.needs_inventory() && state.busy, |d| {
+                d.child(pill("后台处理中"))
+            })
+            .when(
+                section.needs_inventory()
+                    && !state.busy
+                    && state.inventory.as_ref().is_some_and(|i| {
+                        i.project == self.project && i.runtime == self.store.runtime
+                    }),
+                |d| {
+                    d.child(pill(
+                        if state.inventory.as_ref().is_some_and(|i| i.online_catalog) {
+                            "目录已查询"
+                        } else {
+                            "本地配置已读取"
+                        },
+                    ))
+                },
+            );
         let mut content = scroll_list(section.scroll_id()).gap_3();
         if !self.save_enabled {
             content=content.child(note("工作台本地数据为只读，无法持久化工作台偏好。OMP 原生配置操作仍需通过各页的独立检查。",RED));
