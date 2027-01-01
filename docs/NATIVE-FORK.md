@@ -41,4 +41,21 @@
 - 只在完整验证后注册新 Studio 会话，将原问题纯文本放入它的独立输入草稿。原会话和原先草稿、快照、历史用量独立保留，新分支初始新增用量为 0。请从会话列表打开新分支，编辑后或原样按发送获取新回答；这一步才按正常会话方式调用模型，受工具权限、快照与用量计数保护，可能计费。
 - 图片、非文本块、空白、过大或不完整节点不可选此操作，仍可保留原生节点。RPC 返回的 editorText 不包括原生编辑器的图片数据，工作台不伪造附件恢复；请在编辑发送前检查文本引用和自行添加所需附件。原附件保留在原生来源，未发送附件不允许无提示丢弃。复杂 prelude 回退不等于直接父节点时拒绝注册；如果 OMP 已创建原生子文件而验证失败，请查原生历史，不自动重试。分支只是对话上下文，不回滚项目工作树。
 
-**实测（Linux，官方 v19.9.2，确定性 localhost 模型）：** Rust `rpc::native_fork::tests::official_omp_edit_branch_loopback` 通过，来源三轮消息中选第二个用户问题、创建并回退独立子会话、得到确切草稿，原 journal 字节不变、原会话草稿及用量不变；新 UUID 独立恢复，明确发送一个本地修改请求后，模型 fixture 断言早期上下文存在、旧问题与后续问题均不在发送历史中、替换请求恰好一次，实际返回验证回复。纯文本、取消、错误哈希、错误 leaf、首节点 null、图片拒绝的单元测试通过。此提交的完整 GPUI 点击和 Windows 实机仍待集成验证；没有调用真实商业模型或使用真实账户凭据。
+**实测（Linux，官方 v19.9.2，确定性 localhost 模型）：** Rust `rpc::native_fork::tests::official_omp_edit_branch_loopback` 通过，来源三轮消息中选第二个用户问题、创建并回退独立子会话、得到确切草稿，原 journal 字节不变、原会话草稿及用量不变；新 UUID 独立恢复，明确发送一个本地修改请求后，模型 fixture 断言早期上下文存在、旧问题与后续问题均不在发送历史中、替换请求恰好一次，实际返回验证回复。纯文本、取消、错误哈希、错误 leaf、首节点 null、图片拒绝的单元测试通过。Windows 实机仍待集成验证；没有调用真实商业模型或使用真实账户凭据。
+
+### 第六轮实际 GPUI 端到端验收（Linux）
+
+使用独立 Xvfb 1280×900 桌面、无真实账户凭据的临时 Studio/OMP profile，并使用经 SHA-256 校验的官方 OMP v19.9.2。测试构建 `56a9049069815dee3c7d22849c09b88c6ce60290c475f0530677f31a0edf30ea`，确定性 localhost 模型，HTTP 代理关闭外部访问；以下是软件实际截图。
+
+1. 源原生会话有三轮消息（45 Token），Studio 草稿为 `Keep original source draft`。在第二轮用户消息点击「分支修改 / 重答」，连接 OMP、读取原生历史、选择确切节点 `81ba6ef2`（原问题 `PHASE6_EDIT_TARGET`，早于最后一轮），在确认卡明确点击「确认新分支修改 / 重答」。
+2. 提示原生修改分支已确认，打开新 UUID `01a2d399-814f-757c-b30c-e6f4218878dd`，真实输入框预填原问题，0 Token。发送前 localhost 模型 POST 计数始终为原先三次播种请求，确认没有自动请求模型。
+3. 将纯文本草稿改为 `PHASE6_EDITED_REQUEST`，明确点击发送。仅增加一个 localhost 模型请求；fixture 当且仅当早期前缀存在、被替换问题与之后的问题均不在用户历史、修改后请求恰好一次时返回 `Edit prefix verified.`。GPUI 实际显示该回复及独立新增 15 Token。原始 native journal SHA-256 与分支前完全一致，回到来源会话可见旧问题、后续问题、原草稿和原 45 Token；未触及真实商业模型。
+4. 真实截图暴露一个小问题：长标题在窄侧栏相同前缀难以区分。后续独立 UI 修正将「修改 / 重答」前置到新分支标题；截图对应修正前测试构建。
+
+![真实节点确认](screenshots/phase6-message-edit-confirm.png)
+
+![新分支草稿及零新增用量](screenshots/phase6-message-edit-draft.png)
+
+![修改的模型请求及验证回复](screenshots/phase6-message-edit-answer.png)
+
+![原会话与草稿保持不变](screenshots/phase6-message-edit-source.png)

@@ -207,3 +207,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 第六轮 P0 原生问题修改 / 重答：支持选择真实用户消息节点，严格原生 fork 后仅在新会话 navigate_tree（不摘要），核验独立 UUID、问题文本与父叶节点，预填独立草稿并等待用户主动发送；普通重发明确只能追加。仅完整纯文本，图片/复杂前置节点安全拒绝。实际官方 OMP 确定性本地模型验证修改分支只发送正确前缀+新问题一次，原历史与用量隔离；完整 GPUI 与 Windows 验收待集成。详见 [NATIVE-FORK.md](NATIVE-FORK.md)。
 
 - 第六轮普通目录无需 Git：实际独立进程 PATH 无 Git，生产快照、+2/-2 Diff、恢复及备份通过，损坏/嵌套/可疑裸库安全拒绝；15 项快照测试通过。所有快照使用有界 Rust diff。完整 GUI 与 Windows 待验收，详见 [PLAIN-NO-GIT.md](PLAIN-NO-GIT.md)。
+
+- 第六轮修改问题 / 重答的实际 Linux GPUI 端到端验收通过：历史消息入口、原生节点确认、真实独立分支预填、模型请求计数不变，主动发送后只增加一次本地模型请求并验证前缀/被替换节点排除，源 native journal 字节、草稿及45 Token 保留，子新增15 Token。Windows 实机尚待测；[截图与证据](NATIVE-FORK.md#第六轮实际-gpui-端到端验收linux)。
