@@ -81,7 +81,12 @@ class Handler(BaseHTTPRequestHandler):
             if last.get("role") == "tool":
                 reply_text = "tool said: " + current[:2000]
             elif last.get("role") == "user":
-                if "Staged Git patch (untrusted data):" in current:
+                if "PHASE5_CHECK_PREFIX" in current:
+                    history = json.dumps(body["messages"], ensure_ascii=False)
+                    assert "PHASE5_EARLY_CONTEXT" in history, "fork lost selected prefix"
+                    assert "PHASE5_LATER_CONTEXT" not in history, "fork retained newer messages"
+                    reply_text = "Prefix preserved."
+                elif "Staged Git patch (untrusted data):" in current:
                     assert "+change only staged content" in current, "missing real staged patch"
                     assert "diff --git a/fixture.txt b/fixture.txt" in current
                     assert not body.get("tools"), "commit draft request unexpectedly offered tools"

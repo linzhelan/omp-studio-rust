@@ -3,6 +3,9 @@
 #[cfg(test)]
 #[path = "rpc/agent_smoke.rs"]
 mod agent_smoke;
+#[path = "rpc/native_entries.rs"]
+mod native_entries;
+pub use native_entries::{EntryPage, EntrySelection};
 #[path = "rpc/native_fork.rs"]
 mod native_fork;
 #[path = "rpc/workers.rs"]
@@ -314,7 +317,7 @@ impl Agent {
         let expected_native_file = if let Some(origin) = &s.fork_origin {
             let (file, header) =
                 native_fork::journal_header(&origin.native_file, &s.id, &s.project)?;
-            native_fork::verify_parent(&header, &origin.parent_id)?;
+            native_fork::verify_origin(&header, origin)?;
             if let Some(binding) = &s.native_session_file {
                 ensure!(
                     binding.canonicalize().ok().as_ref() == Some(&file),

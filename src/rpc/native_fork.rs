@@ -1,4 +1,4 @@
-//! Authoritative whole-conversation fork over the EXISTING idle RPC process.
+//! Authoritative whole-conversation and selected-entry fork over the EXISTING idle RPC process.
 //! Normal RPC identity restrictions remain in force outside this one transition.
 use super::*;
 use std::{
@@ -16,6 +16,9 @@ pub struct VerifiedFork {
     pub inherited_cost: f64,
     pub model: String,
     pub thinking: String,
+    pub entry_id: Option<String>,
+    /// Exact native parentSession path for an entry fork; whole forks use UUID.
+    pub parent_reference: Option<String>,
 }
 
 fn standard_uuid(id: &str) -> bool {
@@ -111,6 +114,36 @@ pub(super) fn verify_parent(header: &V, parent: &str) -> Result<()> {
     Ok(())
 }
 
+fn verify_entry_parent(header: &V, source: &Path) -> Result<String> {
+    let parent = header["parentSession"]
+        .as_str()
+        .context("原生节点分支缺少来源文件")?;
+    ensure!(
+        header["forkTrigger"] == "fork"
+            && Path::new(parent).is_absolute()
+            && Path::new(parent).canonicalize().ok().as_deref() == Some(source),
+        "原生节点分支来源文件不匹配"
+    );
+    Ok(parent.to_owned())
+}
+
+pub(super) fn verify_origin(header: &V, origin: &crate::data::ForkOrigin) -> Result<()> {
+    match (&origin.entry_id, &origin.parent_reference) {
+        (None, None) => verify_parent(header, &origin.parent_id),
+        (Some(entry), Some(parent)) => {
+            ensure!(
+                native_entries::valid_entry_id(entry)
+                    && Path::new(parent).is_absolute()
+                    && header["parentSession"] == *parent
+                    && header["forkTrigger"] == "fork",
+                "原生节点分支的持久化来源不匹配"
+            );
+            Ok(())
+        }
+        _ => bail!("原生分支来源记录不完整"),
+    }
+}
+
 impl Agent {
     pub fn ensure_fork_ready(&self, id: &str) -> Result<()> {
         ensure!(
@@ -146,17 +179,30 @@ impl Agent {
     /// The GUI transfers exclusive ownership of this Agent before invoking
     /// this method. No general send() permits session transitions; no polling
     /// events from the new identity are ever applied to the original Session.
-    pub fn fork_native(mut self, parent: &str, project: &Path) -> Result<VerifiedFork> {
-        let result = self.fork_native_inner(parent, project);
+    pub fn fork_native(self, parent: &str, project: &Path) -> Result<VerifiedFork> {
+        self.fork_native_at(parent, project, None)
+    }
+
+    pub fn fork_native_at(
+        mut self,
+        parent: &str,
+        project: &Path,
+        selection: Option<&native_entries::EntrySelection>,
+    ) -> Result<VerifiedFork> {
+        let result = self.fork_native_inner(parent, project, selection);
         // Explicitly close/reap the old process (which now owns the native
         // child on success) before making either UUID eligible to reconnect.
         drop(self);
         result
     }
 
-    fn fork_native_inner(&mut self, parent: &str, project: &Path) -> Result<VerifiedFork> {
+    fn fork_preflight(
+        &mut self,
+        parent: &str,
+        project: &Path,
+        started: Instant,
+    ) -> Result<PathBuf> {
         self.ensure_fork_ready(parent)?;
-        let started = Instant::now();
         let old_state = self.fork_request("get_state", started)?;
         idle_state(&old_state)?;
         ensure!(
@@ -175,14 +221,93 @@ impl Agent {
                 == Some(&old_path),
             "原生会话文件已改变；未发起分支"
         );
-        let before = self.fork_request("get_session_stats", started)?;
-        let (old_tokens, old_cost) = usage(&before, parent, &old_path)?;
+        Ok(old_path)
+    }
+
+    fn read_entries_raw(
+        &mut self,
+        before: Option<&str>,
+        leaf: Option<&str>,
+        started: Instant,
+    ) -> Result<native_entries::RawPage> {
+        let mut request = json!({"type":"get_entries","limit":native_entries::ENTRY_PAGE_LIMIT});
+        if let Some(cursor) = before {
+            ensure!(native_entries::valid_entry_id(cursor), "原生分页游标无效");
+            request["before"] = json!(cursor);
+        }
+        let data = self.fork_frame(request, started)?;
+        native_entries::raw_page(data, before, leaf)
+    }
+
+    /// Use the same idle Agent and native RPC, not local Studio messages or
+    /// the entire persisted journal. The caller exclusively borrows it for
+    /// this bounded read and must drop it if a response becomes uncertain.
+    pub fn native_entry_page(
+        &mut self,
+        parent: &str,
+        project: &Path,
+        before: Option<&str>,
+        leaf: Option<&str>,
+    ) -> Result<native_entries::EntryPage> {
+        let started = Instant::now();
+        let source = self.fork_preflight(parent, project, started)?;
+        let raw = self.read_entries_raw(before, leaf, started)?;
+        // A fresh identity/idle check also detects a transition outside Studio.
+        self.verify_source_state(parent, &source, started)?;
+        native_entries::picker_page(raw, before)
+    }
+
+    fn verify_source_state(&mut self, parent: &str, source: &Path, started: Instant) -> Result<()> {
+        let state = self.fork_request("get_state", started)?;
+        idle_state(&state)?;
+        ensure!(
+            state["sessionId"] == parent
+                && state["sessionFile"]
+                    .as_str()
+                    .and_then(|p| Path::new(p).canonicalize().ok())
+                    .as_deref()
+                    == Some(source),
+            "读取原生历史期间会话发生变化"
+        );
+        Ok(())
+    }
+
+    fn fork_native_inner(
+        &mut self,
+        parent: &str,
+        project: &Path,
+        selection: Option<&native_entries::EntrySelection>,
+    ) -> Result<VerifiedFork> {
+        let started = Instant::now();
+        let old_path = self.fork_preflight(parent, project, started)?;
+        let previous_usage = if selection.is_none() {
+            Some(usage(
+                &self.fork_request("get_session_stats", started)?,
+                parent,
+                &old_path,
+            )?)
+        } else {
+            None
+        };
+        if let Some(selected) = selection {
+            let page = self.read_entries_raw(
+                selected.before.as_deref(),
+                Some(&selected.leaf_id),
+                started,
+            )?;
+            native_entries::verify_selection(&page, selected)?;
+        }
+        self.verify_source_state(parent, &old_path, started)?;
 
         // The official v19.9.2 RPC handler passes requireIdle=true into fork(),
         // flushes the original journal, then writes a new persisted session.
         // A missing entryId explicitly means the entire native conversation.
         let transition = (|| -> Result<VerifiedFork> {
-            let result = self.fork_request("fork", started)?;
+            let result = if let Some(selected) = selection {
+                self.fork_frame(json!({"type":"fork","entryId":selected.choice.id}), started)?
+            } else {
+                self.fork_request("fork", started)?
+            };
             ensure!(result["cancelled"] == false, "OMP 拒绝或取消了分支");
             let state = self.fork_request("get_state", started)?;
             idle_state(&state)?;
@@ -198,15 +323,26 @@ impl Agent {
                 native_file != old_path && native_file.parent() == old_path.parent(),
                 "原生分支文件位置异常"
             );
-            verify_parent(&header, parent)?;
+            let parent_reference = if let Some(selected) = selection {
+                let reference = verify_entry_parent(&header, &old_path)?;
+                native_entries::verify_child_context(selected, |before, leaf| {
+                    self.read_entries_raw(before, leaf, started)
+                })?;
+                Some(reference)
+            } else {
+                verify_parent(&header, parent)?;
+                None
+            };
             // The original must still exist under the same identity.
             journal_header(&old_path, parent, project)?;
             let stats = self.fork_request("get_session_stats", started)?;
             let (inherited_tokens, inherited_cost) = usage(&stats, id, &native_file)?;
-            ensure!(
-                inherited_tokens == old_tokens && (inherited_cost - old_cost).abs() <= 1e-8,
-                "分支用量与原始完整会话不一致"
-            );
+            if let Some((old_tokens, old_cost)) = previous_usage {
+                ensure!(
+                    inherited_tokens == old_tokens && (inherited_cost - old_cost).abs() <= 1e-8,
+                    "分支用量与原始完整会话不一致"
+                );
+            }
             Ok(VerifiedFork {
                 id: id.to_owned(),
                 native_file,
@@ -219,20 +355,26 @@ impl Agent {
                     .or_else(|| state["thinkingLevel"].as_str())
                     .unwrap_or_default()
                     .to_owned(),
+                entry_id: selection.map(|selected| selected.choice.id.clone()),
+                parent_reference,
             })
         })();
         transition.context("原生分支未能完整确认。OMP 可能已经创建文件；原会话保留，不会自动重试或创建 Studio 分支。请在原生历史中核对")
     }
 
     fn fork_request(&mut self, command: &str, started: Instant) -> Result<V> {
+        self.fork_frame(json!({"type":command}), started)
+    }
+
+    fn fork_frame(&mut self, mut request: V, started: Instant) -> Result<V> {
         ensure!(started.elapsed() < Duration::from_secs(45), "原生分支超时");
-        let mut request = json!({"type":command});
+        let command = string(&request["type"]).to_owned();
         let id = self.id(&mut request)?;
         self.write(&request)?;
         loop {
             ensure!(started.elapsed() < Duration::from_secs(45), "原生分支超时");
             match self.rx.recv_timeout(Duration::from_millis(40)) {
-                Ok(Incoming::Frame(frame)) => {
+                Ok(Incoming::Frame(mut frame)) => {
                     match string(&frame["type"]) {
                         "agent_start"
                         | "agent_end"
@@ -266,7 +408,7 @@ impl Agent {
                                 "原生分支响应不匹配"
                             );
                             ensure!(frame["success"] == true, "OMP 原生命令未成功");
-                            return Ok(frame["data"].clone());
+                            return Ok(frame["data"].take());
                         }
                         _ => {}
                     }
@@ -406,5 +548,113 @@ mod tests {
         wait_idle(&mut branch_agent, &mut branch);
         assert!(branch.tokens > 0);
         assert_eq!(fs::read(&source_path).unwrap(), reopened);
+    }
+    #[test]
+    #[ignore = "requires verified official OMP and isolated loopback profile"]
+    fn official_omp_entry_fork_loopback() {
+        let runtime = std::env::var("OMP_STUDIO_LOCAL_TEST_RUNTIME").unwrap();
+        assert!(std::env::var_os("PI_CODING_AGENT_DIR").is_some());
+        let root = tempfile::tempdir().unwrap();
+        let mut old = Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: root.path().canonicalize().unwrap(),
+            model: "studio/test".into(),
+            thinking: "off".into(),
+            readonly: true,
+            ..Default::default()
+        };
+        let mut agent = Agent::start(&runtime, &old).unwrap();
+        wait_idle(&mut agent, &mut old);
+        agent
+            .send(json!({"type":"prompt","message":"PHASE5_EARLY_CONTEXT"}))
+            .unwrap();
+        wait_idle(&mut agent, &mut old);
+        let path = PathBuf::from(&agent.state.session_file);
+        let first = fs::read(&path).unwrap();
+        let entries = |bytes: &[u8]| -> Vec<V> {
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<V>(line).ok())
+                .filter(|entry| entry["type"] == "message")
+                .collect()
+        };
+        let target = entries(&first)
+            .into_iter()
+            .find(|e| e["message"]["role"] == "assistant")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let first_tokens = old.tokens;
+        assert!(first_tokens > 0);
+        for number in 0..13 {
+            agent
+                .send(json!({"type":"prompt","message":format!("PHASE5_LATER_CONTEXT_{number}")}))
+                .unwrap();
+            wait_idle(&mut agent, &mut old);
+        }
+        let original = fs::read(&path).unwrap();
+        assert!(old.tokens > first_tokens);
+        let mut before: Option<String> = None;
+        let mut leaf: Option<String> = None;
+        let mut count = 0;
+        let selection = loop {
+            let page = agent
+                .native_entry_page(&old.id, &old.project, before.as_deref(), leaf.as_deref())
+                .unwrap();
+            count += 1;
+            if let Ok(selected) = page.selection(&target) {
+                break selected;
+            }
+            leaf = Some(page.leaf_id);
+            before = page.next_before;
+            assert!(before.is_some(), "native target not found");
+        };
+        assert!(count > 1, "exercise actual before cursor pagination");
+        let fork = agent
+            .fork_native_at(&old.id, &old.project, Some(&selection))
+            .unwrap();
+        assert_eq!(fork.entry_id.as_deref(), Some(target.as_str()));
+        assert_eq!(fork.inherited_tokens, first_tokens);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let child_messages = entries(&fs::read(&fork.native_file).unwrap());
+        // OMP's partial-fork journal rewrite can add native metadata such
+        // as errorId:0. Identity and visible transcript must be unchanged;
+        // the actual fork verifier compares normalized RPC message digests.
+        let transcript = |messages: Vec<V>| -> Vec<V> {
+            messages
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "id":entry["id"],"parentId":entry["parentId"],
+                        "role":entry["message"]["role"],"content":entry["message"]["content"]
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(transcript(child_messages), transcript(entries(&first)));
+        old.native_session_file = Some(fork.source_file.clone());
+        let mut branch = crate::native_fork::branch_session(&old, fork);
+        assert_eq!(branch.tokens, 0);
+        let mut source_agent = Agent::start(&runtime, &old).unwrap();
+        wait_idle(&mut source_agent, &mut old);
+        drop(source_agent);
+        let reopened = fs::read(&path).unwrap();
+        assert_eq!(entries(&reopened), entries(&original));
+        let mut child_agent = Agent::start(&runtime, &branch).unwrap();
+        wait_idle(&mut child_agent, &mut branch);
+        assert_eq!(branch.tokens, 0);
+        child_agent
+            .send(json!({"type":"prompt","message":"PHASE5_CHECK_PREFIX"}))
+            .unwrap();
+        wait_idle(&mut child_agent, &mut branch);
+        assert!(
+            branch
+                .messages
+                .iter()
+                .any(|m| m.role == "OMP" && m.text.contains("Prefix preserved."))
+        );
+        assert!(branch.tokens > 0);
+        assert_eq!(fs::read(&path).unwrap(), reopened);
     }
 }

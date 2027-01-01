@@ -155,6 +155,11 @@ pub struct ForkOrigin {
     pub recorded_tokens: u64,
     #[serde(default)]
     pub recorded_cost: f64,
+    /// Node forks preserve the exact OMP source path (whole forks use UUID).
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    pub parent_reference: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize, Clone)]

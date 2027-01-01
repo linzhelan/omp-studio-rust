@@ -3,6 +3,7 @@
 mod chat;
 mod data;
 mod editor_find;
+mod entry_fork;
 mod file_tree;
 mod git_ai;
 mod media;
@@ -69,6 +70,7 @@ enum Page {
     Settings,
     Usage,
     Timeline,
+    NativeEntries,
 }
 use Page::*;
 type C<'a> = Context<'a, Studio>;
@@ -131,6 +133,7 @@ struct Studio {
     pending_snapshots: HashMap<usize, (String, u64)>,
     finishing_snapshots: HashMap<usize, (String, u64)>,
     forking_sessions: HashSet<usize>,
+    entry_picker: Option<entry_fork::Picker>,
     project_io: HashMap<PathBuf, (u64, &'static str)>,
     project_io_ticket: u64,
     files: Vec<PathBuf>,
@@ -269,6 +272,7 @@ impl Studio {
             pending_snapshots: HashMap::new(),
             finishing_snapshots: HashMap::new(),
             forking_sessions: HashSet::new(),
+            entry_picker: None,
             project_io: HashMap::new(),
             project_io_ticket: 0,
             files: vec![],
@@ -850,6 +854,7 @@ impl Studio {
         ensure!(p.is_dir(), "找不到项目文件夹");
         self.keep_draft(cx);
         self.project = p.canonicalize()?;
+        self.entry_picker = None;
         self.git_ai.reset();
         self.store.visit(self.project.clone());
         self.store.last_session = None;
@@ -965,6 +970,9 @@ impl Studio {
             }
             _ => {}
         }
+        if p != NativeEntries {
+            self.entry_picker = None;
+        }
         self.page = p;
         Ok(())
     }
@@ -990,6 +998,7 @@ impl Studio {
             self.visit(p, w, cx)?;
         }
         self.keep_draft(cx);
+        self.entry_picker = None;
         self.session = Some(i);
         self.store.last_session =
             (!self.store.sessions[i].archived).then(|| self.store.sessions[i].id.clone());

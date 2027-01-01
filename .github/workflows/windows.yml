@@ -63,6 +63,10 @@ jobs:
       - name: Verify ZIP contents and MSI install/uninstall
         shell: pwsh
         run: ./scripts/verify-windows-package.ps1
+      - name: Verify real upgrade from pinned previous preview
+        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
+        shell: pwsh
+        run: ./scripts/verify-windows-upgrade.ps1
       - name: Generate download checksums
         shell: pwsh
         run: |
