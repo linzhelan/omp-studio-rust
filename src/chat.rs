@@ -644,7 +644,7 @@ impl Studio {
                         .get(&i)
                         .map_or(&[], |a| a.state.commands.as_slice())
                 ),
-            "请通过工作台切换、迁移或清理会话；原生删除、分支及交接暂不支持"
+            "为保护原生会话，请通过工作台切换或清理上下文；完整分支和消息节点分支请使用会话菜单。原生删除及交接暂不支持"
         );
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
@@ -1744,7 +1744,7 @@ impl Studio {
                 "需要会话空闲、队列为空、没有定时任务或项目后台操作时才能修改上下文。",
             ));
         }
-        d.child(hint("压缩由 OMP 生成摘要，可能消耗模型额度；原始历史保留。分支操作会改变原生会话，目前不支持。"))
+        d.child(hint("压缩由 OMP 生成摘要，可能消耗模型额度；原始历史保留。完整分支和原生消息节点分支请使用会话菜单，经核验后以独立会话保留原历史。"))
     }
     pub fn chat(&mut self, w: &mut Window, cx: &mut C) -> Div {
         let Some(i) = self.session else { return col() };
