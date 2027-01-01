@@ -21,7 +21,7 @@ $local = [Environment]::GetFolderPath('LocalApplicationData')
 $install = Join-Path $local 'OMP Studio Rust'
 $data = Join-Path $local 'omp-studio-rust'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'OMP Studio Rust/OMP Studio Rust.lnk'
-$files = @('omp-studio.exe', 'omp.exe', 'LICENSE', 'LICENSE-OMP', 'README.md')
+$files = @('omp-studio.exe', 'omp.exe', 'LICENSE', 'LICENSE-OMP', 'LICENSE-SIMILAR', 'README.md')
 foreach ($file in $files) {
     if (Test-Path -LiteralPath (Join-Path $install $file)) { throw 'Previous installation already exists; refusing upgrade fixture.' }
 }

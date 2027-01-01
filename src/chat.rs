@@ -9,10 +9,11 @@ pub(crate) mod composer;
 mod references;
 pub mod transcript;
 use approval::{FieldKind, Form, FormOption};
-pub use attachments::Attachment;
 use attachments::{
-    ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, ATTACHMENT_COUNT, PROMPT_WIRE_LIMIT, payload_mode,
+    ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, ATTACHMENT_COUNT, MAX_INBOUND_FRAME, MAX_SOURCE_BYTES,
+    PROMPT_WIRE_LIMIT, Source, payload_mode,
 };
+pub use attachments::{Attachment, ReferenceOffer};
 use transcript::{Pager, Position};
 
 #[derive(Default)]
@@ -646,14 +647,36 @@ impl Studio {
                 ),
             "为保护原生会话，请通过工作台切换或清理上下文；完整分支和消息节点分支请使用会话菜单。原生删除及交接暂不支持"
         );
+        if include_files {
+            self.ensure_attachment_decisions(i)?;
+        }
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
         } else {
             vec![]
         };
+        if !paths.is_empty() {
+            // Wait for the negotiated inbound cap and selected model metadata
+            // before accepting a potentially large attachment-bearing prompt.
+            let agent = self.agent(i)?;
+            ensure!(
+                agent.state.ready,
+                "已请求连接 OMP；请等待连接后再次发送，附件和草稿均保留"
+            );
+            ensure!(
+                !paths.iter().any(|f| f.mime_type().is_some())
+                    || agent.image_input_capability() != Some(false),
+                "当前模型明确不支持原生图片，请选择支持图像输入的模型，或移除图片"
+            );
+        }
         let running = self.agents.get(&i).is_some_and(|a| a.state.busy);
         let steering = running && self.chat_mode.get(&i).copied().unwrap_or(false);
-        let v = payload_mode(&text, &paths, if steering { "steer" } else { "followUp" })?;
+        let v = payload_mode(
+            &text,
+            &paths,
+            if steering { "steer" } else { "followUp" },
+            self.attachment_frame_limit(i),
+        )?;
         references::validate_prompt_mentions(&project, string(&v["message"]))?;
         // Copy only the exact in-band image blocks that will go in this RPC prompt.
         // Persist them only after the corresponding dispatch succeeds.
@@ -718,7 +741,10 @@ impl Studio {
                         {
                             references::validate_prompt_mentions(&project, string(&v["message"]))
                                 .and_then(|_| s.agent(i))
-                                .and_then(|a| a.send(v))
+                                .and_then(|a| {
+                                    ensure!(v["images"].as_array().is_none_or(Vec::is_empty)||a.image_input_capability()!=Some(false),"模型已切换为不支持图像输入的模型");
+                                    a.send(v)
+                                })
                         } else {
                             Err(anyhow::anyhow!("会话已改变或任务正在运行，请检查后重试"))
                         };
@@ -807,6 +833,7 @@ impl Studio {
                 .is_some_and(|s| !s.deleted && !s.archived),
             "会话已经关闭"
         );
+        self.ensure_attachment_decisions(i)?;
         let msg = self.val("prompt", cx).trim().to_string();
         ensure!(
             !msg.is_empty() || self.attachments.get(&i).is_some_and(|a| !a.is_empty()),
@@ -876,6 +903,25 @@ impl Studio {
         })
         .detach();
     }
+    fn attachment_frame_limit(&self, i: usize) -> usize {
+        self.agents
+            .get(&i)
+            .map_or(MAX_INBOUND_FRAME, Agent::inbound_frame_limit)
+    }
+    fn ensure_attachment_decisions(&self, i: usize) -> Result<()> {
+        ensure!(
+            self.attachment_import != Some(i),
+            "正在后台准备附件，请稍候；草稿保留"
+        );
+        ensure!(
+            self.attachment_compression
+                .get(&i)
+                .is_none_or(Vec::is_empty)
+                && self.attachment_references.get(&i).is_none_or(Vec::is_empty),
+            "请先确认或移除待处理的附件建议；草稿保留"
+        );
+        Ok(())
+    }
     fn can_edit_attachments(&self, i: usize) -> Result<()> {
         ensure!(self.save_enabled, "历史记录目前只读");
         let session = self
@@ -888,59 +934,198 @@ impl Studio {
             !self.project_io_busy(&session.project),
             "项目正在准备或发送任务，请稍候"
         );
+        ensure!(
+            self.attachment_import != Some(i),
+            "正在后台准备附件，请稍候"
+        );
         Ok(())
     }
-    fn set_attachments(&mut self, i: usize, next: Vec<Attachment>) -> Result<()> {
+    fn check_attachment_memory(
+        &self,
+        i: usize,
+        next: &[Attachment],
+        offers: &[Attachment],
+        reference_count: usize,
+    ) -> Result<()> {
         let others = self
             .attachments
             .iter()
             .filter(|(key, _)| **key != i)
-            .flat_map(|(_, files)| files);
-        let count = others.clone().count() + next.len();
+            .flat_map(|(_, files)| files)
+            .chain(
+                self.attachment_compression
+                    .iter()
+                    .filter(|(key, _)| **key != i)
+                    .flat_map(|(_, files)| files),
+            );
+        let other_refs = self
+            .attachment_references
+            .iter()
+            .filter(|(key, _)| **key != i)
+            .map(|(_, refs)| refs.len())
+            .sum::<usize>();
+        let count =
+            others.clone().count() + next.len() + offers.len() + other_refs + reference_count;
         let size = others
             .chain(next.iter())
+            .chain(offers)
             .map(Attachment::memory)
             .sum::<usize>();
         ensure!(
             count <= ALL_DRAFT_ITEMS && size <= ALL_DRAFT_BYTES,
-            "待发送附件的总内存已满，请先发送或移除其他会话的附件"
+            "待发送附件和压缩建议的总内存已满，请先处理其他会话"
         );
-        payload_mode("", &next, "followUp")?;
+        ensure!(
+            attachments::frame_usage("", next, "followUp") <= self.attachment_frame_limit(i),
+            "附件已超过协商的 OMP 单帧上限，请拆分"
+        );
+        Ok(())
+    }
+    fn set_attachments(&mut self, i: usize, next: Vec<Attachment>) -> Result<()> {
+        self.check_attachment_memory(
+            i,
+            &next,
+            self.attachment_compression
+                .get(&i)
+                .map_or(&[], Vec::as_slice),
+            self.attachment_references.get(&i).map_or(0, Vec::len),
+        )?;
         self.attachments.insert(i, next);
         Ok(())
     }
-    pub fn add_attachments(&mut self, i: usize, paths: Vec<PathBuf>) -> Result<()> {
+    fn start_attachment_import(&mut self, i: usize, sources: Vec<Source>) -> Result<()> {
         self.can_edit_attachments(i)?;
+        self.ensure_attachment_decisions(i)?;
         ensure!(
-            paths.len() <= ATTACHMENT_COUNT,
+            self.attachment_import.is_none(),
+            "另一个附件正在后台准备，请稍候"
+        );
+        ensure!(
+            !sources.is_empty() && sources.len() <= ATTACHMENT_COUNT,
             "一次最多添加 {ATTACHMENT_COUNT} 个附件"
         );
-        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
-        for path in paths {
-            let item = Attachment::file(&path, attachments::remaining(&next))?;
-            attachments::push(&mut next, item)?;
-        }
-        self.set_attachments(i, next)
+        let session = &self.store.sessions[i];
+        let sid = session.id.clone();
+        let project = session.project.clone();
+        let draft = session.draft.clone();
+        let existing = self.attachments.get(&i).cloned().unwrap_or_default();
+        let limit = self.attachment_frame_limit(i);
+        self.attachment_import = Some(i);
+        self.job(
+            move||{
+                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                    let mut batch=attachments::prepare_batch(sources,existing,&draft,limit);
+                    let refs=std::mem::take(&mut batch.references);
+                    for mut offer in refs{
+                        match references::project_reference(&project,&offer.path){
+                            Ok(reference) if !reference.directory=>{
+                                offer.path=reference.relative;
+                                if !batch.references.iter().any(|r|r.path==offer.path){batch.references.push(offer);}
+                            },
+                            _=>batch.errors.push("大文件无法内嵌；只能引用经过安全检查的项目内文件，外部文件请拆分或手动压缩".into()),
+                        }
+                    }
+                    batch
+                })).map_err(|_|anyhow::anyhow!("附件后台处理异常终止"));
+                Ok(result)
+            },
+            move|s,result|{
+                s.attachment_import=None;
+                if !s.store.sessions.get(i).is_some_and(|session|session.id==sid&&!session.deleted&&!session.archived){return;}
+                match result.and_then(|batch|{
+                    s.can_edit_attachments(i)?;
+                    s.check_attachment_memory(i,&batch.files,&batch.compression,batch.references.len())?;
+                    s.attachments.insert(i,batch.files);
+                    s.attachment_compression.insert(i,batch.compression);
+                    s.attachment_references.insert(i,batch.references);
+                    if batch.errors.is_empty(){s.info("附件准备完成；压缩图或路径引用须明确确认，未发送任何内容");}
+                    else{s.report(Err(anyhow::anyhow!("{}",batch.errors.join("；"))));}
+                    Ok(())
+                }){
+                    Ok(())=>{},
+                    Err(e)=>s.report(Err(e)),
+                }
+            },
+        );
+        Ok(())
+    }
+    pub fn add_attachments(&mut self, i: usize, paths: Vec<PathBuf>) -> Result<()> {
+        self.start_attachment_import(i, paths.into_iter().map(Source::File).collect())
     }
     fn paste_attachment(&mut self, i: usize, item: ClipboardItem) -> Result<()> {
-        self.can_edit_attachments(i)?;
-        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
-        let mut found = false;
+        let mut sources = Vec::new();
+        let mut bytes = 0usize;
         for entry in item.into_entries() {
             if let ClipboardEntry::Image(image) = entry {
-                found = true;
-                let file = Attachment::clipboard(image, attachments::remaining(&next))?;
-                attachments::push(&mut next, file)?;
+                bytes = bytes.saturating_add(image.bytes.len());
+                ensure!(
+                    bytes <= MAX_SOURCE_BYTES,
+                    "剪贴板原始图片合计大于12MB，请逐个选择文件"
+                );
+                sources.push(Source::Clipboard(image));
             }
         }
-        ensure!(found, "剪贴板没有可用图片；请先复制图片");
-        self.set_attachments(i, next)
+        ensure!(!sources.is_empty(), "剪贴板没有可用图片；请先复制图片");
+        self.start_attachment_import(i, sources)
+    }
+    fn accept_attachment_compression(&mut self, i: usize, id: &str) -> Result<()> {
+        self.can_edit_attachments(i)?;
+        let proposals = self
+            .attachment_compression
+            .get_mut(&i)
+            .context("压缩建议已取消")?;
+        let pos = proposals
+            .iter()
+            .position(|a| a.id == id)
+            .context("压缩建议已取消")?;
+        let prepared = proposals.remove(pos);
+        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
+        let result = attachments::push(&mut next, prepared.clone(), self.attachment_frame_limit(i))
+            .and_then(|_| self.set_attachments(i, next));
+        if result.is_err() {
+            self.attachment_compression
+                .entry(i)
+                .or_default()
+                .insert(pos, prepared);
+        }
+        result
+    }
+    fn dismiss_attachment_compression(&mut self, i: usize, id: &str) -> Result<()> {
+        self.can_edit_attachments(i)?;
+        if let Some(proposals) = self.attachment_compression.get_mut(&i) {
+            proposals.retain(|p| p.id != id);
+        }
+        Ok(())
+    }
+    fn dismiss_attachment_reference(&mut self, i: usize, path: &Path) -> Result<()> {
+        self.can_edit_attachments(i)?;
+        if let Some(refs) = self.attachment_references.get_mut(&i) {
+            refs.retain(|r| r.path != path);
+        }
+        Ok(())
+    }
+    fn accept_attachment_reference(
+        &mut self,
+        i: usize,
+        path: &Path,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        self.can_edit_attachments(i)?;
+        ensure!(
+            self.attachment_references
+                .get(&i)
+                .is_some_and(|refs| refs.iter().any(|r| r.path == path)),
+            "引用建议已取消"
+        );
+        // Revalidate the relative path at insertion and again at prompt dispatch.
+        self.insert_reference_path(i, path, w, cx)?;
+        self.dismiss_attachment_reference(i, path)
     }
     fn remove_attachment(&mut self, i: usize, id: &str) -> Result<()> {
         self.can_edit_attachments(i)?;
         let files = self.attachments.get_mut(&i).context("附件已移除")?;
         files.retain(|file| file.id != id);
-
         Ok(())
     }
     pub fn reset_chat_panel(&mut self, w: &mut Window, cx: &mut C) {
@@ -1080,7 +1265,7 @@ impl Studio {
         self.reference_search.reset();
         self.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
         self.info(format!(
-            "已引用{} {}；仅发送路径，OMP 会按需读取内容",
+            "已引用{} {}；RPC 仅发送路径，OMP 可自动展开有限预览（不会传送完整大文件）",
             if reference.directory {
                 "文件夹"
             } else {
@@ -2494,18 +2679,157 @@ impl Studio {
                     .child(self.input("prompt").appearance(false)),
             )
             .child(hint(
-                "拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件",
+                "拖入文本或图片，也可粘贴图片 · 后台准备，主动确认后才添加压缩图，发送前不上传",
+            ))
+            .child(hint(format!(
+                "入站按 OMP 推荐单帧 ≤ {:.0} KiB（{}；RPC v2 仅输出可分块） · 图像：{}",
+                self.attachment_frame_limit(i) as f64 / 1024.,
+                if live.is_some_and(|l| l.ready) {
+                    "运行时已就绪"
+                } else {
+                    "启动前保守上限"
+                },
+                match self.agents.get(&i).and_then(Agent::image_input_capability) {
+                    Some(true) => "模型报告支持原生图片",
+                    Some(false) => "模型仅文本；请切换模型",
+                    None => "模型能力未确认，OMP 最终校验",
+                }
+            )));
+        if self.attachment_import == Some(i) {
+            composer = composer.child(hint(
+                "正在后台读取或压缩预览附件… 仍可编辑草稿，处理完成后再发送。",
             ));
+        }
+        if let Some(offers) = self
+            .attachment_compression
+            .get(&i)
+            .filter(|v| !v.is_empty())
+        {
+            let mut review = col()
+                .gap_2()
+                .p_2()
+                .border_1()
+                .border_color(rgb(0xe1c68e))
+                .rounded_md()
+                .child(title("图片超过单帧空间 · 请确认压缩建议").text_size(px(13.)));
+            for offer in offers {
+                let Some(info) = offer.compressed.as_ref() else {
+                    continue;
+                };
+                let id = offer.id.clone();
+                let reject = id.clone();
+                let (w, h) = offer.dimensions.unwrap_or_default();
+                let (a, b) = info.original_dimensions;
+                let before = col()
+                    .gap_1()
+                    .child(
+                        img(info.original_preview.clone())
+                            .w(px(96.))
+                            .h(px(96.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(hint(format!(
+                        "原图 {}×{} · {:.1} KB",
+                        a,
+                        b,
+                        info.original_bytes as f64 / 1000.
+                    )))
+                    .child(hint(info.original_format));
+                let mut after = col().gap_1();
+                if let Some(preview) = &offer.preview {
+                    after = after.child(
+                        img(preview.clone())
+                            .w(px(96.))
+                            .h(px(96.))
+                            .object_fit(ObjectFit::Contain),
+                    );
+                }
+                after = after
+                    .child(hint(format!(
+                        "拟发送 {}×{} · {:.1} KB",
+                        w,
+                        h,
+                        offer.len() as f64 / 1000.
+                    )))
+                    .child(hint(offer.mime_type().unwrap_or("图片")));
+                review = review.child(
+                    col()
+                        .gap_1()
+                        .child(text(&offer.label).truncate())
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_4()
+                                .child(before)
+                                .child(icon(I::ArrowRight))
+                                .child(after),
+                        )
+                        .when(info.white_background, |d| {
+                            d.child(hint("透明区域拟合成为白色；JPEG 可能损失细节"))
+                        })
+                        .when(
+                            !info.white_background && offer.mime_type() == Some("image/jpeg"),
+                            |d| d.child(hint("JPEG 有损编码，细节可能减少")),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(btn(cx, "使用此压缩图", I::Check, move |s, _, _| {
+                                    s.accept_attachment_compression(i, &id)
+                                }))
+                                .child(btn(cx, "不要此图", I::Close, move |s, _, _| {
+                                    s.dismiss_attachment_compression(i, &reject)
+                                })),
+                        ),
+                );
+            }
+            composer = composer.child(review);
+        }
+        if let Some(refs) = self.attachment_references.get(&i).filter(|r| !r.is_empty()) {
+            let mut review=col().gap_2().p_2().border_1().border_color(rgb(0xb9ccef)).rounded_md()
+                .child(hint("大文件无法内嵌；可改用安全项目内 @ 路径。OMP 会尝试展开有限预览，可能截断大文件；工具模式可进一步读取（仍受 OMP 权限限制）。仅对话也支持预览。"));
+            for reference in refs {
+                let path = reference.path.clone();
+                let reject = path.clone();
+                review = review.child(
+                    row()
+                        .flex_wrap()
+                        .child(
+                            hint(format!(
+                                "{} · {} · {:.1} KiB",
+                                reference.label,
+                                reference.path.display(),
+                                reference.bytes as f64 / 1024.
+                            ))
+                            .truncate(),
+                        )
+                        .child(btn(cx, "改用 @ 引用", I::File, move |s, w, cx| {
+                            s.accept_attachment_reference(i, &path, w, cx)
+                        }))
+                        .child(btn(cx, "忽略", I::Close, move |s, _, _| {
+                            s.dismiss_attachment_reference(i, &reject)
+                        })),
+                );
+            }
+            composer = composer.child(review);
+        }
         if let Some(panel) = self.composer_completion_panel(i, w, cx) {
             composer = composer.child(panel);
         }
         if let Some(files) = self.attachments.get(&i).filter(|files| !files.is_empty()) {
             let bytes = files.iter().map(Attachment::len).sum::<usize>();
-            composer = composer.child(hint(format!(
-                "附件 {} 项 · {:.1} KB / 680 KB",
-                files.len(),
-                bytes as f64 / 1000.
-            )));
+            let wire = attachments::frame_usage(&self.val("prompt", cx), files, "followUp");
+            let limit = self.attachment_frame_limit(i);
+            composer = composer.child(
+                hint(format!(
+                    "附件 {} 项 · 原始/确认后 {:.1} KiB · 消息+JSON/base64 {:.1}/{:.1} KiB",
+                    files.len(),
+                    bytes as f64 / 1024.,
+                    wire as f64 / 1024.,
+                    limit as f64 / 1024.
+                ))
+                .text_color(rgb(if wire > limit { RED } else { DIM })),
+            );
             let mut list = div()
                 .flex()
                 .flex_wrap()
@@ -2553,7 +2877,10 @@ impl Studio {
                     .min_w(px(0.))
                     .gap_1()
                     .child(text(&file.label).truncate())
-                    .child(hint(details));
+                    .child(hint(details))
+                    .when(file.compressed.is_some(), |d| {
+                        d.child(hint("已确认压缩；发送使用该预览的数据"))
+                    });
                 if let Some(snippet) = file.text_preview() {
                     description = description.child(hint(snippet).truncate());
                 }

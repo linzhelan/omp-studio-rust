@@ -172,6 +172,9 @@ struct Studio {
     focus: FocusHandle,
     workbench_focus: FocusHandle,
     attachments: HashMap<usize, Vec<chat::Attachment>>,
+    attachment_import: Option<usize>,
+    attachment_compression: HashMap<usize, Vec<chat::Attachment>>,
+    attachment_references: HashMap<usize, Vec<chat::ReferenceOffer>>,
     chat_approvals: HashMap<(usize, String), chat::ApprovalDraft>,
     chat_mode: HashMap<usize, bool>,
     chat_panel: Option<chat::ChatPanel>,
@@ -307,6 +310,9 @@ impl Studio {
             git_detail: String::new(),
             git_ai: git_ai::Panel::default(),
             attachments: HashMap::new(),
+            attachment_import: None,
+            attachment_compression: HashMap::new(),
+            attachment_references: HashMap::new(),
             chat_approvals: HashMap::new(),
             chat_mode: HashMap::new(),
             chat_panel: None,
@@ -1083,8 +1089,14 @@ impl Studio {
         self.ensure_idle_session(i)?;
         ensure!(!self.store.sessions[i].deleted, "会话已删除");
         ensure!(
-            self.attachments.get(&i).is_none_or(Vec::is_empty),
-            "请先发送或移除待发送附件"
+            self.attachments.get(&i).is_none_or(Vec::is_empty)
+                && self.attachment_import != Some(i)
+                && self
+                    .attachment_compression
+                    .get(&i)
+                    .is_none_or(Vec::is_empty)
+                && self.attachment_references.get(&i).is_none_or(Vec::is_empty),
+            "请先处理、发送或移除待发送附件"
         );
         self.drop_agent(i);
         self.invalidate_snapshot(i, "会话已归档");
@@ -1103,6 +1115,8 @@ impl Studio {
         self.drop_agent(i);
         self.invalidate_snapshot(i, "本地会话已删除");
         self.attachments.remove(&i);
+        self.attachment_compression.remove(&i);
+        self.attachment_references.remove(&i);
         self.chat_mode.remove(&i);
         self.chat_scrolls.remove(&i);
         self.transcripts.remove(&i);

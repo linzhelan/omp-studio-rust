@@ -1,0 +1,49 @@
+name: Windows ConPTY live smoke (development branch)
+on:
+  push:
+    branches: [phase6-windows-conpty]
+    paths-ignore: ['**.md', 'docs/**']
+permissions:
+  contents: read
+concurrency:
+  group: conpty-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  live-conpty:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Restore build cache (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Formatting
+        run: cargo +stable fmt --check
+      - name: Live Windows ConPTY test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = 'workspace::tests::native_pty_windows_conpty_resize_unicode_colors_selection_and_restart'
+          cargo +stable test --locked $test -- --exact --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath conpty-smoke.log
+          if ($LASTEXITCODE -ne 0) { throw 'ConPTY test failed' }
+          $log = Get-Content conpty-smoke.log -Raw
+          if ($log -notmatch 'running 1 test' -or $log -notmatch '1 passed; 0 failed' -or $log -notmatch 'ConPTY restart passed') {
+            throw 'The live ConPTY test did not execute successfully'
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-ConPTY-Smoke-Log
+          path: conpty-smoke.log
+          if-no-files-found: ignore

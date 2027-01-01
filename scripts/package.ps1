@@ -3,7 +3,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 # Do not touch existing output directories beyond the files we manage.
 New-Item -ItemType Directory -Force dist,release | Out-Null
-Copy-Item target/release/omp-studio.exe,LICENSE,LICENSE-OMP,README.md dist/ -Force
+Copy-Item target/release/omp-studio.exe,LICENSE,LICENSE-OMP,LICENSE-SIMILAR,README.md dist/ -Force
 $version = '19.9.2'
 $digest = '0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04'
 $runtime = Join-Path $projectRoot 'dist/omp.exe'
@@ -46,5 +46,5 @@ if (-not (Test-Runtime $runtime)) { throw 'OMP checksum mismatch' }
 & $runtime --version
 if ($LASTEXITCODE -ne 0) { throw 'OMP failed to start' }
 $archive = Join-Path $projectRoot 'release/OMP-Studio-Windows-x64.zip'
-Compress-Archive -LiteralPath 'dist/omp-studio.exe','dist/omp.exe','dist/LICENSE','dist/LICENSE-OMP','dist/README.md' -DestinationPath $archive -Force
+Compress-Archive -LiteralPath 'dist/omp-studio.exe','dist/omp.exe','dist/LICENSE','dist/LICENSE-OMP','dist/LICENSE-SIMILAR','dist/README.md' -DestinationPath $archive -Force
 Write-Host "Portable archive: $archive"

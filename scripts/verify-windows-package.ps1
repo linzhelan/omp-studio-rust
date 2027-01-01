@@ -6,7 +6,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
 }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$files = @('omp-studio.exe', 'omp.exe', 'LICENSE', 'LICENSE-OMP', 'README.md')
+$files = @('omp-studio.exe', 'omp.exe', 'LICENSE', 'LICENSE-OMP', 'LICENSE-SIMILAR', 'README.md')
 $zip = (Resolve-Path 'release/OMP-Studio-Windows-x64.zip').Path
 $msi = (Resolve-Path 'release/OMP-Studio-Windows-x64.msi').Path
 $install = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OMP Studio Rust'
@@ -41,7 +41,7 @@ try {
     $actual = @(Get-ChildItem -LiteralPath $expanded -File -Recurse)
     if ($actual.Count -ne $files.Count) { throw 'Unexpected ZIP payload count' }
     Assert-Payload $expanded
-    Write-Host 'Portable ZIP: all five files match the built and verified payload.'
+    Write-Host 'Portable ZIP: all six files match the built and verified payload.'
 
     Invoke-Msi '/i' 'install.log'
     $installed = $true

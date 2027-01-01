@@ -19,6 +19,10 @@
               <RemoveFolder Id="RemoveInstallFolder" On="uninstall"/>
               <RegistryValue Root="HKCU" Key="Software\OMP Studio Rust" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
             </Component>
+            <Component Id="SimilarLicenseComponent" Guid="6A90BE58-0CD0-4A39-B0A1-E39A947C46A6" Win64="yes">
+              <File Id="SimilarLicense" Source="$(var.SourceDir)\LICENSE-SIMILAR"/>
+              <RegistryValue Root="HKCU" Key="Software\OMP Studio Rust" Name="SimilarLicenseInstalled" Type="integer" Value="1" KeyPath="yes"/>
+            </Component>
           </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -33,6 +37,7 @@
     </Directory>
     <Feature Id="Complete" Title="OMP Studio Rust" Level="1">
       <ComponentRef Id="Application"/>
+      <ComponentRef Id="SimilarLicenseComponent"/>
       <ComponentRef Id="StartMenuLink"/>
     </Feature>
   </Product>

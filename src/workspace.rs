@@ -1,10 +1,15 @@
 use crate::rpc::command;
+#[cfg(any(windows, test))]
+#[path = "workspace/conpty_probe.rs"]
+mod conpty_probe;
 use anyhow::{Context as _, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use std::io::Write;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::mpsc::{Receiver, sync_channel},
     thread,
@@ -1008,21 +1013,23 @@ impl Terminal {
             pixel_height: 0,
         })?;
         c.env("TERM", "xterm-256color");
+        // On Windows portable-pty enables cursor inheritance. Establish the
+        // asynchronous pipe handlers BEFORE starting the console child; a
+        // ConPTY cursor query must not wait for the UI to poll/render.
+        #[cfg(not(windows))]
         let child = pair.slave.spawn_command(c)?;
         let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
+        let writer = pair.master.take_writer()?;
         let (tx, rx) = sync_channel(100);
-        thread::spawn(move || {
-            let mut buf = [0; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
         // 大段粘贴或慢速 SSH 写入不能阻塞 GPUI 事件循环。
         let (input_tx, input_rx) = sync_channel::<Vec<u8>>(32);
+        #[cfg(windows)]
+        let (probe_tx, probe_rx) = sync_channel::<bool>(1);
+        #[cfg(windows)]
+        thread::spawn(move || conpty_probe::write_input(writer, input_rx, probe_rx));
+        #[cfg(not(windows))]
         thread::spawn(move || {
+            let mut writer = writer;
             for bytes in input_rx {
                 if writer
                     .write_all(&bytes)
@@ -1033,6 +1040,34 @@ impl Terminal {
                 }
             }
         });
+        thread::spawn(move || {
+            let mut buf = [0; 8192];
+            #[cfg(windows)]
+            let mut probe = conpty_probe::StartupCursorProbe::default();
+            #[cfg(windows)]
+            let mut probe_tx = Some(probe_tx);
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                #[cfg(windows)]
+                if probe_tx.is_some() {
+                    let reply = probe.feed(&buf[..n]);
+                    if probe.finished() {
+                        // Separate one-shot control channel prevents a delayed
+                        // user paste queue from taking precedence.
+                        if let Some(sender) = probe_tx.take() {
+                            let _ = sender.try_send(reply);
+                        }
+                    }
+                }
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        #[cfg(windows)]
+        let child = pair.slave.spawn_command(c)?;
         Ok(Self {
             id: uuid::Uuid::new_v4(),
             project: project.into(),
@@ -1453,6 +1488,151 @@ mod tests {
         terminal.restart().unwrap();
         assert_eq!(terminal.size(), (12, 70));
         assert!(!terminal.closed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_pty_windows_conpty_resize_unicode_colors_selection_and_restart() {
+        use std::time::{Duration, Instant};
+
+        // Build a tiny native console-subsystem child in a temporary
+        // directory using our existing Rust toolchain. No shell profile,
+        // PowerShell/.NET initialization, external binary, or model call.
+        // The direct Win32 child proves real ReadConsoleW/WriteConsoleW
+        // and GetConsoleScreenBufferInfo behavior rather than pipe I/O.
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("conpty-fixture.rs");
+        let executable = root.path().join("conpty-fixture.exe");
+        fs::write(&source, include_str!("workspace/conpty_child.rs")).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = crate::rpc::command(rustc)
+            .args([
+                "--edition=2024",
+                "--crate-type",
+                "bin",
+                "--crate-name",
+                "studio_conpty_fixture",
+                "-C",
+                "debuginfo=0",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .expect("could not run the installed Rust compiler");
+        assert!(
+            compiled.status.success(),
+            "could not compile native console fixture: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        assert!(executable.is_file());
+
+        // The app's explicit executable/args terminal entry point has the
+        // normal ConPTY process, resize, input, parser, selection and exact
+        // restart behavior without loading the user's regular shell profile.
+        let mut terminal = Terminal::omp(
+            root.path(),
+            executable.to_str().unwrap(),
+            "ConPTY fixture",
+            &[],
+        )
+        .unwrap();
+
+        fn wait_marker(terminal: &mut Terminal, marker: &str) {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                terminal.poll();
+                if terminal.contents().contains(marker) {
+                    return;
+                }
+                if terminal.closed || Instant::now() >= deadline {
+                    panic!(
+                        "ConPTY missing {marker}; exit={}; contents={:?}",
+                        terminal.exit,
+                        terminal.contents()
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn probe_round(terminal: &mut Terminal, resize: bool) {
+            wait_marker(terminal, "STUDIO_PTY_READY");
+            if resize {
+                assert!(terminal.resize(12, 70).unwrap());
+            } else {
+                assert_eq!(terminal.size(), (12, 70));
+            }
+            assert_eq!(terminal.size(), (12, 70));
+            let actual = terminal.master.get_size().unwrap();
+            assert_eq!((actual.rows, actual.cols), (12, 70));
+            terminal.input("probe中文\r").unwrap();
+            wait_marker(terminal, "STUDIO_PTY_COLOR_READY");
+            let text = terminal.contents();
+            assert!(text.contains("STUDIO_PTY_INPUT_OK"), "{text:?}");
+            // This value comes from the *child's* console WindowHeight/Width,
+            // not the app's vt100 parser or portable-pty's cached size.
+            assert!(text.contains("STUDIO_PTY_SIZE=12x70"), "{text:?}");
+            assert!(!terminal.closed);
+            fn is_red(fg: u32) -> bool {
+                let red = (fg >> 16) & 255;
+                let green = (fg >> 8) & 255;
+                let blue = fg & 255;
+                red > green + 30 && red > blue + 30
+            }
+            let screen = terminal.parser.screen();
+            let (_, cols) = terminal.size();
+            let row = screen
+                .rows(0, cols)
+                .position(|line| line.trim() == "中文")
+                .expect("missing standalone CJK output (not merely the input echo)")
+                as u16;
+            let col = (0..cols.saturating_sub(3))
+                .find(|&col| {
+                    screen
+                        .cell(row, col)
+                        .is_some_and(|cell| cell.contents() == "中")
+                        && screen
+                            .cell(row, col + 2)
+                            .is_some_and(|cell| cell.contents() == "文")
+                        && screen
+                            .cell(row, col)
+                            .is_some_and(|cell| is_red(color(cell.fgcolor(), TERM_FG)))
+                })
+                .expect("missing colored wide CJK cell");
+            // ConPTY may re-encode a console color as an RGB value rather
+            // than preserving the exact ANSI index. Verify actual rendered
+            // red foreground on the two Chinese characters via app spans.
+            assert!(
+                terminal.spans()[usize::from(row)]
+                    .iter()
+                    .any(|span| span.text.contains("中文") && is_red(span.style.fg)),
+                "{text:?}"
+            );
+            terminal.select_start(row, col, false);
+            terminal.select_end(row, col + 3);
+            assert_eq!(terminal.selected_text().as_deref(), Some("中文"));
+            terminal.input("quit\r").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !terminal.closed && Instant::now() < deadline {
+                terminal.poll();
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(terminal.closed, "ConPTY fixture did not exit");
+            assert!(terminal.exit.contains("Success"), "{}", terminal.exit);
+            println!(
+                "ConPTY round passed: actual child resize=12x70, Unicode input/output, red ANSI cell, selection, clean exit"
+            );
+        }
+
+        probe_round(&mut terminal, true);
+        let old_id = terminal.id;
+        terminal.restart().unwrap();
+        assert_ne!(terminal.id, old_id);
+        assert_eq!(terminal.size(), (12, 70));
+        assert!(!terminal.closed);
+        probe_round(&mut terminal, false);
+        println!("ConPTY restart passed: identical controlled command and preserved size");
     }
 
     #[cfg(unix)]

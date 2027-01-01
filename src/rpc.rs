@@ -239,6 +239,8 @@ pub struct Live {
     pub queued_count: usize,
     pub last_status: String,
     pub model_rows: Vec<V>,
+    // Exact provider/model keys from the native catalog, not a model-name guess.
+    pub model_image_inputs: HashMap<String, bool>,
     pub login_providers: Vec<V>,
     pub logout_accounts: Vec<V>,
     pub logout_provider: String,
@@ -515,6 +517,24 @@ impl Agent {
         Ok(())
     }
 
+    pub fn inbound_frame_limit(&self) -> usize {
+        self.frame_limit
+    }
+    pub fn image_input_capability(&self) -> Option<bool> {
+        let selected = &self.state.state_data["model"];
+        if model(selected) == self.state.current && !self.state.current.is_empty() {
+            if let Some(input) = selected["input"]
+                .as_array()
+                .filter(|a| !a.is_empty() && a.iter().all(V::is_string))
+            {
+                return Some(input.iter().any(|v| v == "image"));
+            }
+        }
+        self.state
+            .model_image_inputs
+            .get(&self.state.current)
+            .copied()
+    }
     pub fn send(&mut self, mut value: V) -> Result<()> {
         ensure!(
             !self.stdout_closed && !self.stopping.load(Ordering::Acquire),
@@ -1702,10 +1722,21 @@ impl Live {
                             refresh = Some(json!({"type":"get_state"}));
                         }
                         "get_available_models" => {
-                            self.models = values(&d["models"])
+                            let models = values(&d["models"]);
+                            self.models =
+                                models.iter().map(model).filter(|m| !m.is_empty()).collect();
+                            self.model_image_inputs = models
                                 .iter()
-                                .map(model)
-                                .filter(|m| !m.is_empty())
+                                .filter_map(|row| {
+                                    let key = model(row);
+                                    if key.is_empty() {
+                                        return None;
+                                    }
+                                    let input = row["input"]
+                                        .as_array()
+                                        .filter(|a| !a.is_empty() && a.iter().all(V::is_string))?;
+                                    Some((key, input.iter().any(|v| v == "image")))
+                                })
                                 .collect();
                         }
                         "get_model_picker" => self.model_rows = values(&d["rows"]),
@@ -1723,6 +1754,7 @@ impl Live {
                             self.logout_provider.clear();
                             self.models.clear();
                             self.model_rows.clear();
+                            self.model_image_inputs.clear();
                             self.last_status = if cmd == "login" {
                                 "OMP 登录完成".into()
                             } else if d["signOutError"].is_string() {
