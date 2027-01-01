@@ -4,6 +4,7 @@ use chrono::Local;
 use gpui_component::text::TextView;
 use std::io::Read;
 mod approval;
+mod references;
 use approval::{FieldKind, Form, FormOption};
 
 const ATTACHMENT_LIMIT: usize = 680_000;
@@ -86,30 +87,64 @@ fn payload_mode(message: &str, paths: &[PathBuf], mode: &str) -> Result<V> {
     Ok(v)
 }
 
-/// Native OMP file mentions use one quoted token. Never silently alter file names.
-fn project_mention(root: &Path, path: &Path) -> Result<String> {
-    let root = root.canonicalize()?;
-    let path = root.join(path).canonicalize().context("项目文件不存在")?;
-    let relative = path.strip_prefix(&root).context("只能引用项目内的文件")?;
-    ensure!(path.is_file(), "请选择项目内的普通文件");
-    let relative = relative.to_str().context("路径不是 UTF-8")?;
-    ensure!(
-        !relative.contains(['\n', '\r']) && !relative.is_empty(),
-        "文件名无法安全引用"
-    );
-    let normalized = if cfg!(windows) {
-        relative.replace('\\', "/")
-    } else {
-        relative.to_owned()
-    };
-    if !normalized.contains('"') {
-        return Ok(format!("@\"{normalized}\""));
+/// Panels are local UI only; they never create or switch the OMP session UUID.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ChatPanel { References, Prompts, Search, Context, ConfirmClear }
+
+#[derive(Default)]
+pub struct ReferenceSearch {
+    generation: u64,
+    query: String,
+    running: bool,
+    ready: bool,
+    loading: bool,
+    result: references::SearchResult,
+    error: String,
+}
+impl ReferenceSearch {
+    fn reset(&mut self) {
+        self.generation=self.generation.wrapping_add(1);
+        self.query.clear();
+        self.ready=false;
+        self.loading=false;
+        self.result=references::SearchResult::default();
+        self.error.clear();
+        // A previous worker may still be running; its generation is invalidated.
     }
-    ensure!(
-        !normalized.contains('\''),
-        "文件名同时含有单双引号，无法安全引用"
-    );
-    Ok(format!("@'{normalized}'"))
+}
+fn message_matches(m:&data::Message,q:&str)->bool {
+    q.is_empty() || m.text.to_lowercase().contains(q) || m.role.to_lowercase().contains(q)
+        || m.time.contains(q) || m.original_prompt.as_ref().is_some_and(|p|p.to_lowercase().contains(q))
+}
+fn message_excerpt(text:&str,q:&str)->String {
+    let lower=text.to_lowercase();
+    let wanted=lower.find(q).unwrap_or(0);
+    let mut lower_offset=0usize;
+    let mut source=0usize;
+    for (idx,ch) in text.char_indices(){
+        source=idx;
+        lower_offset+=ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if lower_offset>wanted {break;}
+    }
+    let start=text.floor_char_boundary(source.saturating_sub(36));
+    let snippet=text[start..].lines().collect::<Vec<_>>().join(" ");
+    let display=snippet.chars().take(145).collect::<String>();
+    format!("{}{}{}",if start>0{"…"}else{""},display,if display.len()<snippet.len(){"…"}else{""})
+}
+fn prompt_history(session:&data::Session,q:&str)->Vec<(usize,String)> {
+    let mut seen=HashSet::new();
+    let mut entries=vec![];
+    // Restrict to recorded user prompts and failed send attempts, never system,
+    // assistant, approval, tool or hidden runtime content.
+    for (i,m) in session.messages.iter().enumerate().rev(){
+        if !matches!(m.role.as_str(),"你"|"发送失败"){continue;}
+        let value=m.original_prompt.as_ref().or_else(||(m.role=="你").then_some(&m.text));
+        let Some(value)=value.filter(|v|!v.trim().is_empty())else{continue};
+        if !value.to_lowercase().contains(q)||!seen.insert(value.as_str()){continue;}
+        entries.push((i,value.to_owned()));
+        if entries.len()>=80{break;}
+    }
+    entries
 }
 
 #[derive(Clone, Debug)]
@@ -388,9 +423,9 @@ impl Studio {
         ensure!(
             !matches!(
                 command,
-                "/new" | "/fork" | "/branch" | "/session" | "/resume"
+                "/new" | "/fork" | "/branch" | "/session" | "/resume" | "/tree" | "/clear" | "/handoff"
             ),
-            "请通过工作台创建或切换会话，避免原生会话 ID 与历史记录不一致"
+            "请通过工作台切换会话或使用上下文面板清理；原生分支与交接暂不支持"
         );
         let paths = if include_files {
             self.attachments.get(&i).cloned().unwrap_or_default()
@@ -400,6 +435,7 @@ impl Studio {
         let running = self.agents.get(&i).is_some_and(|a| a.state.busy);
         let steering = running && self.chat_mode.get(&i).copied().unwrap_or(false);
         let v = payload_mode(&text, &paths, if steering { "steer" } else { "followUp" })?;
+        references::validate_prompt_mentions(&project,string(&v["message"]))?;
         if self.store.checkpoints && !running {
             let ticket = self.begin_project_io(&project, "任务前快照")?;
             let session_id = self.store.sessions[i].id.clone();
@@ -465,7 +501,9 @@ impl Studio {
                     let result =
                         if owns && valid_session && !s.agents.get(&i).is_some_and(|a| a.state.busy)
                         {
-                            s.agent(i).and_then(|a| a.send(v))
+                            references::validate_prompt_mentions(&project,string(&v["message"]))
+                                .and_then(|_|s.agent(i))
+                                .and_then(|a| a.send(v))
                         } else {
                             Err(anyhow::anyhow!("会话已改变或任务正在运行，请检查后重试"))
                         };
@@ -572,6 +610,7 @@ impl Studio {
                 self.store.sessions[i].scheduled.is_none(),
                 "请先取消已有的定时任务"
             );
+            references::validate_prompt_mentions(&self.store.sessions[i].project,&msg)?;
             self.store.sessions[i].scheduled = Some((Local::now().timestamp() + n * 60, msg));
             self.set("minutes", "", w, cx);
         } else {
@@ -632,26 +671,119 @@ impl Studio {
         for p in &next {
             ensure!(p.is_file(), "附件必须是普通文件");
             size = size.checked_add(p.metadata()?.len()).context("附件过大")?;
-            ensure!(size < ATTACHMENT_LIMIT as u64, "附件合计请小于 680 KB");
+            ensure!(size < ATTACHMENT_LIMIT as u64, "附件合计请小于 680 KB；较大的项目内文件请使用 @ 路径引用");
         }
         self.attachments.insert(i, next);
         Ok(())
     }
-    fn insert_file_reference(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
-        ensure!(self.session == Some(i), "当前会话已改变");
-        let value = self.val("attached", cx);
-        ensure!(!value.trim().is_empty(), "请输入文件路径");
-        let mention = project_mention(&self.store.sessions[i].project, Path::new(value.trim()))?;
-        let old = self.val("prompt", cx);
-        let next = if old.trim().is_empty() {
-            mention
-        } else {
-            format!("{old} {mention}")
+    pub fn reset_chat_panel(&mut self,w:&mut Window,cx:&mut C){
+        self.chat_panel=None;
+        self.reference_search.reset();
+        for field in ["attached","prompt_history_search","conversation_search","compact_notes"] {
+            self.set(field,"",w,cx);
+        }
+    }
+    fn toggle_chat_panel(&mut self,panel:ChatPanel,w:&mut Window,cx:&mut C)->Result<()> {
+        ensure!(self.session.is_some(),"请先选择会话");
+        let old=self.chat_panel;
+        let same=old==Some(panel)||(panel==ChatPanel::Context&&old==Some(ChatPanel::ConfirmClear));
+        self.chat_panel=if same{None}else{Some(panel)};
+        if old==Some(ChatPanel::References)&&self.chat_panel!=old {
+            self.reference_search.reset();
+        }
+        if same{return Ok(());}
+        self.show_picker=false;
+        let field=match panel{
+            ChatPanel::References=>{self.schedule_reference_search(cx);Some("attached")},
+            ChatPanel::Prompts=>Some("prompt_history_search"),
+            ChatPanel::Search=>Some("conversation_search"),
+            _=>None,
         };
-        self.set("prompt", next, w, cx);
-        self.set("attached", "", w, cx);
+        if let Some(field)=field {self.fields[field].update(cx,|f,cx|f.focus(w,cx));}
+        Ok(())
+    }
+    pub fn schedule_reference_search(&mut self,cx:&mut C) {
+        if self.chat_panel!=Some(ChatPanel::References)||self.session.is_none(){return;}
+        self.reference_search.generation=self.reference_search.generation.wrapping_add(1);
+        let generation=self.reference_search.generation;
+        self.reference_search.query=self.val("attached",cx);
+        self.reference_search.loading=true;
+        self.reference_search.ready=false;
+        self.reference_search.error.clear();
+        self.reference_search.result=references::SearchResult::default();
+        // Debounce typing; only one bounded discovery worker runs at a time.
+        cx.spawn(async move|this,cx|{
+            Timer::after(Duration::from_millis(180)).await;
+            let _=this.update(cx,|s,cx|{
+                if s.reference_search.generation==generation && s.chat_panel==Some(ChatPanel::References) {
+                    s.reference_search.ready=true;
+                    s.launch_reference_search();
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+    fn launch_reference_search(&mut self){
+        if !self.reference_search.ready||self.reference_search.running||self.chat_panel!=Some(ChatPanel::References){return;}
+        let Some(i)=self.session else{return};
+        let project=self.store.sessions[i].project.clone();
+        let query=self.reference_search.query.clone();
+        let generation=self.reference_search.generation;
+        self.reference_search.ready=false;
+        self.reference_search.running=true;
+        self.job(move||{
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||references::search(&project,&query)))
+                .unwrap_or_else(|_|Err(anyhow::anyhow!("文件引用搜索线程异常终止")));
+            Ok((project,i,generation,result))
+        },|s,(project,i,generation,result)|{
+            s.reference_search.running=false;
+            if s.chat_panel==Some(ChatPanel::References) && s.reference_search.generation==generation
+                && s.session==Some(i) && s.project==project {
+                s.reference_search.loading=false;
+                match result {
+                    Ok(result)=>s.reference_search.result=result,
+                    Err(e)=>s.reference_search.error=format!("{e:#}"),
+                }
+            }
+            s.launch_reference_search();
+        });
+    }
+    fn insert_file_reference(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
+        let value = self.val("attached", cx);
+        ensure!(!value.trim().is_empty(), "请输入文件或文件夹路径");
+        self.insert_reference_path(i,Path::new(value.trim()),w,cx)
+    }
+    fn insert_reference_path(&mut self,i:usize,path:&Path,w:&mut Window,cx:&mut C)->Result<()> {
+        ensure!(self.save_enabled,"历史记录目前只读");
+        ensure!(self.session==Some(i),"当前会话已改变");
+        let session=&self.store.sessions[i];
+        ensure!(!session.deleted && !session.archived,"该会话已关闭");
+        let reference=references::project_reference(&session.project,path)?;
+        let old=self.val("prompt",cx);
+        let mut next=old;
+        if !next.trim().is_empty(){next.push(' ');}
+        next.push_str(&reference.token);
+        if !next.ends_with(' '){next.push(' ');}
+        ensure!(next.len()<PROMPT_WIRE_LIMIT,"输入过长，请先拆分");
+        self.set("prompt",next,w,cx);
         self.keep_draft(cx);
-        self.fields["prompt"].update(cx, |f, cx| f.focus(w, cx));
+        self.chat_panel=None;
+        self.reference_search.reset();
+        self.fields["prompt"].update(cx,|f,cx|f.focus(w,cx));
+        self.info(format!("已引用{} {}；不会嵌入文件内容",if reference.directory{"文件夹"}else{"文件"},reference.relative.display()));
+        Ok(())
+    }
+    fn recall_prompt(&mut self,i:usize,value:String,append:bool,w:&mut Window,cx:&mut C)->Result<()> {
+        ensure!(self.save_enabled && self.session==Some(i),"当前会话不可编辑");
+        let previous=self.val("prompt",cx);
+        if !append {ensure!(previous.trim().is_empty(),"输入框已有草稿，请选择追加或复制");}
+        let next=if append&&!previous.trim().is_empty(){format!("{previous}\n\n{value}")}else{value};
+        ensure!(next.len()<PROMPT_WIRE_LIMIT,"输入过长，请先拆分");
+        self.set("prompt",next,w,cx);
+        self.keep_draft(cx);
+        self.chat_panel=None;
+        self.fields["prompt"].update(cx,|f,cx|f.focus(w,cx));
+        self.info("已恢复文字，发送前请检查；附件不会自动重发");
         Ok(())
     }
     fn sync_approval_drafts(&mut self, i: usize, w: &mut Window, cx: &mut C) {
@@ -976,6 +1108,141 @@ impl Studio {
         }
         d.child(row().child(hint("思考强度")).child(levels))
     }
+    fn reference_panel(&self,i:usize,cx:&C)->Div {
+        let search=&self.reference_search;
+        let mut rows=col().gap_1().max_h(px(198.)).id(format!("reference-results-{i}")).overflow_y_scroll();
+        for (index,candidate) in search.result.entries.iter().enumerate(){
+            let path=candidate.path.clone();
+            let label=if candidate.directory{format!("{}/",path.display())}else{path.display().to_string()};
+            rows=rows.child(click(cx,format!("reference-result-{i}-{index}"),move|s,w,cx|s.insert_reference_path(i,&path,w,cx))
+                .p_2().child(icon(if candidate.directory{I::FolderClosed}else{I::File}))
+                .child(text(label).flex_1().min_w_0().truncate())
+                .when(candidate.directory,|d|d.child(hint("文件夹")))
+                .when_some(candidate.bytes,|d,n|d.child(hint(if n<1024{format!("{n} B")}else if n<1024*1024{format!("{:.1} KB",n as f64/1024.)}else{format!("{:.1} MB",n as f64/(1024.*1024.))}))));
+        }
+        if search.loading {
+            rows=rows.child(hint("正在搜索项目路径…"));
+        } else if !search.error.is_empty(){
+            rows=rows.child(text(&search.error).text_color(rgb(RED)));
+        } else if search.result.entries.is_empty(){
+            rows=rows.child(hint("没有匹配路径；可以直接输入项目内的完整路径"));
+        }
+        card().p_3().gap_2().child(row().child(title("引用项目路径")).child(spacer())
+            .child(btn(cx,"关闭",I::Close,|s,_,_|{s.chat_panel=None;s.reference_search.reset();Ok(())})))
+            .child(row().child(self.input("attached")).child(btn(cx,"引用所填路径",I::File,move|s,w,cx|s.insert_file_reference(i,w,cx))))
+            .child(hint("选择后仅插入 @ 路径；由 OMP 读取文件或目录列表，过大的文件由运行时决定是否跳过。不会把大文件塞进 RPC 帧。"))
+            .child(rows)
+            .when(search.result.truncated,|d|d.child(hint("仅展示部分匹配项，请进一步输入文件名或目录")))
+            .child(hint("不跟随项目外的链接；仓库内部数据及常见凭证文件不会自动引用。"))
+    }
+    fn prompts_panel(&self,i:usize,cx:&C)->Div {
+        let query=self.val("prompt_history_search",cx).to_lowercase();
+        let entries=prompt_history(&self.store.sessions[i],query.trim());
+        let mut rows=col().gap_1().max_h(px(210.)).id(format!("prompt-history-{i}")).overflow_y_scroll();
+        let empty=entries.is_empty();
+        for (j,value) in entries {
+            let to_restore=value.clone();
+            let to_copy=value.clone();
+            let to_add=value.clone();
+            rows=rows.child(row().p_2().border_b_1().border_color(rgb(LINE))
+                .child(col().min_w_0().flex_1().child(text(message_excerpt(&value,query.trim())).truncate())
+                    .child(hint(&self.store.sessions[i].messages[j].time)))
+                .child(click(cx,format!("prompt-recall-{i}-{j}"),move|s,w,cx|s.recall_prompt(i,to_restore.clone(),false,w,cx)).child(hint("复用")))
+                .child(click(cx,format!("prompt-append-{i}-{j}"),move|s,w,cx|s.recall_prompt(i,to_add.clone(),true,w,cx)).child(hint("追加")))
+                .child(click(cx,format!("prompt-copy-{i}-{j}"),move|s,_,cx|{
+                    cx.write_to_clipboard(ClipboardItem::new_string(to_copy.clone()));s.info("已复制原始输入");Ok(())
+                }).child(icon(I::Copy))));
+        }
+        if empty { rows=rows.child(hint("没有匹配的历史输入")); }
+        card().p_3().gap_2().child(row().child(title("输入历史")).child(spacer())
+            .child(btn(cx,"关闭",I::Close,|s,_,_|{s.chat_panel=None;Ok(())})))
+            .child(self.input("prompt_history_search")).child(rows)
+            .child(hint("同一会话内最近的 80 条不同输入；复用不自动发送，有草稿时可选择追加或复制。"))
+    }
+    fn context_command(&mut self,i:usize,command:V,mutates:bool)->Result<()> {
+        ensure!(self.save_enabled&&self.session==Some(i),"会话已变化或不可编辑");
+        ensure!(!self.store.sessions[i].deleted&&!self.store.sessions[i].archived,"会话已关闭");
+        let project=self.store.sessions[i].project.clone();
+        ensure!(!self.project_io_busy(&project),"等待项目快照操作完成");
+        if mutates{
+            self.ensure_idle_session(i)?;
+            self.invalidate_project_snapshots(&project,"上下文管理操作可能改变任务边界");
+        }
+        let a=self.agents.get_mut(&i).context("请先连接 OMP")?;
+        ensure!(a.state.ready,"正在连接 OMP，请稍候");
+        if mutates{ensure!(!a.state.busy && a.state.queued_count==0,"请先完成运行与队列");}
+        a.send(command)
+    }
+    fn context_panel(&self,i:usize,cx:&C)->Div {
+        let live=self.agents.get(&i).map(|a|&a.state);
+        let ready=live.is_some_and(|l|l.ready);
+        let idle=ready&&live.is_some_and(|l|!l.busy&&l.queued_count==0&&l.requests.is_empty())
+            && !self.project_io_busy(&self.store.sessions[i].project)
+            && self.store.sessions[i].scheduled.is_none() && self.save_enabled;
+        let mut d=card().p_3().gap_2().child(row().child(title("上下文管理")).child(spacer())
+            .child(btn(cx,"关闭",I::Close,|s,_,_|{s.chat_panel=None;Ok(())})));
+        if !ready {
+            return d.child(hint("连接后才能读取 OMP 的真实上下文。"))
+                .child(btn(cx,"连接 OMP",I::Redo2,move|s,_,_|s.agent(i)?.send(json!({"type":"get_state"}))));
+        }
+        if let Some(l)=live{
+            let context=&l.state_data["contextUsage"];
+            if let (Some(used),Some(window))=(context["tokens"].as_u64(),context["contextWindow"].as_u64().filter(|n|*n>0)){
+                let ratio=(used as f64/window as f64).min(1.);
+                d=d.child(row().child(text(format!("上下文 {used} / {window} Tokens"))).child(spacer()).child(pill(format!("{:.1}%",ratio*100.))))
+                    .child(div().h(px(7.)).rounded_full().bg(rgb(LINE)).child(div().h_full().w(relative(ratio as f32)).rounded_full().bg(rgb(BLUE))));
+            }else{
+                d=d.child(hint("运行时暂未提供已占用 Token 或上下文窗口"));
+            }
+            let auto=l.state_data["autoCompactionEnabled"].as_bool();
+            let threshold=l.state_data["compactionBoundaries"]["thresholdPercent"].as_f64();
+            d=d.child(row().child(pill(match auto{Some(true)=>"自动压缩已启用",Some(false)=>"自动压缩已关闭",None=>"自动压缩状态未知"}))
+                .when_some(threshold,|d,t|d.child(hint(format!("压缩阈值 {t:.0}%"))))
+                .child(spacer())
+                .when(idle&&auto.is_some(),|d|d.child(btn(cx,if auto==Some(true){"关闭自动压缩"}else{"开启自动压缩"},I::Settings2,move |s,_,_|{
+                    let enabled=!auto.unwrap_or(false);
+                    s.context_command(i,json!({"type":"set_auto_compaction","enabled":enabled}),true)
+                }))));
+            if l.context_breakdown.is_object(){
+                let mut categories=col().gap_1().max_h(px(112.)).id(format!("context-categories-{i}")).overflow_y_scroll();
+                for category in l.context_breakdown["categories"].as_array().into_iter().flatten().take(25){
+                    if let Some(n)=category["tokens"].as_u64(){
+                        categories=categories.child(row().child(hint(string(&category["label"]))).child(spacer()).child(text(format!("{n} Tokens"))));
+                    }
+                }
+                d=d.child(categories);
+            }
+            d=d.child(hint(&l.last_status));
+        }
+        if idle{
+            d=d.child(row().child(btn(cx,"读取分类用量",I::Redo2,move|s,_,_|{
+                s.context_command(i,json!({"type":"get_state"}),false)?;
+                s.context_command(i,json!({"type":"get_context_breakdown"}),false)
+            })).child(self.input("compact_notes")));
+            d=d.child(row().child(btn(cx,"压缩上下文",I::Check,move|s,_,cx|{
+                let notes=s.val("compact_notes",cx).trim().to_owned();
+                ensure!(notes.len()<=5000,"压缩说明过长");
+                let command=if notes.is_empty(){json!({"type":"compact"})}else{json!({"type":"compact","customInstructions":notes})};
+                s.context_command(i,command,true)?;
+                s.info("已请求 OMP 压缩上下文，等待运行时结果");Ok(())
+            })).child(btn(cx,"清理上下文…",I::Close,|s,_,_|{
+                s.chat_panel=Some(ChatPanel::ConfirmClear);Ok(())
+            })));
+            if self.chat_panel==Some(ChatPanel::ConfirmClear) {
+                d=d.child(card().p_2().border_color(rgb(RED))
+                    .child(text("清理当前 OMP 上下文？之后的任务不再使用之前的对话上下文。本地历史与原生会话文件保留，运行时会追加重置边界。"))
+                    .child(row().child(btn(cx,"取消",I::Close,|s,_,_|{s.chat_panel=Some(ChatPanel::Context);Ok(())}))
+                        .child(btn(cx,"确认清理",I::Check,move|s,_,_|{
+                            s.context_command(i,json!({"type":"clear_context"}),true)?;
+                            s.chat_panel=Some(ChatPanel::Context);
+                            s.info("已请求 OMP 清理上下文，等待真实结果");Ok(())
+                        }))));
+            }
+        }else{
+            d=d.child(hint("需要会话空闲、队列为空、没有定时任务或项目后台操作时才能修改上下文。"));
+        }
+        d.child(hint("压缩由 OMP 生成摘要，可能消耗模型额度；原始历史保留。分支操作会改变原生会话，目前不支持。"))
+    }
     pub fn chat(&mut self, w: &mut Window, cx: &mut C) -> Div {
         let Some(i) = self.session else { return col() };
         self.sync_approval_drafts(i, w, cx);
@@ -1117,15 +1384,6 @@ impl Studio {
                     .child(hint(
                         "仅在信任该项目时启用工具；默认每次询问，工具审批由 OMP 处理，工作台不会绕过确认。",
                     ))
-                    .child(row().child(self.input("attached")).child(btn(
-                        cx,
-                        "引用项目文件",
-                        I::File,
-                        move |s, w, cx| s.insert_file_reference(i, w, cx),
-                    )))
-                    .child(hint(
-                        "文件引用使用 OMP 的 @ 路径语法；附加文件则直接发送内容。",
-                    ))
                     .when(
                         live.is_some_and(|l| l.ready && !l.busy && l.requests.is_empty()),
                         |d| {
@@ -1149,6 +1407,14 @@ impl Studio {
                         },
                     ),
             );
+        }
+        let search_query=if self.chat_panel==Some(ChatPanel::Search){self.val("conversation_search",cx).trim().to_lowercase()}else{String::new()};
+        let matching=session.messages.iter().filter(|m|message_matches(m,&search_query)).count();
+        if self.chat_panel==Some(ChatPanel::Search){
+            body=body.child(card().p_3().gap_2().child(row().child(title("查找当前对话")).child(spacer())
+                .child(btn(cx,"关闭",I::Close,|s,_,_|{s.chat_panel=None;Ok(())})))
+                .child(self.input("conversation_search"))
+                .child(hint(format!("匹配 {matching} / {} 条消息；关闭搜索可恢复完整时间线",session.messages.len()))));
         }
         let mut messages = scroll_list("conversation")
             .track_scroll(&self.scroll)
@@ -1186,7 +1452,9 @@ impl Studio {
                     ),
             );
         }
+        if !search_query.is_empty()&&matching==0{messages=messages.child(hint("当前对话没有匹配的消息"));}
         for (j, m) in session.messages.iter().enumerate() {
+            if !message_matches(m,&search_query){continue;}
             let fold = matches!(m.role.as_str(), "思考" | "工具结果" | "调用工具");
             let open = !fold || self.expanded.contains(&(i, j));
             let mut msg = col()
@@ -1340,6 +1608,17 @@ impl Studio {
             }
         }
         body = body.child(messages);
+        match self.chat_panel {
+            Some(ChatPanel::References)=>body=body.child(self.reference_panel(i,cx)),
+            Some(ChatPanel::Prompts)=>body=body.child(self.prompts_panel(i,cx)),
+            Some(ChatPanel::Context|ChatPanel::ConfirmClear)=>body=body.child(self.context_panel(i,cx)),
+            _=>{}
+        }
+        body=body.child(group().flex_wrap()
+            .child(tab(cx,"@ 引用",self.chat_panel==Some(ChatPanel::References),|s,w,cx|s.toggle_chat_panel(ChatPanel::References,w,cx)))
+            .child(tab(cx,"输入历史",self.chat_panel==Some(ChatPanel::Prompts),|s,w,cx|s.toggle_chat_panel(ChatPanel::Prompts,w,cx)))
+            .child(tab(cx,"查找对话",self.chat_panel==Some(ChatPanel::Search),|s,w,cx|s.toggle_chat_panel(ChatPanel::Search,w,cx)))
+            .child(tab(cx,"上下文",matches!(self.chat_panel,Some(ChatPanel::Context|ChatPanel::ConfirmClear)),|s,w,cx|s.toggle_chat_panel(ChatPanel::Context,w,cx))));
         if self.show_picker {
             body = body.child(self.picker(i, cx));
         }
@@ -1418,6 +1697,7 @@ impl Studio {
                 .child(
                     click(cx, "models", |s, _, _| {
                         s.show_picker = !s.show_picker;
+                        if s.show_picker {s.chat_panel=None;s.reference_search.reset();}
                         Ok(())
                     })
                     .max_w(px(210.))
@@ -1527,26 +1807,33 @@ impl Studio {
             .child(list)
     }
     pub fn history(&self, cx: &C) -> Div {
-        let q = self.val("search", cx).to_lowercase();
+        let q = self.val("search", cx).trim().to_lowercase();
         let mut list = scroll_list("history");
         let mut total = 0;
         for i in self.store.session_order(None, self.archive) {
             let t = &self.store.sessions[i];
-            if !(t.title.to_lowercase().contains(&q)
-                || t.messages
-                    .iter()
-                    .any(|m| m.text.to_lowercase().contains(&q)))
-            {
-                continue;
-            }
-            total += 1;
+            let matched=if q.is_empty(){None}else{t.messages.iter().rev().find(|m|message_matches(m,&q))};
+            if !t.title.to_lowercase().contains(&q) && matched.is_none(){continue;}
+            let excerpt=matched.map(|m|{
+                let source=m.original_prompt.as_deref().filter(|p|p.to_lowercase().contains(&q)).unwrap_or(&m.text);
+                format!("{} · {}",m.role,message_excerpt(source,&q))
+            });
+            let selected_query=matched.map(|_|q.clone());
+            total+=1;
             list = list.child(
                 row()
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .py_2()
                     .child(
-                        click(cx, format!("load{i}"), move |s, w, cx| s.select(i, w, cx))
+                        click(cx, format!("load{i}"), move |s, w, cx| {
+                            s.select(i,w,cx)?;
+                            if let Some(query)=selected_query.as_ref(){
+                                s.chat_panel=Some(ChatPanel::Search);
+                                s.set("conversation_search",query.clone(),w,cx);
+                            }
+                            Ok(())
+                        })
                             .flex_1()
                             .min_w_0()
                             .p_2()
@@ -1563,7 +1850,8 @@ impl Studio {
                                         name(&t.project),
                                         t.last_activity(),
                                         t.messages.len()
-                                    ))),
+                                    )))
+                                    .when_some(excerpt,|d,value|d.child(hint(value).truncate())),
                             ),
                     )
                     .child(
@@ -1873,7 +2161,7 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 
 #[cfg(test)]
 mod tests {
-    use super::{payload, payload_mode, project_mention, string};
+    use super::{payload, payload_mode, prompt_history, message_matches, string};
     #[test]
     fn attachments_are_explicit_and_bounded() {
         let d = tempfile::tempdir().unwrap();
@@ -1902,12 +2190,18 @@ mod tests {
         );
     }
     #[test]
-    fn file_reference_is_quoted_and_project_bound() {
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("file name.txt");
-        std::fs::write(&f, "hello").unwrap();
-        assert_eq!(project_mention(d.path(), &f).unwrap(), "@\"file name.txt\"");
-        let external = tempfile::NamedTempFile::new().unwrap();
-        assert!(project_mention(d.path(), external.path()).is_err());
+    fn prompt_history_is_local_unique_and_never_uses_tool_output(){
+        let mut session=crate::data::Session::default();
+        session.add("你","original display\n附件 · readme.txt");
+        session.messages.last_mut().unwrap().original_prompt=Some("first input".into());
+        session.add("工具结果","first input should not be recalled");
+        session.add("你","first input");
+        session.messages.last_mut().unwrap().original_prompt=Some("first input".into());
+        session.add("发送失败","failure diagnostic");
+        session.messages.last_mut().unwrap().original_prompt=Some("retry input".into());
+        assert_eq!(prompt_history(&session,"").iter().map(|(_,s)|s.as_str()).collect::<Vec<_>>(),vec!["retry input","first input"]);
+        assert_eq!(prompt_history(&session,"first")[0].1,"first input");
+        assert!(message_matches(&session.messages[0],"first"));
+        assert!(message_matches(&session.messages[1],"工具结果"));
     }
 }

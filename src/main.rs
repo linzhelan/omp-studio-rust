@@ -113,6 +113,8 @@ struct Studio {
     attachments: HashMap<usize, Vec<PathBuf>>,
     chat_approvals: HashMap<(usize, String), chat::ApprovalDraft>,
     chat_mode: HashMap<usize, bool>,
+    chat_panel: Option<chat::ChatPanel>,
+    reference_search: chat::ReferenceSearch,
     split: bool,
     show_options: bool,
     show_picker: bool,
@@ -219,6 +221,8 @@ impl Studio {
             attachments: HashMap::new(),
             chat_approvals: HashMap::new(),
             chat_mode: HashMap::new(),
+            chat_panel: None,
+            reference_search: chat::ReferenceSearch::default(),
             terminals: vec![],
             term: 0,
             focus: cx.focus_handle(),
@@ -244,7 +248,10 @@ impl Studio {
             ("minutes", "分钟"),
             ("title", "对话名称"),
             ("model_search", "搜索已连接的模型"),
-            ("attached", "输入图片或文本路径"),
+            ("attached", "搜索项目文件或文件夹，或输入完整路径"),
+            ("prompt_history_search", "搜索发送过的输入"),
+            ("conversation_search", "搜索当前对话"),
+            ("compact_notes", "可选的压缩重点"),
             ("branch", "新分支名称"),
             ("tree", "新工作树的目录路径"),
             ("worker_prompt", "给子 Agent 的补充要求"),
@@ -296,6 +303,8 @@ impl Studio {
                 if matches!(ev, InputEvent::Change) {
                     if id == "prompt" {
                         this.keep_draft(cx);
+                    } else if id == "attached" {
+                        this.schedule_reference_search(cx);
                     }
                     cx.notify();
                 }
@@ -621,6 +630,7 @@ impl Studio {
         self.set("filter", "", w, cx);
         self.set("commit", "", w, cx);
         self.set("prompt", "", w, cx);
+        self.reset_chat_panel(w,cx);
         self.page = Home;
         self.dirty = true;
         Ok(())
@@ -727,6 +737,7 @@ impl Studio {
         self.set("title", self.store.sessions[i].title.clone(), w, cx);
         self.show_options = false;
         self.show_picker = false;
+        self.reset_chat_panel(w,cx);
         self.page = Chat;
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;

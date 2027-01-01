@@ -226,6 +226,7 @@ pub struct Live {
     pub logout_provider: String,
     pub open_urls: VecDeque<V>,
     pub state_data: V,
+    pub context_breakdown: V,
     pub commands: Vec<V>,
     pub worker_messages: HashMap<String, Vec<V>>,
     pub active_tools: Vec<V>,
@@ -248,6 +249,7 @@ struct Pending {
     command: String,
     reference: String,
     from_byte: u64,
+    enabled: Option<bool>,
     sent: Instant,
     warned: bool,
 }
@@ -1091,6 +1093,8 @@ impl Live {
                         | "follow_up"
                         | "resume"
                         | "compact"
+                        | "clear_context"
+                        | "set_auto_compaction"
                         | "login"
                         | "logout"
                         | "abort_and_deliver_queue"
@@ -1101,6 +1105,9 @@ impl Live {
     fn record_command(&mut self, id: &str, v: &V, user: bool) {
         let command = string(&v["type"]);
         let prompt = matches!(command, "prompt" | "abort_and_prompt");
+        if matches!(command,"prompt"|"abort_and_prompt"|"resume"|"steer"|"follow_up"|"compact"|"clear_context"|"set_model"|"cycle_model"|"set_auto_compaction") {
+            self.context_breakdown=V::Null;
+        }
         if user && prompt {
             if self.busy || !self.prompts.is_empty() || command == "abort_and_prompt" {
                 self.turn_failed = true;
@@ -1138,6 +1145,7 @@ impl Live {
                     .unwrap_or_default()
                     .into(),
                 from_byte: v["fromByte"].as_u64().unwrap_or_default(),
+                enabled: v["enabled"].as_bool(),
                 sent: Instant::now(),
                 warned: false,
             },
@@ -1176,7 +1184,11 @@ impl Live {
     }
 
     fn apply_state(&mut self, s: &mut Session, d: &V) {
-        self.current = model(&d["model"]);
+        let selected=model(&d["model"]);
+        if self.current!=selected || d["isStreaming"]==true || d["isCompacting"]==true {
+            self.context_breakdown=V::Null;
+        }
+        self.current = selected;
         if let Some(t) = d["configuredThinkingLevel"]
             .as_str()
             .or_else(|| d["thinkingLevel"].as_str())
@@ -1297,7 +1309,6 @@ impl Live {
                         | "set_slow_mode"
                         | "set_paused"
                         | "resume"
-                        | "clear_context"
                         | "abort"
                         | "abort_and_restore_queue"
                         | "abort_and_deliver_queue"
@@ -1312,6 +1323,47 @@ impl Live {
                                 self.runtime_active = true;
                             }
                             refresh = Some(json!({"type":"get_state"}));
+                        }
+                        "clear_context" => {
+                            // The official command resets context in-place, preserving
+                            // the local and native transcript files and UUID.
+                            if self.session_matches(s) {
+                                self.context_breakdown=V::Null;
+                                let dropped=d["droppedCount"].as_u64().map(|n|format!("（运行时报告移除 {n} 项）")).unwrap_or_default();
+                                s.add("上下文重置",format!("OMP 已清理当前上下文{dropped}。上方消息作为历史保留，不再用于后续上下文。"));
+                                self.last_status="OMP 上下文清理完成".into();
+                                self.unread=true;
+                            }
+                            refresh=Some(json!({"type":"get_state"}));
+                        }
+                        "compact" => {
+                            // Only a successful, correlated official response records
+                            // this boundary. A failed/skipped result is not a success.
+                            if self.session_matches(s) && d["summary"].is_string() {
+                                let before=d["tokensBefore"].as_u64().map(|n|format!("压缩前 {n} Tokens。")).unwrap_or_default();
+                                s.add("上下文压缩",format!("OMP 已生成上下文摘要。{before}原始对话历史保留。"));
+                                self.last_status="OMP 上下文压缩完成".into();
+                                self.unread=true;
+                            } else {
+                                self.last_status="OMP 未返回可核验的压缩结果".into();
+                            }
+                            self.context_breakdown=V::Null;
+                            refresh=Some(json!({"type":"get_state"}));
+                        }
+                        "set_auto_compaction" => {
+                            if let Some(enabled)=pending.as_ref().and_then(|p|p.enabled) {
+                                if self.state_data.is_object() {self.state_data["autoCompactionEnabled"]=json!(enabled);}
+                                self.last_status=if enabled{"OMP 已启用自动压缩"}else{"OMP 已关闭自动压缩"}.into();
+                            }
+                            self.context_breakdown=V::Null;
+                            refresh=Some(json!({"type":"get_state"}));
+                        }
+                        "get_context_breakdown" => {
+                            if self.session_matches(s)&&!self.runtime_active&&self.prompts.is_empty()&&self.queued_count==0
+                                &&d["contextWindow"].as_u64().is_some()&&d["categories"].is_array(){
+                                self.context_breakdown=redact(d);
+                                self.last_status="已读取 OMP 上下文分类用量".into();
+                            }
                         }
                         "get_available_thinking_levels" => {
                             self.thinking_levels = strings(&d["levels"])
@@ -1383,6 +1435,7 @@ impl Live {
                 }
             }
             "agent_start" => {
+                self.context_breakdown=V::Null;
                 self.legacy_yielded = false;
                 self.runtime_active = true;
                 self.streaming = true;
@@ -1617,12 +1670,15 @@ impl Live {
             "auto_retry_start" => self.last_status = "OMP 正在重试".into(),
             "auto_retry_end" if v["success"] == false => self.turn_failed = true,
             "manual_compaction_start" | "auto_compaction_start" => {
+                self.context_breakdown=V::Null;
                 self.runtime_active = true;
                 self.last_status = "正在整理上下文".into();
             }
             "manual_compaction_end" | "auto_compaction_end" => {
                 if v["aborted"] == true || v["errorMessage"].is_string() {
                     self.turn_failed = true;
+                } else if v["type"]=="auto_compaction_end" && v["result"]["summary"].is_string() && self.session_matches(s) {
+                    s.add("上下文压缩","OMP 自动生成了上下文摘要，原始历史保留。");
                 }
                 refresh = Some(json!({"type":"get_state"}));
             }
@@ -1820,6 +1876,33 @@ mod tests {
         l.apply(&mut s,json!({"type":"response","command":"set_model","id":"m","success":true,"data":{"provider":"p","id":"model"}}));
         assert_eq!(s.model, "p/model");
         assert_eq!(l.current, "p/model");
+    }
+    #[test]
+    fn context_updates_depend_on_verified_rpc_results() {
+        let mut s=session();
+        s.add("你","before clear");
+        let mut l=Live{session_id:s.id.clone(),..Default::default()};
+        l.record_command("clear-error",&json!({"type":"clear_context"}),true);
+        assert!(l.busy);
+        l.apply(&mut s,json!({"type":"response","command":"clear_context","id":"clear-error","success":false,"error":"session_busy"}));
+        assert!(!s.messages.iter().any(|m|m.role=="上下文重置"));
+        assert!(!l.busy);
+        l.record_command("clear-ok",&json!({"type":"clear_context"}),true);
+        l.apply(&mut s,json!({"type":"response","command":"clear_context","id":"clear-ok","success":true,"data":{"droppedCount":0}}));
+        assert_eq!(s.messages[0].text,"before clear");
+        assert_eq!(s.messages.iter().filter(|m|m.role=="上下文重置").count(),1);
+        assert_eq!(l.session_id,s.id);
+        l.record_command("compact-error",&json!({"type":"compact"}),true);
+        l.apply(&mut s,json!({"type":"response","command":"compact","id":"compact-error","success":false,"error":"not enough context"}));
+        assert!(!s.messages.iter().any(|m|m.role=="上下文压缩"));
+        l.record_command("compact-ok",&json!({"type":"compact"}),true);
+        l.apply(&mut s,json!({"type":"response","command":"compact","id":"compact-ok","success":true,"data":{"summary":"summary","tokensBefore":4000,"firstKeptEntryId":"entry"}}));
+        assert!(s.messages.iter().any(|m|m.role=="上下文压缩"));
+        l.record_command("breakdown",&json!({"type":"get_context_breakdown"}),true);
+        l.apply(&mut s,json!({"type":"response","command":"get_context_breakdown","id":"breakdown","success":true,"data":{"contextWindow":20000,"categories":[{"label":"user","tokens":200}]}}));
+        assert_eq!(l.context_breakdown["contextWindow"],20000);
+        l.record_command("p",&json!({"type":"prompt","message":"next"}),true);
+        assert!(l.context_breakdown.is_null());
     }
     #[test]
     fn chunk_sequence_verified_and_bounded() {
