@@ -124,10 +124,7 @@ impl Popout {
     fn answer(&mut self, id: &V, answer: V, cx: &mut Context<Self>) {
         let i = self.session;
         let result: Result<()> = self.studio.update(cx, |s, cx| {
-            s.agents
-                .get_mut(&i)
-                .context("连接已关闭")?
-                .respond(id, answer)?;
+            s.reply(i, id, answer)?;
             cx.notify();
             Ok(())
         });

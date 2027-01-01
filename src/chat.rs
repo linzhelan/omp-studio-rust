@@ -682,7 +682,7 @@ impl Studio {
                 .insert(key, ApprovalDraft::new(&q, w, cx));
         }
     }
-    fn reply(&mut self, i: usize, id: &V, value: V) -> Result<()> {
+    pub(crate) fn reply(&mut self, i: usize, id: &V, value: V) -> Result<()> {
         ensure!(
             !self.project_io_busy(&self.store.sessions[i].project),
             "等待项目快照操作完成"
@@ -1488,6 +1488,7 @@ impl Studio {
                         s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"remove_queued_message","queue":queue,"message":target}))
                     }).child(hint("移除"))))
                     .when(queue=="followUp" && first,|d|d.child(click(cx,format!("queue-promote-{i}-{n}"),move|s,_,_|{
+                        ensure!(!s.project_io_busy(&s.store.sessions[i].project), "等待项目快照操作完成");
                         s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"promote_queued_message","message":promote}))
                     }).child(hint("转向"))));
                 list = list.child(row);
@@ -1776,6 +1777,7 @@ impl Studio {
                     .when(can_stop,|d|d.child(btn(cx,format!("发送给 {id}"),I::ArrowUp,move |s,w,cx| {
                         let msg=s.val("worker_prompt",cx).trim().to_owned();
                         ensure!(!msg.is_empty(),"请先输入补充要求");
+                        ensure!(!s.project_io_busy(&s.store.sessions[i].project), "等待项目快照操作完成");
                         s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"steer_subagent","subagentId":send,"message":msg}))?;
                         s.set("worker_prompt","",w,cx);
                         Ok(())

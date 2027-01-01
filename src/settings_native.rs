@@ -489,6 +489,39 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
     let (mut root, old) = read_config(&path, true)?;
     let providers = map_at(&mut root, "providers")?;
     let exists = providers.contains_key(&edit.id);
+    // Built-in provider IDs can reuse native OAuth credentials. A newly configured custom
+    // endpoint must not shadow any native identity (presets use my-* IDs).
+    const RESERVED: &[&str] = &[
+        "openai",
+        "anthropic",
+        "google",
+        "gemini",
+        "deepseek",
+        "openrouter",
+        "openai-codex",
+        "google-gemini-cli",
+        "google-antigravity",
+        "github-copilot",
+        "azure-openai",
+        "amazon-bedrock",
+        "mistral",
+        "xai",
+        "groq",
+        "cerebras",
+        "huggingface",
+        "ollama",
+        "vercel-ai-gateway",
+        "together",
+        "opencode",
+        "kimi",
+        "moonshot",
+        "minimax",
+        "zai",
+    ];
+    ensure!(
+        exists || !RESERVED.contains(&edit.id.to_ascii_lowercase().as_str()),
+        "该 ID 属于运行时内置服务商，请使用独立 ID，例如 my-openai"
+    );
     ensure!(
         !exists || edit.editing.as_deref() == Some(edit.id.as_str()),
         "该服务商已存在，请从已配置列表选择编辑"
@@ -500,7 +533,12 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
     let config = provider.as_object_mut().context("旧配置格式不支持")?;
     let changed_url =
         exists && config.get("baseUrl").and_then(V::as_str) != Some(edit.url.as_str());
-    if changed_url {
+    let changed_api = exists && config.get("api").and_then(V::as_str) != Some(edit.api.as_str());
+    if changed_url || changed_api {
+        ensure!(
+            !RESERVED.contains(&edit.id.to_ascii_lowercase().as_str()),
+            "内置服务商不可重定向，请新建独立 ID"
+        );
         ensure!(
             edit.auth != Auth::Retain,
             "更改服务地址时需重新指定认证方式"
@@ -508,6 +546,9 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
         ensure!(
             !config.contains_key("headers")
                 && !config.contains_key("modelOverrides")
+                && !config
+                    .get("discovery")
+                    .is_some_and(|d| d.get("headers").is_some())
                 && !config
                     .get("models")
                     .and_then(V::as_array)
@@ -549,7 +590,7 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
         };
         let entry = config.entry("discovery").or_insert_with(|| json!({}));
         let obj = entry.as_object_mut().context("已有 discovery 格式不支持")?;
-        if changed_url || !exists || obj.get("type").is_none() {
+        if changed_url || changed_api || !exists || obj.get("type").is_none() {
             obj.insert("type".into(), json!(d));
         }
     } else {

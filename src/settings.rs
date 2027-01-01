@@ -151,18 +151,24 @@ impl Studio {
         let agent = inv.agent.clone();
         let project = self.project.clone();
         let p = project.clone();
+        let ticket = self.begin_project_io(&p, "配置写入")?;
+        self.invalidate_project_snapshots(&p, "任务期间更改项目配置");
         let runtime = self.store.runtime.clone();
         let r = runtime.clone();
         self.settings_panel.busy = true;
         self.job(
             move || {
-                let result = work(&agent, &project);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&agent, &project)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("配置后台操作异常终止")));
                 let inventory = result
                     .is_ok()
                     .then(|| native::inventory(runtime, project, false));
                 Ok((result, inventory))
             },
             move |s, (result, inventory)| {
+                s.end_project_io(&p, ticket);
                 s.settings_panel.busy = false;
                 if s.project != p || s.store.runtime != r {
                     s.settings_panel.attempted = false;
@@ -197,6 +203,8 @@ impl Studio {
         w: &mut Window,
         cx: &mut C,
     ) -> Result<()> {
+        ensure!(!self.project_io_busy(&self.project), "等待项目快照操作完成");
+        self.invalidate_project_snapshots(&self.project.clone(), "任务期间启动 OMP 配置终端");
         let binary = rpc::resolve_binary(self.store.runtime.trim())?;
         let term = Terminal::omp(
             &self.project,
