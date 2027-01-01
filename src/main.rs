@@ -6,6 +6,7 @@ mod editor_find;
 mod file_tree;
 mod git_ai;
 mod media;
+mod native_fork;
 mod popout;
 mod rpc;
 mod settings;
@@ -128,6 +129,7 @@ struct Studio {
     snapshot: Option<timeline::Review>,
     pending_snapshots: HashMap<usize, (String, u64)>,
     finishing_snapshots: HashMap<usize, (String, u64)>,
+    forking_sessions: HashSet<usize>,
     project_io: HashMap<PathBuf, (u64, &'static str)>,
     project_io_ticket: u64,
     files: Vec<PathBuf>,
@@ -264,6 +266,7 @@ impl Studio {
             snapshot: None,
             pending_snapshots: HashMap::new(),
             finishing_snapshots: HashMap::new(),
+            forking_sessions: HashSet::new(),
             project_io: HashMap::new(),
             project_io_ticket: 0,
             files: vec![],
@@ -991,6 +994,7 @@ impl Studio {
         Ok(())
     }
     fn ensure_idle_session(&self, i: usize) -> Result<()> {
+        ensure!(!self.forking_sessions.contains(&i), "原生会话分支正在核验，请等待");
         let session = self.store.sessions.get(i).context("找不到会话")?;
         ensure!(
             !self

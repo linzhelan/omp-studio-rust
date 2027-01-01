@@ -141,6 +141,20 @@ impl Default for Store {
     }
 }
 
+/// Persisted proof of a native OMP fork; the aggregate baseline belongs
+/// to its parent and must not be counted a second time.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct ForkOrigin {
+    pub parent_id: String,
+    pub native_file: PathBuf,
+    pub inherited_tokens: u64,
+    pub inherited_cost: f64,
+    #[serde(default)]
+    pub recorded_tokens: u64,
+    #[serde(default)]
+    pub recorded_cost: f64,
+}
+
 #[derive(Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct Session {
@@ -164,6 +178,9 @@ pub struct Session {
     pub tokens: u64,
     pub cost: f64,
     pub scheduled: Option<(i64, String)>,
+    pub fork_origin: Option<ForkOrigin>,
+    /// File identity confirmed during a native fork, including its source.
+    pub native_session_file: Option<PathBuf>,
 }
 #[derive(Deserialize, Serialize, Clone, Default)]
 #[serde(default)]
@@ -351,6 +368,35 @@ pub fn name(p: &Path) -> String {
         .into()
 }
 impl Session {
+    /// Whole-fork OMP v19.9.2 statistics include the copied transcript.
+    /// Keep the delta above its verified baseline; never lower the branch's
+    /// directly reported new usage if native context is compacted or edited.
+    pub fn record_runtime_usage(&mut self, tokens: u64, cost: Option<f64>) {
+        if let Some(origin) = &mut self.fork_origin {
+            // Aggregate refreshes can arrive just before a message_end event:
+            // increment only the new-event counter, not the aggregate delta.
+            origin.recorded_tokens = origin.recorded_tokens.saturating_add(tokens);
+            self.tokens = self.tokens.max(origin.recorded_tokens);
+            if let Some(value) = cost {
+                origin.recorded_cost = (origin.recorded_cost+value).min(f64::MAX);
+                self.cost = self.cost.max(origin.recorded_cost);
+            }
+        } else {
+            self.tokens = self.tokens.saturating_add(tokens);
+            if let Some(value) = cost { self.cost = (self.cost+value).min(f64::MAX); }
+        }
+    }
+
+    pub fn apply_runtime_usage(&mut self, tokens: Option<u64>, cost: Option<f64>) {
+        if let Some(origin) = &self.fork_origin {
+            if let Some(value) = tokens { self.tokens = self.tokens.max(value.saturating_sub(origin.inherited_tokens)); }
+            if let Some(value) = cost { self.cost = self.cost.max((value-origin.inherited_cost).max(0.)); }
+        } else {
+            if let Some(value) = tokens { self.tokens = value; }
+            if let Some(value) = cost { self.cost = value; }
+        }
+    }
+
     pub fn add(&mut self, role: &str, text: impl Into<String>) {
         let mut text = text.into();
         if text.len() > 200000 {
