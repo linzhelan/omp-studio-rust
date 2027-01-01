@@ -1,0 +1,32 @@
+name: Experimental namespaced Windows credential slot (negative isolation proof)
+on:
+  push:
+    branches: [phase7-env-vault-proof]
+    paths:
+      - experiments/env-vault-isolation/**
+      - .github/workflows/experimental-env-vault-windows.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  disposable-windows-vault:
+    if: github.ref == 'refs/heads/phase7-env-vault-proof'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile standalone synthetic-only Rust probe
+        shell: pwsh
+        run: |
+          rustc --version
+          rustc --edition 2024 experiments/env-vault-isolation/wincred-probe.rs -o "$env:RUNNER_TEMP/omp-studio-wincred-probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Probe build failed" }
+      - name: Check disposable slot roundtrip and same-user visibility
+        shell: pwsh
+        run: |
+          try {
+            & "$env:RUNNER_TEMP/omp-studio-wincred-probe.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Disposable slot probe failed" }
+          } finally {
+            Remove-Item "$env:RUNNER_TEMP/omp-studio-wincred-probe.exe" -Force -ErrorAction SilentlyContinue
+          }
