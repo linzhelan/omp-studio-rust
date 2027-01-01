@@ -1094,7 +1094,7 @@ impl Studio {
                     ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
                     s.store.readonly=false;s.dirty=true;s.save();Ok(())
                 })))
-                .child(note("仅对话不会加载项目扩展和工具；工具模式仅应在信任项目、运行时与配置时开启。",DIM)))
+                .child(note("仅对话不会默认加载项目扩展和工具；主动执行原生指令仍可能启动子进程。工具模式仅应在信任项目、运行时与配置时开启。",DIM)))
             .child(card().child(section_title("工具审批","Studio 使用原生 OMP 权限机制，不提供自动代为同意的选项。"))
                 .child(settings_row().child(choice(cx,"approval-ask","每次询问",!self.store.follow_runtime_approval,|s,_,_|{
                     ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
@@ -2138,7 +2138,7 @@ impl Studio {
             .child(choice(cx,"auth-none","无认证 / 本地",state.provider_auth==Auth::None,|s,_,_|{s.settings_panel.provider_auth=Auth::None;Ok(())}))
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
             .when(state.provider_auth==Auth::Env,|d|d.child(field(self,"provider_env","API Key 环境变量名（如 MY_PROVIDER_KEY，不填写密钥本身）")))
-            .child(hint("内置服务商请使用 Runtime 页面的 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 设置表单不采集密钥。工具启用的 OMP 会话启动的命令可能继承环境变量，请仅在可信环境中使用。"))
+            .child(hint("内置服务商请使用 Runtime 页面的 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 不采集密钥。环境变量不提供隔离：原生 shell、MCP 和扩展可能继承；仅对话模式中主动执行相关原生命令仍可能暴露变量。请只在完全可信配置中使用。"))
             .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
             .child(field(self,"provider_label","模型显示名（可选）"))
             .child(settings_row().child(field(self,"provider_context","上下文 Token").flex_1().min_w(px(140.)))

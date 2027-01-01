@@ -96,3 +96,5 @@ cargo build --release --locked
 - [x] 第六轮：纯文本问题的原生独立分支修改 / 重答（fork 后仅在已验证子会话回到问题之前，预填独立草稿，不自动发送），普通重发明确区分追加；官方 OMP + localhost fixture 和节点验证单测通过。
 - [x] 第六轮：Linux 真实 GPUI 历史消息入口、原生选择确认、独立草稿、显式发送、原历史及用量保留的点击回归。
 - [ ] 第六轮：Windows 实机；图片/复杂 prelude 的安全原生草稿恢复。
+
+第六轮新增真实 Windows ConPTY（中文输入输出、颜色、选区、尺寸及重启）验收、无 Git 普通目录快照实际 GUI、原生问题修改分支与大图附件实际 GUI/localhost 模型验证；独立版本 Runtime 已通过实际 Linux 官方二进制安装诊断，Windows 真实 fixture 门禁已加入；安全凭据仍处于实验，必须解决完整运行生命周期以后才开放 GUI 真密钥。

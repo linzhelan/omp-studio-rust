@@ -17,7 +17,7 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 缺少或需要更新独立 OMP 时，可在「设置 → Runtime」检查官方稳定发行、下载并校验、明确安装到新版本目录，再单独确认选用与诊断；旧路径和随 Studio 的 Runtime 保留，支持恢复上一设置。更新时可从「设置 → 关于与更新」主动检查官方发行、继续下载并校验，再确认打开文件所在目录；第五版起可自愿开启每日官方发行元数据检测，默认关闭，不自动下载安装；先正常退出 Studio / OMP 后手动安装或解压，不需要终端命令。详细见 [更新与安全安装交接](docs/UPDATING.md)。
 
-启用工具的会话默认使用 OMP 原生「每次询问」审批；可显式选择遵循已有 OMP 权限设置。工具可能执行命令、修改项目并连接外部服务。只想聊天时，在「设置」中选「仅对话」再新建会话。发送附件和提示会将内容交给所选模型。请勿附带密钥。
+启用工具的会话默认使用 OMP 原生「每次询问」审批；可显式选择遵循已有 OMP 权限设置。工具可能执行命令、修改项目并连接外部服务。只想聊天时，在「设置」中选「仅对话」再新建会话。 仅对话不等同于秘密隔离，主动调用原生 shell/MCP 等指令仍可能启动子进程；环境变量凭据可能被继承，只使用完全可信的配置。发送附件和提示会将内容交给所选模型。请勿附带密钥。
 
 ## 已实现的工作流程
 
@@ -72,6 +72,21 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 ![实际 OMP 原生技能加载及聊天回复](docs/skills-smoke/gui-native-skill.png)
 
 ![版本检测重启后节流（网络失败测试）](docs/update-watch-restart-throttled.png)
+
+第六轮实际界面与协议验收：
+
+- [无 Git 的普通目录真实写入、审查及恢复](docs/PLAIN-NO-GIT.md)
+- [原生问题修改 / 重答历史分支](docs/NATIVE-FORK.md)
+- [附件原生协议及大图实际 GUI 验收](docs/ATTACHMENTS-GUI-SMOKE.md)
+- [独立 Runtime 管理](docs/RUNTIME-INSTALL.md)
+- [真实 Windows ConPTY 验证](docs/CONPTY.md)
+
+![没有 Git 的普通目录真实代码修改审查](docs/screenshots/phase6-no-git/diff.png)
+
+![真实原生修改分支独立预填草稿](docs/screenshots/phase6-message-edit-draft.png)
+
+![大图片原始和候选压缩内容的真实界面](docs/screenshots/attachments/03-preview.png)
+
 
 
 [性能实测数据和截图](docs/PERFORMANCE.md)（合成历史，Linux 软件 Vulkan，不代表 Windows 的硬件性能）。

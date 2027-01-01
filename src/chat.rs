@@ -2755,7 +2755,7 @@ impl Studio {
                 review = review.child(
                     col()
                         .gap_1()
-                        .child(text(&offer.label).truncate())
+                        .child(text(&offer.label).w_full().min_w_0().truncate())
                         .child(
                             row()
                                 .flex_wrap()
