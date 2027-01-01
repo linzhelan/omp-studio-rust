@@ -1,18 +1,39 @@
 use crate::rpc::command;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
+    collections::HashSet,
+    fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::mpsc::{Receiver, sync_channel},
     thread,
 };
 
-pub fn files(root: &Path, query: &str) -> Vec<PathBuf> {
-    let q = query.to_lowercase();
-    let mut list: Vec<_> = ignore::WalkBuilder::new(root)
+const FILE_LIMIT: usize = 500;
+const HIT_LIMIT: usize = 150;
+const SCAN_LIMIT: usize = 100_000;
+const SEARCH_BYTE_BUDGET: u64 = 128 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct FileList {
+    pub paths: Vec<PathBuf>,
+    pub directories: HashSet<PathBuf>,
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+pub struct SearchResults {
+    pub hits: Vec<(PathBuf, usize, String)>,
+    pub truncated: bool,
+}
+
+fn walk(start: &Path, depth: Option<usize>) -> ignore::Walk {
+    ignore::WalkBuilder::new(start)
         .hidden(false)
         .require_git(false)
+        .max_depth(depth)
+        .follow_links(false)
         .filter_entry(|e| {
             e.depth() == 0
                 || !matches!(
@@ -21,40 +42,195 @@ pub fn files(root: &Path, query: &str) -> Vec<PathBuf> {
                 )
         })
         .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| e.path().strip_prefix(root).ok().map(Path::to_owned))
-        .filter(|p| p.to_string_lossy().to_lowercase().contains(&q))
-        .take(500)
-        .collect();
-    list.sort();
-    list
 }
-pub fn search(root: &Path, q: &str) -> Vec<(PathBuf, usize, String)> {
-    let mut hits = vec![];
-    if q.is_empty() {
-        return hits;
-    }
-    let query = q.to_lowercase();
-    for path in files(root, "") {
-        let full = root.join(&path);
-        if !full.metadata().is_ok_and(|m| m.len() < 1_000_000) {
+
+fn inside_directory(root: &Path, relative: &Path) -> Result<(PathBuf, PathBuf)> {
+    let root = root.canonicalize()?;
+    ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "目录必须是项目内的相对路径"
+    );
+    let path = root.join(relative);
+    let target = path.canonicalize()?;
+    ensure!(
+        target.starts_with(&root) && target.is_dir() && target == path,
+        "只能访问项目内的真实目录"
+    );
+    Ok((root, target))
+}
+
+/// 仅加载当前目录一层；进入子目录后再读取内容，不预遍历整棵树。
+pub fn directory(root: &Path, relative: &Path) -> Result<FileList> {
+    let (root, target) = inside_directory(root, relative)?;
+    let mut result = FileList::default();
+    for entry in walk(&target, Some(1)).filter_map(Result::ok) {
+        if entry.depth() == 0 {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(full) {
-            for (n, l) in text.lines().enumerate() {
-                if l.to_lowercase().contains(&query) {
-                    hits.push((path.clone(), n + 1, l.trim().chars().take(120).collect()));
-                    if hits.len() == 150 {
-                        return hits;
-                    }
-                }
+        let Some(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        if result.paths.len() >= FILE_LIMIT {
+            result.truncated = true;
+            break;
+        }
+        if kind.is_dir() {
+            result.directories.insert(path.to_owned());
+        }
+        result.paths.push(path.to_owned());
+    }
+    result.paths.sort_by(|a, b| {
+        result
+            .directories
+            .contains(b)
+            .cmp(&result.directories.contains(a))
+            .then_with(|| a.cmp(b))
+    });
+    Ok(result)
+}
+
+/// 文件名搜索遍历完整的忽略规则树，而不是当前视图或前 500 个文件。
+pub fn find_files(root: &Path, query: &str) -> Result<FileList> {
+    let root = root.canonicalize()?;
+    let q = query.trim().to_lowercase();
+    let mut result = FileList::default();
+    for (n, entry) in walk(&root, None).enumerate() {
+        if n >= SCAN_LIMIT {
+            result.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        if !path.to_string_lossy().to_lowercase().contains(&q) {
+            continue;
+        }
+        if result.paths.len() >= FILE_LIMIT {
+            result.truncated = true;
+            break;
+        }
+        result.paths.push(path.to_owned());
+    }
+    result.paths.sort();
+    Ok(result)
+}
+
+pub fn search_content(root: &Path, q: &str) -> Result<SearchResults> {
+    let root = root.canonicalize()?;
+    let mut result = SearchResults::default();
+    if q.is_empty() {
+        return Ok(result);
+    }
+    let query = q.to_lowercase();
+    let mut bytes = 0u64;
+    for (n, entry) in walk(&root, None).enumerate() {
+        if n >= SCAN_LIMIT || bytes >= SEARCH_BYTE_BUDGET {
+            result.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        let Ok(target) = entry.path().canonicalize() else {
+            continue;
+        };
+        if !target.starts_with(&root) || target != entry.path() {
+            continue;
+        }
+        if !target
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 1_000_000)
+        {
+            continue;
+        }
+        let Ok(file) = fs::File::open(target) else {
+            continue;
+        };
+        let mut buffer = Vec::new();
+        if file.take(1_000_001).read_to_end(&mut buffer).is_err() {
+            continue;
+        }
+        bytes += buffer.len() as u64;
+        if buffer.len() > 1_000_000 || buffer.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(buffer) else {
+            continue;
+        };
+        for (line, value) in text.lines().enumerate() {
+            let lower = value.to_lowercase();
+            if !lower.contains(&query) {
+                continue;
             }
+            if result.hits.len() == HIT_LIMIT {
+                result.truncated = true;
+                return Ok(result);
+            }
+            // 保留命中附近的上下文，而不是只截取超长行的开头。
+            let summary = match lower.find(&query) {
+                Some(offset) if offset > 50 => {
+                    let start =
+                        value.floor_char_boundary(offset.min(value.len()).saturating_sub(40));
+                    format!("…{}", value[start..].chars().take(160).collect::<String>())
+                }
+                _ => value.trim().chars().take(160).collect(),
+            };
+            result.hits.push((path.to_owned(), line + 1, summary));
         }
     }
-    hits
+    Ok(result)
 }
-pub fn git(root: &Path, args: &[&str]) -> Result<String> {
+
+/// 新建仅允许一个文件名，不跟随目录链接、不覆盖已存在的文件。
+pub fn create_entry(
+    root: &Path,
+    relative: &Path,
+    name: &str,
+    is_directory: bool,
+) -> Result<PathBuf> {
+    let (root, target) = inside_directory(root, relative)?;
+    ensure!(
+        !name.trim().is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', ':', '\0'])
+            && !name.ends_with(['.', ' '])
+            && !name.eq_ignore_ascii_case(".git"),
+        "请输入一个有效的文件名，不包含目录分隔符"
+    );
+    let path = target.join(name);
+    if is_directory {
+        fs::create_dir(&path)?;
+    } else {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+    }
+    Ok(path.strip_prefix(root)?.to_owned())
+}
+
+fn git_raw(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command("git")
         .current_dir(root)
         .args(["--no-pager", "--literal-pathspecs", "-c", "color.ui=false"])
@@ -64,17 +240,63 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     ensure!(
         output.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout)
+        } else {
+            String::from_utf8_lossy(&output.stderr)
+        }
     );
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
+
+pub fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_raw(root, args)?).into_owned())
+}
+
+#[derive(Clone)]
+pub struct Commit {
+    pub oid: String,
+    pub abbreviated: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
+}
+
 #[derive(Default)]
 pub struct Repo {
     pub branch: String,
+    pub branch_name: String,
+    pub upstream: String,
     pub changes: Vec<(String, String)>,
     pub log: String,
+    pub commits: Vec<Commit>,
+    pub branches: Vec<String>,
+    pub remotes: Vec<String>,
     pub trees: String,
 }
+
+fn parse_status(raw: &str) -> Result<(String, Vec<(String, String)>)> {
+    let mut lines = raw.split('\0');
+    let branch = lines
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("## ")
+        .to_owned();
+    let mut changes = Vec::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        ensure!(
+            line.as_bytes().get(2) == Some(&b' '),
+            "无法解析 Git 文件状态"
+        );
+        let code = line.get(..2).context("无效的 Git 状态")?;
+        let path = line.get(3..).context("无效的 Git 路径")?;
+        if !path.is_empty() {
+            changes.push((code.into(), path.into()));
+        }
+    }
+    Ok((branch, changes))
+}
+
 impl Repo {
     pub fn read(root: &Path) -> Result<Self> {
         ensure!(
@@ -83,47 +305,156 @@ impl Repo {
                 .is_empty(),
             "请打开 Git 仓库根目录以查看变更"
         );
-        let raw = git(
+        let raw = git_raw(
             root,
             &[
                 "status",
+                "--porcelain=v1",
                 "-z",
                 "-b",
                 "--no-renames",
                 "--untracked-files=all",
             ],
         )?;
-        let mut lines = raw.split('\0');
-        let branch = lines
-            .next()
-            .unwrap_or("")
-            .trim_start_matches("## ")
+        // 路径不能有损转换。若有无法表示的文件名，提示使用系统 Git 处理。
+        let (branch, changes) = parse_status(
+            std::str::from_utf8(&raw).context("存在非 UTF-8 文件名，请用系统 Git 处理")?,
+        )?;
+        let branch_name = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .unwrap_or_default()
+            .trim()
             .to_owned();
-        let changes = lines
-            .filter_map(|line| Some((line.get(..2)?.into(), line.get(3..)?.into())))
-            .collect();
-        let log = git(
+        let upstream = git(
+            root,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        )
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+        let branches = git(
+            root,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+        )?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        let remotes = git(root, &["remote"])?.lines().map(str::to_owned).collect();
+        let raw_log = git(
             root,
             &[
                 "log",
-                "-30",
-                "--format=%h   %ad    %s  ·  %an",
+                "-50",
+                "-z",
+                "--format=%H%x00%h%x00%ad%x00%an%x00%s",
                 "--date=short",
             ],
         )
         .unwrap_or_default();
+        let fields: Vec<_> = raw_log.split_terminator('\0').collect();
+        let commits: Vec<_> = fields
+            .chunks_exact(5)
+            .map(|f| Commit {
+                oid: f[0].into(),
+                abbreviated: f[1].into(),
+                date: f[2].into(),
+                author: f[3].into(),
+                subject: f[4].into(),
+            })
+            .collect();
+        let log = commits
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}   {}    {}  ·  {}",
+                    c.abbreviated, c.date, c.subject, c.author
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let trees = git(root, &["worktree", "list"]).unwrap_or_default();
         Ok(Self {
             branch,
+            branch_name,
+            upstream,
             changes,
             log,
+            commits,
+            branches,
+            remotes,
             trees,
         })
     }
+
+    pub fn staged(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|(status, _)| !matches!(status.as_bytes().first().copied(), Some(b' ' | b'?')))
+            .count()
+    }
 }
+
+pub fn validate_branch(root: &Path, name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && !name.starts_with('-') && !name.contains("@{"),
+        "请输入有效的分支名"
+    );
+    git(root, &["check-ref-format", "--branch", name])?;
+    Ok(())
+}
+
+/// 普通 push 仅发送当前分支到它的上游；新分支则由用户明确选择远程名称。
+pub fn push_current(root: &Path, publish_remote: Option<&str>) -> Result<String> {
+    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .context("当前为分离 HEAD，不能直接推送")?;
+    let branch = branch.trim();
+    validate_branch(root, branch)?;
+    let (remote, target, publish) = if let Some(remote) = publish_remote {
+        ensure!(
+            git(root, &["remote"])?.lines().any(|r| r == remote),
+            "远程仓库不存在"
+        );
+        (remote.to_owned(), format!("refs/heads/{branch}"), true)
+    } else {
+        let remote_key = format!("branch.{branch}.remote");
+        let merge_key = format!("branch.{branch}.merge");
+        let remote = git(root, &["config", "--get", &remote_key]).context("此分支尚未设置上游")?;
+        let target = git(root, &["config", "--get", &merge_key]).context("此分支尚未设置上游")?;
+        (remote.trim().into(), target.trim().into(), false)
+    };
+    ensure!(
+        !remote.is_empty()
+            && !remote.starts_with('-')
+            && target.starts_with("refs/heads/")
+            && !target.contains(char::is_whitespace),
+        "上游分支配置无效"
+    );
+    let spec = format!("HEAD:{target}");
+    let mut args = vec!["push"];
+    if publish {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", remote.as_str(), spec.as_str()]);
+    git(root, &args)
+}
+
+fn bounded_patch(mut patch: String) -> String {
+    if patch.len() > 400_000 {
+        patch.truncate(patch.floor_char_boundary(400_000));
+        patch.push_str("\n… 差异已截短，请使用系统 Git 查看完整内容");
+    }
+    patch
+}
+
 pub fn diff(root: &Path, file: &str, status: &str) -> Result<String> {
     if status == "??" {
-        return Ok(crate::data::Document::open(root, Path::new(file))?.original);
+        return Ok(bounded_patch(
+            crate::data::Document::open(root, Path::new(file))?.original,
+        ));
     }
     let mut body = String::new();
     for (i, title) in ["已暂存", "工作区"].iter().enumerate() {
@@ -137,29 +468,174 @@ pub fn diff(root: &Path, file: &str, status: &str) -> Result<String> {
             body.push_str(&format!("── {title} ──\n{patch}\n"));
         }
     }
-    Ok(body)
+    Ok(bounded_patch(body))
+}
+
+pub fn commit_detail(root: &Path, oid: &str) -> Result<String> {
+    ensure!(
+        (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的提交 ID"
+    );
+    Ok(bounded_patch(git(
+        root,
+        &[
+            "show",
+            "--format=fuller",
+            "--stat",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            oid,
+            "--",
+        ],
+    )?))
+}
+
+#[derive(Clone)]
+enum Launch {
+    Shell(String),
+    Omp {
+        runtime: String,
+        label: String,
+        args: Vec<String>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TerminalStyle {
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+}
+
+pub struct TerminalSpan {
+    pub text: String,
+    pub width: u16,
+    pub style: TerminalStyle,
+}
+
+const TERM_FG: u32 = 0xd9e2ec;
+pub const TERM_BG: u32 = 0x131722;
+const ANSI: [u32; 16] = [
+    0x252936, 0xd76d79, 0x8acb88, 0xe8c37a, 0x7d9ee8, 0xcb92da, 0x82ced2, 0xd5d9e1, 0x70788a,
+    0xff8b96, 0xa9e5a1, 0xffdc91, 0x9db8ff, 0xe8b4f1, 0xb3e7ea, 0xffffff,
+];
+fn color(value: vt100::Color, default: u32) -> u32 {
+    match value {
+        vt100::Color::Default => default,
+        vt100::Color::Rgb(r, g, b) => (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+        vt100::Color::Idx(n) if n < 16 => ANSI[n as usize],
+        vt100::Color::Idx(n) if n < 232 => {
+            let n = n - 16;
+            let level = |c: u8| if c == 0 { 0u32 } else { 55 + u32::from(c) * 40 };
+            (level(n / 36) << 16) | (level(n / 6 % 6) << 8) | level(n % 6)
+        }
+        vt100::Color::Idx(n) => {
+            let v = 8 + u32::from(n - 232) * 10;
+            (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+/// 独立可测的按键编码：兼容应用光标模式、Ctrl 组合键和 Unicode 字符。
+pub fn terminal_key(
+    key: &str,
+    text: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    app_cursor: bool,
+) -> String {
+    if ctrl && alt && text.is_some_and(|s| !s.is_empty() && s.chars().all(|c| !c.is_control())) {
+        // Windows AltGr（常用于输入多语言字符）不应被误判为 Ctrl 控制码。
+        return text.unwrap_or_default().to_owned();
+    }
+    if ctrl {
+        let control = match key {
+            "space" | "@" => Some(0),
+            "[" => Some(27),
+            "\\" => Some(28),
+            "]" => Some(29),
+            "^" => Some(30),
+            "_" => Some(31),
+            "?" => Some(127),
+            _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => {
+                Some(key.as_bytes()[0] & 31)
+            }
+            _ => None,
+        };
+        if let Some(byte) = control {
+            return (byte as char).to_string();
+        }
+    }
+    let cursor_prefix = if app_cursor { "\x1bO" } else { "\x1b[" };
+    let special = match key {
+        "enter" => "\r",
+        "space" => " ",
+        "backspace" => "\x7f",
+        "escape" => "\x1b",
+        "up" => return format!("{cursor_prefix}A"),
+        "down" => return format!("{cursor_prefix}B"),
+        "right" => return format!("{cursor_prefix}C"),
+        "left" => return format!("{cursor_prefix}D"),
+        "tab" if shift => "\x1b[Z",
+        "tab" => "\t",
+        "delete" => "\x1b[3~",
+        "insert" => "\x1b[2~",
+        "home" => "\x1b[H",
+        "end" => "\x1b[F",
+        "pageup" => "\x1b[5~",
+        "pagedown" => "\x1b[6~",
+        "f1" => "\x1bOP",
+        "f2" => "\x1bOQ",
+        "f3" => "\x1bOR",
+        "f4" => "\x1bOS",
+        "f5" => "\x1b[15~",
+        "f6" => "\x1b[17~",
+        "f7" => "\x1b[18~",
+        "f8" => "\x1b[19~",
+        "f9" => "\x1b[20~",
+        "f10" => "\x1b[21~",
+        "f11" => "\x1b[23~",
+        "f12" => "\x1b[24~",
+        _ if ctrl => "",
+        _ => text.unwrap_or_else(|| if key.chars().count() == 1 { key } else { "" }),
+    };
+    if alt && !special.is_empty() && !special.starts_with('\x1b') {
+        format!("\x1b{special}")
+    } else {
+        special.to_owned()
+    }
 }
 
 pub struct Terminal {
+    pub id: uuid::Uuid,
     pub project: PathBuf,
     pub label: String,
-    _master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    launch: Launch,
+    master: Box<dyn MasterPty + Send>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    writer: std::sync::mpsc::SyncSender<Vec<u8>>,
     rx: Receiver<Vec<u8>>,
     parser: vt100::Parser,
+    selection: Option<((u16, u16), (u16, u16))>,
     pub closed: bool,
+    pub exit: String,
 }
 impl Terminal {
     pub fn start(project: &Path, host: &str) -> Result<Self> {
         let mut c = if host == "WSL" {
+            ensure!(cfg!(windows), "WSL 仅适用于 Windows");
             CommandBuilder::new("wsl.exe")
         } else if !host.is_empty() {
             ensure!(
-                !host.starts_with('-') && !host.contains(char::is_whitespace),
+                !host.starts_with('-')
+                    && !host.contains(char::is_whitespace)
+                    && !host.chars().any(char::is_control),
                 "请填写 SSH 主机名，例如 me@example.org"
             );
             let mut c = CommandBuilder::new("ssh");
+            // 用户输入仅作为 host 单一参数，而不是一条 shell 命令。
             c.arg(host);
             c
         } else if cfg!(windows) {
@@ -168,7 +644,7 @@ impl Terminal {
             CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()))
         };
         c.cwd(project);
-        Self::spawn(project, host, c)
+        Self::spawn(project, host, Launch::Shell(host.into()), c)
     }
     pub fn omp(project: &Path, runtime: &str, label: &str, args: &[&str]) -> Result<Self> {
         let mut c = CommandBuilder::new(crate::rpc::binary(runtime));
@@ -178,9 +654,18 @@ impl Terminal {
         } else {
             dirs::home_dir().unwrap_or_else(std::env::temp_dir)
         });
-        Self::spawn(project, label, c)
+        Self::spawn(
+            project,
+            label,
+            Launch::Omp {
+                runtime: runtime.into(),
+                label: label.into(),
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+            },
+            c,
+        )
     }
-    fn spawn(project: &Path, host: &str, mut c: CommandBuilder) -> Result<Self> {
+    fn spawn(project: &Path, host: &str, launch: Launch, mut c: CommandBuilder) -> Result<Self> {
         let pair = native_pty_system().openpty(PtySize {
             rows: 28,
             cols: 90,
@@ -190,7 +675,7 @@ impl Terminal {
         c.env("TERM", "xterm-256color");
         let child = pair.slave.spawn_command(c)?;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
         let (tx, rx) = sync_channel(100);
         thread::spawn(move || {
             let mut buf = [0; 8192];
@@ -200,38 +685,152 @@ impl Terminal {
                 }
             }
         });
+        // 大段粘贴或慢速 SSH 写入不能阻塞 GPUI 事件循环。
+        let (input_tx, input_rx) = sync_channel::<Vec<u8>>(32);
+        thread::spawn(move || {
+            for bytes in input_rx {
+                if writer
+                    .write_all(&bytes)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Ok(Self {
+            id: uuid::Uuid::new_v4(),
             project: project.into(),
             label: if host.is_empty() {
                 "本地".into()
             } else {
                 host.into()
             },
-            _master: pair.master,
-            child,
-            writer,
+            launch,
+            master: pair.master,
+            child: Some(child),
+            writer: input_tx,
             rx,
             parser: vt100::Parser::new(28, 90, 3000),
+            selection: None,
             closed: false,
+            exit: String::new(),
         })
+    }
+    pub fn size(&self) -> (u16, u16) {
+        self.parser.screen().size()
+    }
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<bool> {
+        let rows = rows.clamp(4, 100);
+        let cols = cols.clamp(20, 240);
+        if self.size() == (rows, cols) {
+            return Ok(false);
+        }
+        if !self.closed {
+            self.master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+        }
+        let old = self.parser.screen().size();
+        let cuts_wide = cols < old.1
+            && (0..old.0).any(|row| {
+                self.parser
+                    .screen()
+                    .cell(row, cols - 1)
+                    .is_some_and(|cell| cell.is_wide())
+            });
+        // vt100 0.16.2 在截断宽字符的后续写入中可能 panic；该边缘情况重新解析当前屏幕。
+        if cuts_wide {
+            let current = self.parser.screen().contents_formatted();
+            self.parser = vt100::Parser::new(rows, cols, 3000);
+            self.process(&current);
+        } else {
+            self.parser.screen_mut().set_size(rows, cols);
+        }
+        self.selection = None;
+        Ok(true)
+    }
+    fn process(&mut self, bytes: &[u8]) {
+        // 终端输出来自任意子进程；解析器异常仅重置当前屏幕，不使工作台崩溃。
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.parser.process(bytes)))
+            .is_err()
+        {
+            let (rows, cols) = self.size();
+            self.parser = vt100::Parser::new(rows, cols, 3000);
+            self.parser.process(b"\r\n[terminal parser recovered]\r\n");
+        }
     }
     pub fn poll(&mut self) -> bool {
         let mut dirty = false;
-        for bytes in self.rx.try_iter().take(50) {
-            self.parser.process(&bytes);
+        for bytes in self.rx.try_iter().take(50).collect::<Vec<_>>() {
+            self.process(&bytes);
+            self.selection = None;
             dirty = true;
         }
-        if !self.closed && matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.closed = true;
-            dirty = true;
+        if !self.closed {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.closed = true;
+                        self.exit = format!("进程已退出 · {status}");
+                        dirty = true;
+                    }
+                    Err(err) => {
+                        self.closed = true;
+                        self.exit = format!("进程状态读取失败 · {err}");
+                        dirty = true;
+                    }
+                    Ok(None) => {}
+                }
+            }
         }
         dirty
     }
-    pub fn input(&mut self, text: &str) -> Result<()> {
-        self.parser.screen_mut().set_scrollback(0);
-        self.writer.write_all(text.as_bytes())?;
-        self.writer.flush()?;
+    pub fn restart(&mut self) -> Result<()> {
+        ensure!(self.closed, "请先关闭正在运行的进程");
+        let mut next = match &self.launch {
+            Launch::Shell(host) => Self::start(&self.project, host)?,
+            Launch::Omp {
+                runtime,
+                label,
+                args,
+            } => {
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                Self::omp(&self.project, runtime, label, &args)?
+            }
+        };
+        let (rows, cols) = self.size();
+        next.resize(rows, cols)?;
+        *self = next;
         Ok(())
+    }
+    pub fn application_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+    pub fn input(&mut self, text: &str) -> Result<()> {
+        ensure!(!self.closed, "终端进程已退出，请重启");
+        if text.is_empty() {
+            return Ok(());
+        }
+        ensure!(text.len() <= 65_536, "单次输入不能超过 64 KB");
+        self.parser.screen_mut().set_scrollback(0);
+        self.selection = None;
+        self.writer
+            .try_send(text.as_bytes().to_vec())
+            .context("终端输入队列已满或进程已退出")?;
+        Ok(())
+    }
+    pub fn paste(&mut self, text: &str) -> Result<()> {
+        // 防止剪贴板中的 ESC 提前结束 bracketed-paste 模式。
+        let value = text.replace("\r\n", "\n").replace('\x1b', "");
+        if self.parser.screen().bracketed_paste() {
+            self.input(&format!("\x1b[200~{value}\x1b[201~"))
+        } else {
+            self.input(&value.replace('\n', "\r"))
+        }
     }
     pub fn scroll(&mut self, delta: isize) {
         let n = self
@@ -240,31 +839,123 @@ impl Terminal {
             .scrollback()
             .saturating_add_signed(delta);
         self.parser.screen_mut().set_scrollback(n);
+        self.selection = None;
+    }
+    pub fn scrollback(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+    pub fn select_start(&mut self, row: u16, col: u16, whole_line: bool) {
+        if whole_line {
+            self.selection = Some(((row, 0), (row, self.size().1 - 1)));
+        } else {
+            self.selection = Some(((row, col), (row, col)));
+        }
+    }
+    pub fn select_end(&mut self, row: u16, col: u16) {
+        if let Some((_, end)) = &mut self.selection {
+            *end = (row, col);
+        }
+    }
+    fn selected_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (a, b) = self.selection?;
+        if a == b {
+            return None;
+        }
+        Some((a.min(b), a.max(b)))
+    }
+    pub fn selected_text(&self) -> Option<String> {
+        let (mut start, mut end) = self.selected_range()?;
+        let screen = self.parser.screen();
+        if screen
+            .cell(start.0, start.1)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            start.1 = start.1.saturating_sub(1);
+        }
+        let step = if screen.cell(end.0, end.1).is_some_and(|c| c.is_wide()) {
+            2
+        } else {
+            1
+        };
+        end.1 = end.1.saturating_add(step).min(self.size().1);
+        Some(screen.contents_between(start.0, start.1, end.0, end.1))
     }
     pub fn contents(&self) -> String {
+        self.parser.screen().contents()
+    }
+    /// 按相同颜色/粗体属性合并连续字符，避免为每个单元创建一个 UI 节点。
+    pub fn spans(&self) -> Vec<Vec<TerminalSpan>> {
         let screen = self.parser.screen();
-        let (r, c) = screen.cursor_position();
-        screen
-            .rows(0, 90)
-            .enumerate()
-            .map(|(i, mut line)| {
-                if i == r as usize
-                    && !screen.hide_cursor()
-                    && screen.scrollback() == 0
-                    && c as usize >= line.chars().count()
-                {
-                    line.push('▎');
+        let (rows, cols) = self.size();
+        let cursor = screen.cursor_position();
+        let selection = self.selected_range();
+        (0..rows)
+            .map(|row| {
+                let mut spans: Vec<TerminalSpan> = Vec::new();
+                for col in 0..cols {
+                    let Some(cell) = screen.cell(row, col) else {
+                        continue;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let width = if cell.is_wide() && col + 1 < cols {
+                        2
+                    } else {
+                        1
+                    };
+                    let mut fg = color(cell.fgcolor(), TERM_FG);
+                    let mut bg = color(cell.bgcolor(), TERM_BG);
+                    if cell.inverse() {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    let selected = selection.is_some_and(|(start, end)| {
+                        (row, col) <= end && (row, col + width - 1) >= start
+                    });
+                    if selected {
+                        fg = 0xffffff;
+                        bg = 0x315ca9;
+                    } else if !screen.hide_cursor()
+                        && screen.scrollback() == 0
+                        && cursor == (row, col)
+                    {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    let style = TerminalStyle {
+                        fg,
+                        bg,
+                        bold: cell.bold(),
+                    };
+                    let text = if cell.has_contents() {
+                        cell.contents()
+                    } else {
+                        " "
+                    };
+                    if let Some(last) = spans.last_mut().filter(|last| last.style == style) {
+                        last.text.push_str(text);
+                        last.width += width;
+                    } else {
+                        spans.push(TerminalSpan {
+                            text: text.into(),
+                            width,
+                            style,
+                        });
+                    }
                 }
-                line
+                spans
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect()
     }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Drop 不等待子进程，以免关闭一个终端时卡死整个窗口。
+        if let Some(mut child) = self.child.take() {
+            thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -272,20 +963,105 @@ impl Drop for Terminal {
 mod tests {
     use super::*;
     #[test]
-    fn git_review() {
+    fn git_review_and_branch_history() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
         git(p, &["init"]).unwrap();
+        git(p, &["config", "user.name", "Studio Test"]).unwrap();
+        git(p, &["config", "user.email", "studio@example.invalid"]).unwrap();
         std::fs::write(p.join("a b"), "hello").unwrap();
         assert_eq!(Repo::read(p).unwrap().changes[0].1, "a b");
         git(p, &["add", "--", "a b"]).unwrap();
         assert!(diff(p, "a b", "A ").unwrap().contains("+hello"));
+        assert_eq!(Repo::read(p).unwrap().staged(), 1);
+        git(p, &["commit", "-m", "first"]).unwrap();
+        let repo = Repo::read(p).unwrap();
+        assert_eq!(repo.commits[0].subject, "first");
+        assert!(
+            commit_detail(p, &repo.commits[0].oid)
+                .unwrap()
+                .contains("hello")
+        );
+        validate_branch(p, "feature/test").unwrap();
+        assert!(validate_branch(p, "-invalid").is_err());
+        git(p, &["switch", "-c", "feature/test"]).unwrap();
+        assert_eq!(Repo::read(p).unwrap().branch_name, "feature/test");
     }
     #[test]
-    fn lookup() {
+    fn lazy_directory_and_full_search() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
-        std::fs::write(p.join("b.rs"), "hello\nWorld").unwrap();
-        assert_eq!(search(p, "world")[0].1, 2);
+        fs::create_dir(p.join("src")).unwrap();
+        fs::write(p.join("root.txt"), "root").unwrap();
+        fs::write(p.join("src/b.rs"), "hello\nWorld").unwrap();
+        fs::create_dir(p.join("node_modules")).unwrap();
+        fs::write(p.join("node_modules/b.rs"), "world").unwrap();
+        let root = directory(p, Path::new("")).unwrap();
+        assert!(root.directories.contains(Path::new("src")));
+        assert!(!root.paths.contains(&PathBuf::from("src/b.rs")));
+        assert!(!root.paths.contains(&PathBuf::from("node_modules")));
+        assert_eq!(
+            directory(p, Path::new("src")).unwrap().paths,
+            [PathBuf::from("src/b.rs")]
+        );
+        assert_eq!(
+            find_files(p, "b.rs").unwrap().paths,
+            [PathBuf::from("src/b.rs")]
+        );
+        assert_eq!(search_content(p, "world").unwrap().hits[0].1, 2);
+        assert!(create_entry(p, Path::new("src"), "../escape", false).is_err());
+        let path = create_entry(p, Path::new("src"), "new.rs", false).unwrap();
+        assert_eq!(path, PathBuf::from("src/new.rs"));
+        assert!(create_entry(p, Path::new("src"), "new.rs", false).is_err());
+    }
+    #[test]
+    fn search_is_not_limited_to_first_five_hundred_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        for n in 0..520 {
+            fs::write(p.join(format!("a{n:04}.txt")), "nothing").unwrap();
+        }
+        fs::write(p.join("needle.rs"), "unique_match").unwrap();
+        assert_eq!(
+            search_content(p, "unique_match").unwrap().hits[0].0,
+            PathBuf::from("needle.rs")
+        );
+    }
+    #[test]
+    fn keyboard_sequences_and_unicode() {
+        assert_eq!(
+            terminal_key("你", Some("你"), false, false, false, false),
+            "你"
+        );
+        assert_eq!(terminal_key("c", None, true, false, false, false), "\x03");
+        assert_eq!(
+            terminal_key("up", None, false, false, false, true),
+            "\x1bOA"
+        );
+        assert_eq!(
+            terminal_key("tab", None, false, false, true, false),
+            "\x1b[Z"
+        );
+        assert_eq!(terminal_key("e", Some("€"), true, true, false, false), "€");
+    }
+    #[test]
+    fn isolated_push_only_current_branch() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("local");
+        let remote = d.path().join("remote");
+        fs::create_dir(&p).unwrap();
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare"]).unwrap();
+        git(&p, &["init"]).unwrap();
+        git(&p, &["config", "user.name", "Studio Test"]).unwrap();
+        git(&p, &["config", "user.email", "studio@example.invalid"]).unwrap();
+        fs::write(p.join("text"), "hi").unwrap();
+        git(&p, &["add", "--", "text"]).unwrap();
+        git(&p, &["commit", "-m", "test"]).unwrap();
+        git(&p, &["switch", "-c", "test-branch"]).unwrap();
+        git(&p, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        push_current(&p, Some("origin")).unwrap();
+        assert!(git(&remote, &["show-ref", "--verify", "refs/heads/test-branch"]).is_ok());
+        push_current(&p, None).unwrap();
     }
 }
