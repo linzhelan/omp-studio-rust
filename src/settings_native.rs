@@ -1797,7 +1797,7 @@ mod tests {
         fs::create_dir(&src).unwrap();
         fs::write(
             src.join("SKILL.md"),
-            "---\nname: test\n description: test\n---\nHello",
+            "---\nname: test\ndescription: test\n---\nHello",
         )
         .unwrap();
         let agent = d.path().join("agent");
