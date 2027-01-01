@@ -220,7 +220,7 @@ impl Studio {
             .filter(|p| p.is_dir())
             .or_else(|| store.projects.iter().find(|p| p.is_dir()).cloned())
             .unwrap_or_default();
-        let session = store.restore_session(&project);
+        let session = store.startup_session(&project);
         let collapsed = store.layout.left_collapsed;
         let split = store.layout.terminal_visible;
         let period = store.usage_days;

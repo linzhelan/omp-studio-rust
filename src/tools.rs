@@ -2308,8 +2308,8 @@ impl Studio {
             .child(remote)
             .child(links)
     }
-    pub fn settings(&self, cx: &C) -> Stateful<Div> {
-        self.settings_view(cx)
+    pub fn settings(&self, width: f32, cx: &C) -> Stateful<Div> {
+        self.settings_view(width, cx)
     }
 }
 
