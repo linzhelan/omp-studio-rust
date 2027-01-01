@@ -584,7 +584,11 @@ impl ApprovalDraft {
     }
 }
 impl Studio {
-    fn agent(&mut self, i: usize) -> Result<&mut Agent> {
+    pub(crate) fn agent(&mut self, i: usize) -> Result<&mut Agent> {
+        ensure!(
+            !self.forking_sessions.contains(&i),
+            "原生会话分支正在核验，请等待"
+        );
         ensure!(self.save_enabled, "历史记录目前只读，不能发送或更改会话");
         ensure!(
             self.store
@@ -592,6 +596,15 @@ impl Studio {
                 .get(i)
                 .is_some_and(|s| !s.deleted && !s.archived),
             "会话不存在或已经归档"
+        );
+        let id = &self.store.sessions[i].id;
+        ensure!(
+            !self
+                .agents
+                .keys()
+                .chain(self.forking_sessions.iter())
+                .any(|j| *j != i && self.store.sessions.get(*j).is_some_and(|s| &s.id == id)),
+            "该原生会话已由其他连接占用"
         );
         if let std::collections::hash_map::Entry::Vacant(e) = self.agents.entry(i) {
             e.insert(Agent::start(&self.store.runtime, &self.store.sessions[i])?);

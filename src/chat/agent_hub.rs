@@ -312,12 +312,14 @@ impl Studio {
                 });
                 let label = if parent.is_empty() {
                     "未报告父工具调用的子 Agent".into()
-                } else if let Some(t) = state
-                    .active_tools
-                    .iter()
-                    .find(|t| t["toolCallId"] == parent)
-                {
-                    format!("父工具 {} · {parent}", string(&t["toolName"]))
+                } else if let Some(t) = state.worker_parent_tool(&parent) {
+                    let label = match string(&t["status"]) {
+                        "running" => "执行中",
+                        "returned" => "已返回（子 Agent 可能仍运行）",
+                        "error" => "工具返回错误",
+                        _ => "状态未报告",
+                    };
+                    format!("父工具 {} · {label} · {parent}", string(&t["toolName"]))
                 } else {
                     format!("父工具调用 ID · {parent}")
                 };
@@ -373,6 +375,10 @@ impl Studio {
                 d.child(pill("分离运行的后台任务"))
             })
             .child(progress(p));
+        if let Some((label, output)) = state.worker_output(&id) {
+            let preview = cut(output, 2400);
+            d = d.child(col().gap_1().child(hint(label)).child(text(preview)));
+        }
         if let Some(error) = state.worker_error(&id) {
             d = d.child(text(format!("最近原生错误：{error}")).text_color(rgb(RED)));
         }

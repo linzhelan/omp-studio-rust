@@ -1,5 +1,10 @@
 //! Standard OMP JSONL RPC, not the patched Studio Host bridge.
 //! Wire reference: can1357/oh-my-pi v19.9.2 docs/rpc.md and wire/{commands,events,frames,state}.ts.
+#[cfg(test)]
+#[path = "rpc/agent_smoke.rs"]
+mod agent_smoke;
+#[path = "rpc/native_fork.rs"]
+mod native_fork;
 #[path = "rpc/workers.rs"]
 mod workers;
 use crate::{
@@ -8,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use native_fork::VerifiedFork;
 use serde_json::{Value as V, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -185,6 +191,7 @@ pub struct Agent {
     state_since: Instant,
     phase: Phase,
     session_id: String,
+    expected_native_file: Option<PathBuf>,
     next_id: u64,
     frame_limit: usize,
     waiting: VecDeque<V>,
@@ -304,6 +311,22 @@ impl Agent {
         ensure!(s.project.is_dir(), "项目目录不存在");
         let id = uuid::Uuid::parse_str(&s.id).context("本地会话 ID 无效")?;
         ensure!(id.to_string() == s.id, "本地会话 ID 不是标准 UUID");
+        let expected_native_file = if let Some(origin) = &s.fork_origin {
+            let (file, header) =
+                native_fork::journal_header(&origin.native_file, &s.id, &s.project)?;
+            native_fork::verify_parent(&header, &origin.parent_id)?;
+            if let Some(binding) = &s.native_session_file {
+                ensure!(
+                    binding.canonicalize().ok().as_ref() == Some(&file),
+                    "原生分支的文件绑定不一致"
+                );
+            }
+            Some(file)
+        } else if let Some(binding) = &s.native_session_file {
+            Some(native_fork::journal_header(binding, &s.id, &s.project)?.0)
+        } else {
+            None
+        };
         let program = resolve_binary(path)?;
         let mut c = command(&program);
         #[cfg(unix)]
@@ -400,6 +423,7 @@ impl Agent {
             state_since: Instant::now(),
             phase: Phase::AwaitReady,
             session_id: s.id.clone(),
+            expected_native_file,
             next_id: 0,
             frame_limit: FRAME_LIMIT,
             waiting: VecDeque::new(),
@@ -617,6 +641,16 @@ impl Agent {
                         frame["data"]["sessionId"].as_str() == Some(self.session_id.as_str()),
                         "OMP 加载了不同的原生会话；已停止，未向错误会话发送任务"
                     );
+                    if let Some(expected) = &self.expected_native_file {
+                        ensure!(
+                            frame["data"]["sessionFile"]
+                                .as_str()
+                                .and_then(|path| Path::new(path).canonicalize().ok())
+                                .as_ref()
+                                == Some(expected),
+                            "OMP 未加载此前核验的原生分支文件，已断开"
+                        );
+                    }
                     if self.phase == Phase::AwaitState {
                         self.phase = Phase::Running;
                         self.state.ready = true;
@@ -1522,14 +1556,10 @@ impl Live {
                         }
                         "get_session_stats" => {
                             if d["sessionId"].as_str() == Some(s.id.as_str()) {
-                                if let Some(t) = d["tokens"]["total"].as_u64() {
-                                    s.tokens = t;
-                                }
-                                if let Some(c) =
-                                    d["cost"].as_f64().filter(|n| n.is_finite() && *n >= 0.)
-                                {
-                                    s.cost = c;
-                                }
+                                s.apply_runtime_usage(
+                                    d["tokens"]["total"].as_u64(),
+                                    d["cost"].as_f64().filter(|n| n.is_finite() && *n >= 0.),
+                                );
                             }
                         }
                         _ => {}
@@ -1636,10 +1666,7 @@ impl Live {
                 };
                 let provider = reported_id(&m["provider"]);
                 let model = reported_id(&m["model"]);
-                s.tokens = s.tokens.saturating_add(tokens);
-                if let Some(cost) = usage_cost {
-                    s.cost = (s.cost + cost).min(f64::MAX);
-                }
+                s.record_runtime_usage(tokens, usage_cost);
                 if !text.is_empty()
                     || usage_tokens.is_some()
                     || usage_cost.is_some()

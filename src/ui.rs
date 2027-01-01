@@ -477,6 +477,37 @@ impl Studio {
                                     .px_2()
                                     .child("归档对话"),
                                 );
+                            menu = menu.child(
+                                click(cx, format!("native-fork-{j}"), move |s, _, _| {
+                                    s.start_native_fork(j)
+                                })
+                                .h_8()
+                                .px_2()
+                                .child(
+                                    if self.forking_sessions.contains(&j) {
+                                        "正在核验原生分支…"
+                                    } else if !self.agents.contains_key(&j) {
+                                        "连接 OMP（准备分支）"
+                                    } else {
+                                        "创建原生会话分支"
+                                    },
+                                ),
+                            );
+                            if let Some(origin) = &session.fork_origin
+                                && let Some(parent) =
+                                    self.store.sessions.iter().position(|candidate| {
+                                        !candidate.deleted && candidate.id == origin.parent_id
+                                    })
+                            {
+                                menu = menu.child(
+                                    click(cx, format!("fork-parent-{j}"), move |s, w, cx| {
+                                        s.select(parent, w, cx)
+                                    })
+                                    .h_8()
+                                    .px_2()
+                                    .child("查看分支来源"),
+                                );
+                            }
                             if self.confirm_delete == Some(j) {
                                 menu = menu
                                     .child(hint("仅删除 Studio 本地对话，无法撤销。").px_2())

@@ -1,0 +1,410 @@
+//! Authoritative whole-conversation fork over the EXISTING idle RPC process.
+//! Normal RPC identity restrictions remain in force outside this one transition.
+use super::*;
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    sync::mpsc::RecvTimeoutError,
+};
+
+pub struct VerifiedFork {
+    pub id: String,
+    pub native_file: PathBuf,
+    pub source_file: PathBuf,
+    pub inherited_tokens: u64,
+    pub inherited_cost: f64,
+    pub model: String,
+    pub thinking: String,
+}
+
+fn standard_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+}
+
+/// Only read the first bounded journal line. Never parse/reproduce the old
+/// transcript or put journal contents into diagnostics.
+pub(super) fn journal_header(
+    path: &Path,
+    expected_id: &str,
+    project: &Path,
+) -> Result<(PathBuf, V)> {
+    ensure!(standard_uuid(expected_id), "无效的原生会话 ID");
+    ensure!(
+        path.is_absolute() && path.extension().is_some_and(|e| e == "jsonl"),
+        "原生会话路径无效"
+    );
+    let metadata = fs::symlink_metadata(path).context("原生会话文件不存在或不可读取")?;
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "原生会话不是普通文件"
+    );
+    let canonical = path.canonicalize().context("无法验证原生会话路径")?;
+    let file = File::open(&canonical).context("无法读取原生会话文件")?;
+    ensure!(file.metadata()?.is_file(), "原生会话文件类型已变化");
+    let mut reader = BufReader::new(file);
+    fn read_header_line(reader: &mut BufReader<File>) -> Result<V> {
+        let mut line = Vec::new();
+        reader.take(65537).read_until(b'\n', &mut line)?;
+        ensure!(
+            line.len() <= 65536 && line.last() == Some(&b'\n'),
+            "原生会话头部不完整或超出安全上限"
+        );
+        serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!("原生会话头部格式无效"))
+    }
+    // v19.9.2 journals commonly start with a fixed-size title slot, then
+    // the true session header. Older journals may begin with the header.
+    let first = read_header_line(&mut reader)?;
+    let header = if first["type"] == "title" && first["v"] == 1 {
+        read_header_line(&mut reader)?
+    } else {
+        first
+    };
+    ensure!(
+        header["type"] == "session" && header["id"] == expected_id,
+        "原生会话头部与预期 ID 不一致"
+    );
+    let cwd = header["cwd"].as_str().context("原生会话缺少项目路径")?;
+    ensure!(
+        Path::new(cwd).canonicalize().ok().as_ref() == Some(&project.canonicalize()?),
+        "原生会话不属于当前项目"
+    );
+    Ok((canonical, header))
+}
+
+fn idle_state(state: &V) -> Result<()> {
+    ensure!(
+        state["isSettled"] == true
+            && state["isStreaming"] == false
+            && state["isCompacting"] == false
+            && state["hasPendingAsyncWork"] == false
+            && state["queuedMessageCount"] == 0,
+        "OMP 未确认会话已空闲，不能分支"
+    );
+    Ok(())
+}
+
+fn usage(state: &V, id: &str, file: &Path) -> Result<(u64, f64)> {
+    ensure!(state["sessionId"] == id, "OMP 用量不是预期原生会话");
+    let stats_file = state["sessionFile"]
+        .as_str()
+        .context("OMP 用量缺少会话文件路径")?;
+    ensure!(
+        Path::new(stats_file).canonicalize().ok().as_deref() == Some(file),
+        "OMP 用量会话路径不匹配"
+    );
+    let tokens = state["tokens"]["total"]
+        .as_u64()
+        .context("OMP 未提供准确的原生用量")?;
+    let cost = state["cost"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .context("OMP 未提供准确的原生费用")?;
+    Ok((tokens, cost))
+}
+
+pub(super) fn verify_parent(header: &V, parent: &str) -> Result<()> {
+    ensure!(
+        header["parentSession"] == parent && header["forkTrigger"] == "fork",
+        "新原生会话没有确认来自原会话的完整分支"
+    );
+    Ok(())
+}
+
+impl Agent {
+    pub fn ensure_fork_ready(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Running
+                && self.state.ready
+                && self.state.modern
+                && !self.stdout_closed
+                && self.child_exit.is_none()
+                && self.session_id == id
+                && self.state.session_id == id
+                && !self.state.session_file.is_empty(),
+            "请先连接准确且已持久化的 OMP 会话"
+        );
+        ensure!(
+            !self.state.busy
+                && self.state.requests.is_empty()
+                && self.state.pending.is_empty()
+                && self.state.prompts.is_empty()
+                && self.state.pending_prompts == 0
+                && self.state.queued_count == 0
+                && self.waiting.is_empty()
+                && self.state.active_tools.is_empty()
+                && self.state.partial_images.is_empty()
+                && self.state.partial.is_empty()
+                && self.state.thinking.is_empty()
+                && !self.state.workers.iter().any(workers::running),
+            "请先等待所有引用、审批、任务、子代理和队列完全结束"
+        );
+        idle_state(&self.state.state_data)?;
+        Ok(())
+    }
+
+    /// The GUI transfers exclusive ownership of this Agent before invoking
+    /// this method. No general send() permits session transitions; no polling
+    /// events from the new identity are ever applied to the original Session.
+    pub fn fork_native(mut self, parent: &str, project: &Path) -> Result<VerifiedFork> {
+        let result = self.fork_native_inner(parent, project);
+        // Explicitly close/reap the old process (which now owns the native
+        // child on success) before making either UUID eligible to reconnect.
+        drop(self);
+        result
+    }
+
+    fn fork_native_inner(&mut self, parent: &str, project: &Path) -> Result<VerifiedFork> {
+        self.ensure_fork_ready(parent)?;
+        let started = Instant::now();
+        let old_state = self.fork_request("get_state", started)?;
+        idle_state(&old_state)?;
+        ensure!(
+            old_state["sessionId"] == parent,
+            "原生会话 ID 已改变；未发起分支"
+        );
+        let old_file = old_state["sessionFile"]
+            .as_str()
+            .context("原生会话尚未保存")?;
+        let (old_path, _) = journal_header(Path::new(old_file), parent, project)?;
+        ensure!(
+            Path::new(&self.state.session_file)
+                .canonicalize()
+                .ok()
+                .as_ref()
+                == Some(&old_path),
+            "原生会话文件已改变；未发起分支"
+        );
+        let before = self.fork_request("get_session_stats", started)?;
+        let (old_tokens, old_cost) = usage(&before, parent, &old_path)?;
+
+        // The official v19.9.2 RPC handler passes requireIdle=true into fork(),
+        // flushes the original journal, then writes a new persisted session.
+        // A missing entryId explicitly means the entire native conversation.
+        let transition = (|| -> Result<VerifiedFork> {
+            let result = self.fork_request("fork", started)?;
+            ensure!(result["cancelled"] == false, "OMP 拒绝或取消了分支");
+            let state = self.fork_request("get_state", started)?;
+            idle_state(&state)?;
+            let id = state["sessionId"]
+                .as_str()
+                .filter(|id| standard_uuid(id) && *id != parent)
+                .context("OMP 未返回新的原生会话 ID")?;
+            let file = state["sessionFile"]
+                .as_str()
+                .context("新原生会话未持久化")?;
+            let (native_file, header) = journal_header(Path::new(file), id, project)?;
+            ensure!(
+                native_file != old_path && native_file.parent() == old_path.parent(),
+                "原生分支文件位置异常"
+            );
+            verify_parent(&header, parent)?;
+            // The original must still exist under the same identity.
+            journal_header(&old_path, parent, project)?;
+            let stats = self.fork_request("get_session_stats", started)?;
+            let (inherited_tokens, inherited_cost) = usage(&stats, id, &native_file)?;
+            ensure!(
+                inherited_tokens == old_tokens && (inherited_cost - old_cost).abs() <= 1e-8,
+                "分支用量与原始完整会话不一致"
+            );
+            Ok(VerifiedFork {
+                id: id.to_owned(),
+                native_file,
+                source_file: old_path,
+                inherited_tokens,
+                inherited_cost,
+                model: model(&state["model"]),
+                thinking: state["configuredThinkingLevel"]
+                    .as_str()
+                    .or_else(|| state["thinkingLevel"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })();
+        transition.context("原生分支未能完整确认。OMP 可能已经创建文件；原会话保留，不会自动重试或创建 Studio 分支。请在原生历史中核对")
+    }
+
+    fn fork_request(&mut self, command: &str, started: Instant) -> Result<V> {
+        ensure!(started.elapsed() < Duration::from_secs(45), "原生分支超时");
+        let mut request = json!({"type":command});
+        let id = self.id(&mut request)?;
+        self.write(&request)?;
+        loop {
+            ensure!(started.elapsed() < Duration::from_secs(45), "原生分支超时");
+            match self.rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(Incoming::Frame(frame)) => {
+                    match string(&frame["type"]) {
+                        "agent_start"
+                        | "agent_end"
+                        | "turn_start"
+                        | "turn_end"
+                        | "message_start"
+                        | "message_end"
+                        | "message_update"
+                        | "tool_execution_start"
+                        | "tool_execution_end"
+                        | "manual_compaction_start"
+                        | "auto_compaction_start"
+                        | "prompt_result"
+                        | "rpc_frame_error"
+                        | "extension_error" => {
+                            bail!("原生会话出现新任务或异常事件，分支未确认");
+                        }
+                        "extension_ui_request"
+                            if !matches!(
+                                string(&frame["method"]),
+                                "notify" | "setStatus" | "setWidget" | "setTitle" | "cancel"
+                            ) =>
+                        {
+                            // Never answer, auto-confirm, or guess extension requests.
+                            bail!("原生分支需要额外交互，已中止，不自动批准");
+                        }
+                        "notice" if frame["level"] == "error" => bail!("OMP 报告异常"),
+                        "response" => {
+                            ensure!(
+                                frame["id"] == id && frame["command"] == command,
+                                "原生分支响应不匹配"
+                            );
+                            ensure!(frame["success"] == true, "OMP 原生命令未成功");
+                            return Ok(frame["data"].clone());
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Incoming::Stderr(_)) => {}
+                Ok(Incoming::Failed(_))
+                | Ok(Incoming::Closed)
+                | Err(RecvTimeoutError::Disconnected) => {
+                    bail!("原生分支连接中断");
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    ensure!(self.child.try_wait()?.is_none(), "原生分支进程提前退出");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_checks_authoritative_header_identity_and_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = uuid::Uuid::new_v4().to_string();
+        let child = uuid::Uuid::new_v4().to_string();
+        let path = root.join("branch.jsonl");
+        let header = json!({"type":"session","id":child,"cwd":root,"parentSession":parent,"forkTrigger":"fork"});
+        fs::write(
+            &path,
+            format!("{{\"type\":\"title\",\"v\":1,\"title\":\"fixture\"}}\n{header}\n"),
+        )
+        .unwrap();
+        let (_, read) = journal_header(&path, &child, &root).unwrap();
+        verify_parent(&read, &parent).unwrap();
+        assert!(journal_header(&path, &parent, &root).is_err());
+        assert!(verify_parent(&read, &child).is_err());
+        assert!(
+            verify_parent(
+                &json!({"parentSession":parent,"forkTrigger":"automatic"}),
+                &parent
+            )
+            .is_err()
+        );
+        fs::write(&path, format!("{header}\n")).unwrap();
+        journal_header(&path, &child, &root).unwrap();
+        fs::write(&path, format!("{header}")).unwrap();
+        assert!(journal_header(&path, &child, &root).is_err());
+    }
+
+    #[test]
+    fn fork_refuses_missing_or_busy_state() {
+        let mut state = json!({"isSettled":true,"isStreaming":false,"isCompacting":false,"hasPendingAsyncWork":false,"queuedMessageCount":0});
+        idle_state(&state).unwrap();
+        for key in [
+            "isSettled",
+            "isStreaming",
+            "isCompacting",
+            "hasPendingAsyncWork",
+            "queuedMessageCount",
+        ] {
+            let old = state[key].take();
+            assert!(idle_state(&state).is_err());
+            state[key] = old;
+        }
+        state["queuedMessageCount"] = json!(1);
+        assert!(idle_state(&state).is_err());
+    }
+
+    fn wait_idle(agent: &mut Agent, session: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            agent.poll(session).unwrap();
+            if agent.ensure_fork_ready(&session.id).is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "OMP 没有空闲");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Run only against the repository's isolated localhost model profile.
+    #[test]
+    #[ignore = "requires verified official OMP and isolated loopback profile"]
+    fn official_omp_native_fork_loopback() {
+        let runtime = std::env::var("OMP_STUDIO_LOCAL_TEST_RUNTIME").unwrap();
+        assert!(std::env::var_os("PI_CODING_AGENT_DIR").is_some());
+        let root = tempfile::tempdir().unwrap();
+        let mut old = Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: root.path().canonicalize().unwrap(),
+            model: "studio/test".into(),
+            thinking: "off".into(),
+            readonly: true,
+            ..Default::default()
+        };
+        let mut agent = Agent::start(&runtime, &old).unwrap();
+        wait_idle(&mut agent, &mut old);
+        agent
+            .send(json!({"type":"prompt","message":"Reply from loopback for native fork"}))
+            .unwrap();
+        wait_idle(&mut agent, &mut old);
+        let source_path = PathBuf::from(&agent.state.session_file);
+        let original = fs::read(&source_path).unwrap();
+        let transcript = |bytes: &[u8]| -> Vec<V> {
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<V>(line).ok())
+                .filter(|entry| entry["type"] == "message")
+                .collect()
+        };
+        let fork = agent.fork_native(&old.id, &old.project).unwrap();
+        assert_ne!(fork.id, old.id);
+        assert!(fork.inherited_tokens > 0);
+        assert_eq!(fs::read(&source_path).unwrap(), original);
+        old.native_session_file = Some(fork.source_file.clone());
+        let mut branch = crate::native_fork::branch_session(&old, fork);
+        assert_eq!(branch.tokens, 0);
+        assert_eq!(branch.cost, 0.);
+        // Both persisted sessions can later be reopened independently.
+        let mut original_agent = Agent::start(&runtime, &old).unwrap();
+        wait_idle(&mut original_agent, &mut old);
+        drop(original_agent);
+        // Reconnecting the source may append OMP's own activation metadata.
+        // Its existing transcript must remain unchanged, and the later child
+        // turn must not touch the source file at all.
+        let reopened = fs::read(&source_path).unwrap();
+        assert_eq!(transcript(&reopened), transcript(&original));
+        let mut branch_agent = Agent::start(&runtime, &branch).unwrap();
+        wait_idle(&mut branch_agent, &mut branch);
+        assert_eq!(branch.tokens, 0);
+        branch_agent
+            .send(json!({"type":"prompt","message":"Independent branch message"}))
+            .unwrap();
+        wait_idle(&mut branch_agent, &mut branch);
+        assert!(branch.tokens > 0);
+        assert_eq!(fs::read(&source_path).unwrap(), reopened);
+    }
+}
