@@ -963,6 +963,9 @@ pub struct Terminal {
     pub exit: String,
 }
 impl Terminal {
+    pub(crate) fn is_omp_session(&self) -> bool {
+        matches!(self.launch, Launch::Omp { .. })
+    }
     pub fn start(project: &Path, host: &str) -> Result<Self> {
         let mut c = if host == "WSL" {
             ensure!(cfg!(windows), "WSL 仅适用于 Windows");

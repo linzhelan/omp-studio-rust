@@ -202,6 +202,8 @@ pub struct Panel {
     account_status: String,
     auth_enable_pending: Option<(PathBuf, PathBuf)>,
     auth_login_pending: Option<(String, PathBuf)>,
+    runtime_restore_pending: Option<String>,
+    pending_runtime_field: Option<String>,
 }
 struct McpRestart {
     index: usize,
@@ -1689,6 +1691,137 @@ impl Studio {
             .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
             .child(hint("Studio 尚不提供安全的图形化密钥录入。OMP 的官方登录由用户主动打开，仍须确认操作系统凭据库及其存储策略。"))
     }
+    /// Runtime selection is a whole-Studio decision. Do not change the
+    /// executable underneath another native session or configuration job.
+    fn runtime_change_blockers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.save_enabled {
+            out.push("本地工作台设置为只读，不能保存 Runtime 路径。".into());
+        }
+        if !self.agents.is_empty() {
+            out.push(format!(
+                "还有 {} 个 OMP 会话连接；请完成任务并在对应对话的选项中断开会话（历史保留）。",
+                self.agents.len()
+            ));
+        }
+        let terminals = self
+            .terminals
+            .iter()
+            .filter(|t| t.is_omp_session() && !t.closed)
+            .count();
+        if terminals > 0 {
+            out.push(format!(
+                "还有 {terminals} 个 Studio 启动的 OMP 终端，请正常退出后关闭。"
+            ));
+        }
+        let scheduled = self
+            .store
+            .sessions
+            .iter()
+            .filter(|s| !s.deleted && s.scheduled.is_some())
+            .count();
+        if scheduled > 0 {
+            out.push(format!("还有 {scheduled} 个定时发送，请取消或完成。"));
+        }
+        if !self.forking_sessions.is_empty()
+            || !self.pending_snapshots.is_empty()
+            || !self.finishing_snapshots.is_empty()
+            || !self.project_io.is_empty()
+            || self.git_busy
+        {
+            out.push("会话分支、项目快照或文件/Git 操作尚未完成。".into());
+        }
+        let settings = &self.settings_panel;
+        if settings.busy
+            || settings.account_busy
+            || settings.active_probe.is_some()
+            || settings.active_mcp.is_some()
+            || settings.mcp_restart.is_some()
+        {
+            out.push("请等待账号、模型、MCP 或其他原生配置操作结束。".into());
+        }
+        if settings.updates.runtime_busy() || self.pending > self.quiet_pending {
+            out.push("仍有后台操作未完成，请等待或取消。".into());
+        }
+        out
+    }
+    fn ensure_runtime_change_ready(&self) -> Result<()> {
+        let blockers = self.runtime_change_blockers();
+        ensure!(
+            blockers.is_empty(),
+            "不能切换 Runtime：{}",
+            blockers.join("\n")
+        );
+        Ok(())
+    }
+    /// Applies either an explicitly typed/restored path or a freshly verified
+    /// installed runtime. Prior settings and files are not deleted. The view
+    /// field is synchronised on the next UI render, including worker completions.
+    fn commit_runtime_setting(&mut self, setting: String, verified: Option<rpc::RuntimeInfo>) {
+        if self.store.runtime != setting {
+            self.store.previous_runtime = Some(self.store.runtime.clone());
+            self.store.runtime = setting.clone();
+        }
+        self.settings_panel.pending_runtime_field = Some(setting);
+        self.settings_panel.runtime_restore_pending = None;
+        self.settings_panel.auth_enable_pending = None;
+        self.settings_panel.auth_login_pending = None;
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
+        self.settings_panel.confirm_logout = None;
+        self.settings_panel.mcp_result = None;
+        self.settings_panel.mcp_test_pending = None;
+        self.settings_panel.mcp_restart_pending = None;
+        self.settings_panel.mcp_transfer = None;
+        self.settings_panel.skill_update_pending = None;
+        self.settings_panel.skill_restore_pending = None;
+        self.discard_skill_stage();
+        self.settings_panel.attempted = false;
+        self.settings_panel.inventory = None;
+        self.dirty = true;
+        self.save();
+        if let Some(info) = verified {
+            self.version = info.version;
+            self.runtime_path = info.path.display().to_string();
+            self.runtime_error.clear();
+        } else {
+            self.detect();
+        }
+    }
+    pub(crate) fn sync_runtime_setting_field(&mut self, w: &mut Window, cx: &mut C) {
+        if let Some(setting) = self.settings_panel.pending_runtime_field.take() {
+            self.set("runtime", setting, w, cx);
+        }
+    }
+    fn disconnect_idle_runtime_agents(&mut self) -> Result<()> {
+        ensure!(
+            self.forking_sessions.is_empty()
+                && self.pending_snapshots.is_empty()
+                && self.finishing_snapshots.is_empty()
+                && self.project_io.is_empty()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待会话或项目后台操作"
+        );
+        ensure!(
+            self.agents
+                .values()
+                .all(|agent| agent.can_graceful_restart()),
+            "仍有 OMP 会话未明确处于空闲稳定状态，请等待或单独断开"
+        );
+        // The existing Agent drop path attempts EOF and reaps owned children.
+        // Do not block the render thread while closing several idle runtimes.
+        let agents = std::mem::take(&mut self.agents);
+        self.chat_approvals.clear();
+        self.rebuild_image_budget();
+        self.job(
+            move || {
+                drop(agents);
+                Ok(())
+            },
+            |s, ()| s.info("已断开此前明确空闲的 OMP 会话；历史记录保留"),
+        );
+        Ok(())
+    }
     fn runtime_settings(&self, cx: &C) -> Div {
         col().gap_4().child(card()
             .child(settings_row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
@@ -1697,15 +1830,33 @@ impl Studio {
             .when(self.settings_panel.inventory.is_some(),|d|d.child(hint(format!("本地 OMP 配置目录：{}",self.settings_panel.inventory.as_ref().unwrap().agent.display()))))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
             .child(settings_row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
-                ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
-                ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none() && s.settings_panel.mcp_restart.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
-                s.store.runtime=s.val("runtime",cx).trim().into();s.dirty=true;s.save();s.detect();
-                s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_restart_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
-                s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
+                s.ensure_runtime_change_ready()?;
+                let setting=s.val("runtime",cx).trim().to_owned();
+                ensure!(setting.is_empty()||Path::new(&setting).is_absolute(),"请填写绝对路径或留空自动查找");
+                s.commit_runtime_setting(setting,None);Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi#install");Ok(())
             })))
-            .child(hint("Runtime 的安装与更新由官方安装器/更新命令负责。便携版请保留同目录的 omp.exe。")))
+            .child(hint("切换 Runtime 需先断开现有 OMP 会话；便携版默认仍优先使用同目录 omp.exe。下方可安装已下载且校验的官方独立版本。"))
+            .when(!self.agents.is_empty(),|d|d.child(action(cx,"runtime-disconnect-idle","断开全部明确空闲的 OMP 会话",|s,_,_|s.disconnect_idle_runtime_agents())))
+            .when(self.store.previous_runtime.is_some(),|d|{
+                let previous=self.store.previous_runtime.as_ref().unwrap();
+                d.child(hint(format!("上一个 Runtime 设置：{}",if previous.is_empty(){"自动查找（优先内置）"}else{previous.as_str()})))
+                    .child(action(cx,"runtime-restore-previous","恢复上一个 Runtime 设置",|s,_,_|{
+                        s.settings_panel.runtime_restore_pending=s.store.previous_runtime.clone();Ok(())
+                    }))
+            })
+            .when(self.settings_panel.runtime_restore_pending.is_some(),|d|d.child(card().child(title("确认恢复旧 Runtime 设置？"))
+                .child(hint("将重新检测以前选中的路径；不会删除新版本或覆盖内置 Runtime。若旧路径已失效，诊断会提示。"))
+                .child(settings_row().child(action(cx,"runtime-restore-cancel","取消",|s,_,_|{s.settings_panel.runtime_restore_pending=None;Ok(())}))
+                .child(action(cx,"runtime-restore-confirm","确认恢复并检查",|s,_,_|{
+                    s.ensure_runtime_change_ready()?;
+                    let previous=s.settings_panel.runtime_restore_pending.clone().context("请先确认恢复")?;
+                    ensure!(s.store.previous_runtime.as_ref()==Some(&previous),"上一次 Runtime 设置已改变，请重新确认");
+                    s.commit_runtime_setting(previous,None);Ok(())
+                })))))
+            .when(!self.runtime_change_blockers().is_empty(),|d|d.child(col().gap_1()
+                .children(self.runtime_change_blockers().into_iter().map(|reason|hint(reason))))))
             .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
                 .child(settings_row()
                     .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,_,_|{s.settings_panel.auth_login_pending=Some((s.store.runtime.clone(),s.project.clone()));Ok(())}))

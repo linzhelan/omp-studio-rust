@@ -18,6 +18,26 @@ use update_http::{
 };
 use url::Url;
 
+#[path = "runtime_install.rs"]
+mod runtime_install;
+pub(super) use runtime_install::InstalledRuntime;
+pub(super) fn install_runtime(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<InstalledRuntime> {
+    runtime_install::install(root, asset, path, flag, progress)
+}
+pub(super) fn diagnose_installed_runtime(
+    root: &Path,
+    installed: &InstalledRuntime,
+    flag: &AtomicBool,
+) -> Result<crate::rpc::RuntimeInfo> {
+    runtime_install::diagnose(root, installed, flag)
+}
+
 const STUDIO_REPO: &str = "linzhelan/omp-studio-rust";
 const RUNTIME_REPO: &str = "can1357/oh-my-pi";
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
@@ -82,6 +102,9 @@ pub(super) struct Asset {
     url: String,
 }
 impl Asset {
+    pub(super) fn is_native_runtime(&self) -> bool {
+        self.target == Target::RuntimeStable && native_asset() == Some(self.name.as_str())
+    }
     pub(super) fn expected_path(&self, root: &Path) -> PathBuf {
         root.join("updates")
             .join(self.target.directory())
@@ -172,8 +195,12 @@ pub(super) fn build_sha() -> Option<&'static str> {
     option_env!("OMP_STUDIO_BUILD_SHA").filter(|s| valid_hex(s, 40))
 }
 pub(super) fn runtime_version(raw: &str) -> Option<Version> {
-    raw.split_whitespace()
-        .find_map(|part| Version::parse(part.trim_start_matches('v')).ok())
+    raw.split_whitespace().find_map(|part| {
+        // Native OMP v19.9.2 reports the exact form `omp/19.9.2`.
+        // Accept the existing bare semantic version and official prefix.
+        let part = part.strip_prefix("omp/").unwrap_or(part);
+        Version::parse(part.strip_prefix('v').unwrap_or(part)).ok()
+    })
 }
 pub(super) fn bundled_runtime(runtime: &str) -> bool {
     let Ok(current) = std::env::current_exe() else {

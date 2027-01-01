@@ -104,6 +104,8 @@ pub struct Store {
     pub projects: Vec<PathBuf>,
     pub sessions: Vec<Session>,
     pub runtime: String,
+    /// Previous explicit runtime setting; an empty string means automatic/bundled.
+    pub previous_runtime: Option<String>,
     pub model: String,
     pub thinking: String,
     pub readonly: bool,
@@ -128,6 +130,7 @@ impl Default for Store {
             projects: Vec::new(),
             sessions: Vec::new(),
             runtime: String::new(),
+            previous_runtime: None,
             model: String::new(),
             thinking: String::new(),
             readonly: true,

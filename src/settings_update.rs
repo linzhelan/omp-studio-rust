@@ -4,7 +4,7 @@ use super::*;
 #[path = "update_release.rs"]
 mod release;
 use crate::update_watch::{self, Attempt, BuildIdentity, Channel, Outcome, OutcomeKind};
-use release::{Asset, Release, Target};
+use release::{Asset, InstalledRuntime, Release, Target};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -60,6 +60,23 @@ impl Drop for WatchTask {
         self.cancel.store(true, Ordering::Release);
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeTaskKind {
+    Install,
+    Select,
+}
+struct RuntimeTask {
+    kind: RuntimeTaskKind,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    size: u64,
+    last_progress: u64,
+}
+impl Drop for RuntimeTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
 #[derive(Default)]
 struct WatchController {
     /// A durable attempt reservation is saved before any HTTP starts.
@@ -80,6 +97,11 @@ pub(super) struct Panel {
     reveal: Option<RevealTask>,
     revealed: bool,
     error: Option<String>,
+    runtime_install_pending: bool,
+    runtime_select_pending: bool,
+    runtime_installed: Option<InstalledRuntime>,
+    runtime_task: Option<RuntimeTask>,
+    runtime_status: Option<(String, bool)>,
 }
 impl Panel {
     pub(super) fn progress_changed(&mut self) -> bool {
@@ -90,7 +112,17 @@ impl Panel {
                 return true;
             }
         }
+        if let Some(task) = &mut self.runtime_task {
+            let now = task.progress.load(Ordering::Relaxed);
+            if now != task.last_progress {
+                task.last_progress = now;
+                return true;
+            }
+        }
         false
+    }
+    pub(super) fn runtime_busy(&self) -> bool {
+        self.runtime_task.is_some()
     }
     fn watch_busy(&self) -> bool {
         self.watch.queued.is_some() || self.watch.active.is_some()
@@ -100,6 +132,7 @@ impl Panel {
             || matches!(self.runtime, CheckState::Checking(_))
             || self.download.is_some()
             || self.reveal.is_some()
+            || self.runtime_busy()
     }
     fn state(&self, target: Target) -> &CheckState {
         if target == Target::RuntimeStable {
@@ -311,6 +344,10 @@ impl Studio {
 impl Studio {
     fn begin_update_check(&mut self, target: Target) -> Result<()> {
         ensure!(
+            !self.settings_panel.updates.runtime_busy(),
+            "请等待独立 Runtime 安装或版本检测"
+        );
+        ensure!(
             !self.settings_panel.updates.watch_busy(),
             "正在检查 Studio 版本元数据；请在关于与更新中等待或取消"
         );
@@ -343,8 +380,8 @@ impl Studio {
     fn begin_update_download(&mut self, asset: Asset, fresh: bool) -> Result<()> {
         let p = &mut self.settings_panel.updates;
         ensure!(
-            p.download.is_none() && p.reveal.is_none(),
-            "请等待当前下载/校验或取消"
+            p.download.is_none() && p.reveal.is_none() && !p.runtime_busy(),
+            "请等待当前下载/校验/Runtime 安装或取消"
         );
         let root = home();
         let flag = Arc::new(AtomicBool::new(false));
@@ -353,6 +390,8 @@ impl Studio {
         let worker_flag = flag.clone();
         let worker_progress = progress.clone();
         p.error = None;
+        p.runtime_install_pending = false;
+        p.runtime_select_pending = false;
         p.downloaded = None;
         p.reveal_pending = false;
         p.revealed = false;
@@ -396,7 +435,7 @@ impl Studio {
     fn begin_update_reveal(&mut self) -> Result<()> {
         let p = &mut self.settings_panel.updates;
         ensure!(
-            p.reveal_pending && p.reveal.is_none() && p.download.is_none(),
+            p.reveal_pending && p.reveal.is_none() && p.download.is_none() && !p.runtime_busy(),
             "请先确认打开校验文件位置"
         );
         let file = p.downloaded.as_ref().context("没有此次已校验的下载")?;
@@ -446,6 +485,128 @@ impl Studio {
         );
         Ok(())
     }
+    fn begin_runtime_install(&mut self) -> Result<()> {
+        ensure!(
+            self.save_enabled,
+            "本地 Studio 数据为只读，不能安装独立 Runtime"
+        );
+        let p = &mut self.settings_panel.updates;
+        ensure!(
+            p.runtime_install_pending
+                && !p.runtime_busy()
+                && p.download.is_none()
+                && p.reveal.is_none(),
+            "请先确认安装且等待其他更新操作完成"
+        );
+        let file = p
+            .downloaded
+            .as_ref()
+            .context("没有此次已校验的 Runtime 下载")?;
+        ensure!(
+            file.asset.is_native_runtime(),
+            "只能安装已验证的本机 OMP 官方 Runtime 资产"
+        );
+        let asset = file.asset.clone();
+        let path = file.path.clone();
+        let root = home();
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let worker_progress = progress.clone();
+        p.runtime_install_pending = false;
+        p.runtime_select_pending = false;
+        p.runtime_status = None;
+        p.runtime_task = Some(RuntimeTask {
+            kind: RuntimeTaskKind::Install,
+            cancel: flag.clone(),
+            size: asset.size,
+            progress,
+            last_progress: 0,
+        });
+        self.job(
+            move||Ok(std::panic::catch_unwind(||release::install_runtime(&root,&asset,&path,&worker_flag,&worker_progress))
+                .unwrap_or_else(|_|Err(anyhow::anyhow!("Runtime 安装后台操作异常终止")))),
+            move|s,result|{
+                let p=&mut s.settings_panel.updates;
+                let cancelled=flag.load(Ordering::Acquire);
+                p.runtime_task=None;
+                match result {
+                    Ok(installed)=>{
+                        p.runtime_installed=Some(installed);
+                        p.runtime_status=Some((if cancelled {
+                            "安装复制已完成；取消请求到达时校验已结束。未执行、未切换现有 Runtime。".into()
+                        }else{"独立 Runtime 已复制并重新校验；未执行、未切换现有 Runtime。".into()},true));
+                    }
+                    Err(error)=>p.runtime_status=Some((format!("{}独立 Runtime 安装失败，原设置未改变：{error:#}",if cancelled{"已取消；"}else{""}),false)),
+                }
+            },
+        );
+        Ok(())
+    }
+    fn begin_runtime_select(&mut self) -> Result<()> {
+        self.ensure_runtime_change_ready()?;
+        let old = self.store.runtime.clone();
+        let p = &mut self.settings_panel.updates;
+        ensure!(
+            p.runtime_select_pending
+                && !p.runtime_busy()
+                && p.download.is_none()
+                && p.reveal.is_none(),
+            "请先确认选用已验证 Runtime"
+        );
+        let installed = p
+            .runtime_installed
+            .clone()
+            .context("没有此次已安装的独立 Runtime")?;
+        let expected = installed.path().to_owned();
+        ensure!(
+            expected.to_str().is_some(),
+            "安装路径无法表示为 Studio Runtime 设置"
+        );
+        let root = home();
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        p.runtime_select_pending = false;
+        p.runtime_status = None;
+        p.runtime_task = Some(RuntimeTask {
+            kind: RuntimeTaskKind::Select,
+            cancel: flag.clone(),
+            size: 0,
+            progress: Arc::new(AtomicU64::new(0)),
+            last_progress: 0,
+        });
+        self.job(
+            move||Ok(std::panic::catch_unwind(||release::diagnose_installed_runtime(&root,&installed,&worker_flag))
+                .unwrap_or_else(|_|Err(anyhow::anyhow!("独立 Runtime 版本检测异常终止")))),
+            move|s,result|{
+                let cancelled=flag.load(Ordering::Acquire);
+                s.settings_panel.updates.runtime_task=None;
+                if cancelled {
+                    s.settings_panel.updates.runtime_status=Some(("已取消选用独立 Runtime；原路径保持不变。".into(),false));
+                    return;
+                }
+                match result {
+                    Ok(info)=>{
+                        if s.store.runtime!=old || info.path!=expected {
+                            s.settings_panel.updates.runtime_status=Some(("校验期间 Runtime 设置或目标路径已改变；未切换。".into(),false));
+                            return;
+                        }
+                        if let Err(error)=s.ensure_runtime_change_ready(){
+                            s.settings_panel.updates.runtime_status=Some((format!("版本检测完成，但当前不允许切换；原路径保留。{error:#}"),false));
+                            return;
+                        }
+                        let setting=release::user_path(&info.path);
+                        let version=info.version.clone();
+                        s.commit_runtime_setting(setting,Some(info));
+                        s.settings_panel.updates.runtime_status=Some((format!("已验证并选用 {version}；已请求保存新路径，旧 Runtime 保留，可恢复上一个设置。"),true));
+                    }
+                    Err(error)=>s.settings_panel.updates.runtime_status=Some((format!("独立 Runtime 未通过重新核验或版本检测，原路径保留：{error:#}"),false)),
+                }
+            },
+        );
+        Ok(())
+    }
+
     fn install_handoff_blockers(&self, cx: &App) -> Vec<String> {
         let mut out = Vec::new();
         let dirty = self.dirty_documents(cx).len();
@@ -906,11 +1067,136 @@ impl Studio {
             .child(self.update_download_card(cx))
             .child(self.install_handoff_card(cx))
     }
+    pub(crate) fn cancel_runtime_operation_on_close(&mut self) {
+        let p = &mut self.settings_panel.updates;
+        if let Some(task) = &p.runtime_task {
+            task.cancel.store(true, Ordering::Release);
+        }
+        p.runtime_install_pending = false;
+        p.runtime_select_pending = false;
+    }
+
+    fn runtime_install_card(&self, cx: &C) -> Div {
+        let p = &self.settings_panel.updates;
+        let mut d = card().child(section_title(
+            "独立 Runtime 安装与选用",
+            "下载、独立安装和选用是三项不同操作，每一步需要明确确认。已有 Runtime 不会被覆盖。",
+        ));
+        if let Some(file) = p
+            .downloaded
+            .as_ref()
+            .filter(|file| file.asset.is_native_runtime())
+        {
+            let available = !p.runtime_busy() && p.download.is_none() && p.reveal.is_none();
+            d = d.child(hint(format!(
+                "已校验本机资产：{} · {:.1} MiB",
+                file.asset.name,
+                file.asset.size as f64 / 1048576.0
+            )));
+            if available {
+                d = d.child(action(
+                    cx,
+                    "runtime-install-prepare",
+                    "安装为独立 Runtime（仅复制）",
+                    |s, _, _| {
+                        s.settings_panel.updates.runtime_install_pending = true;
+                        Ok(())
+                    },
+                ));
+            }
+            if p.runtime_install_pending && available {
+                d=d.child(card().child(title("确认安装独立 Runtime？"))
+                    .child(hint("重新核对官方文件位置、大小与 SHA-256，再复制到独立、全新版本目录；不执行、不修改下载原件、不切换或覆盖现有 Runtime。"))
+                    .child(mono(file.asset.digest.clone()))
+                    .child(row().child(action(cx,"runtime-install-cancel","取消",|s,_,_|{s.settings_panel.updates.runtime_install_pending=false;Ok(())}))
+                        .child(action(cx,"runtime-install-confirm","确认复制并校验",|s,_,_|s.begin_runtime_install()))));
+            }
+        } else {
+            d = d.child(hint(
+                "先在上方检查 OMP 官方稳定发行并完成本机 Runtime 资产下载与校验。",
+            ));
+        }
+        if let Some(installed) = &p.runtime_installed {
+            d = d
+                .child(pill("独立安装完成 · 尚不代表已选用"))
+                .child(hint(release::user_path(installed.path())))
+                .child(hint(format!(
+                    "官方版本：{} · {:.1} MiB",
+                    installed.tag(),
+                    installed.size() as f64 / 1048576.0
+                )))
+                .child(mono(installed.digest().to_owned()));
+            if !p.runtime_busy() {
+                d = d.child(action(
+                    cx,
+                    "runtime-select-prepare",
+                    "选用已安装版本",
+                    |s, _, _| {
+                        s.settings_panel.updates.runtime_select_pending = true;
+                        Ok(())
+                    },
+                ));
+            }
+            if p.runtime_select_pending && !p.runtime_busy() {
+                let blockers = self.runtime_change_blockers();
+                let mut confirm=card().child(title("确认选用独立 Runtime？"))
+                    .child(hint("再次验证该安装文件，并在临时隔离配置、清理环境变量的情况下运行 --version。不会启动模型会话或迁移账号凭据；失败保留旧路径。请同时退出其他独立 OMP 进程。"));
+                for blocker in &blockers {
+                    confirm = confirm.child(text(blocker.clone()).text_color(rgb(RED)));
+                }
+                confirm = confirm.child(
+                    row()
+                        .child(action(cx, "runtime-select-cancel", "取消", |s, _, _| {
+                            s.settings_panel.updates.runtime_select_pending = false;
+                            Ok(())
+                        }))
+                        .when(blockers.is_empty(), |d| {
+                            d.child(action(
+                                cx,
+                                "runtime-select-confirm",
+                                "确认检测并选用",
+                                |s, _, _| s.begin_runtime_select(),
+                            ))
+                        }),
+                );
+                d = d.child(confirm);
+            }
+        }
+        if let Some(task) = &p.runtime_task {
+            let bytes = task.progress.load(Ordering::Relaxed).min(task.size);
+            d = d
+                .child(pill(match task.kind {
+                    RuntimeTaskKind::Install => format!(
+                        "正在重新校验和复制 · {:.1} / {:.1} MiB",
+                        bytes as f64 / 1048576.0,
+                        task.size as f64 / 1048576.0
+                    ),
+                    RuntimeTaskKind::Select => "正在重新校验并检测版本…".into(),
+                }))
+                .child(action(
+                    cx,
+                    "runtime-operation-cancel",
+                    if task.cancel.load(Ordering::Acquire) {
+                        "取消中…"
+                    } else {
+                        "取消当前操作"
+                    },
+                    |s, _, _| {
+                        s.cancel_runtime_operation_on_close();
+                        Ok(())
+                    },
+                ));
+        }
+        if let Some((status, ok)) = &p.runtime_status {
+            d = d.child(text(status.clone()).text_color(rgb(if *ok { 0x16A34A } else { RED })));
+        }
+        d
+    }
     pub(super) fn runtime_update_card(&self, cx: &C) -> Div {
         let bundled = release::bundled_runtime(&self.runtime_path);
         col().gap_4()
             .child(card().child(section_title("本地 Runtime 状态","首次启动仅检查本地 OMP，优先使用随 Studio 一起发布的运行时，不自动下载任何资产。"))
-                .child(hint(if bundled {"已检测到 Studio 同目录的 bundled Runtime；无需额外安装。"}else if self.runtime_path.is_empty(){"未检测到可用路径或仍在检测。请使用完整的官方 ZIP/MSI 包或选择已安装的 OMP。"}else{"正在使用独立的本地 Runtime；可以继续使用，不需要自动下载。"})))
+                .child(hint(if bundled {"已检测到 Studio 同目录的 bundled Runtime；无需额外安装。"}else if self.runtime_path.is_empty(){"未检测到可用路径或仍在检测。可以在下方显式下载、安装并选用官方 Runtime，或使用完整的官方 ZIP/MSI 包。"}else{"正在使用独立的本地 Runtime；可以继续使用，不需要自动下载。"})))
             .child(self.update_release_card(cx,Target::RuntimeStable))
             .child(card().child(section_title("Runtime 更新方式","这里只查询 OMP 官方公开稳定发行；实际安装方式、已选渠道和包管理器由 OMP 管理。"))
                 .child(hint(if bundled {
@@ -918,8 +1204,9 @@ impl Studio {
                 } else {
                     "独立 Runtime 请在退出 Studio 和 OMP 后，通过原安装方式更新。使用官方 omp update 前，请核对 PATH 中 omp 与上方检测路径一致；该命令可能安装更新。"
                 }))
-                .child(hint("下载原生 Runtime 资产不会替换、解压或执行任何文件；可以手动配置独立 Runtime 完整路径。")))
+                .child(hint("仅下载不会执行或更改任何 Runtime；下方可明确确认独立安装、另行确认选用。也可以手动配置完整路径。")))
             .child(self.update_download_card(cx))
+            .child(self.runtime_install_card(cx))
             .child(self.install_handoff_card(cx))
     }
 }

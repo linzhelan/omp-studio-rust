@@ -204,6 +204,15 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 
 [第五版 Windows 下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-6291bbc1) 对应 `6291bbc1d7bad27641d1a9746a6a7be9ac200d19`。实际 [Windows CI 53215026915](https://github.com/linzhelan/omp-studio-rust/actions/runs/53215026915) 与 [Linux CI 53215026986](https://github.com/linzhelan/omp-studio-rust/actions/runs/53215026986) 全五项门禁成功，Windows 128 passed / 7 ignored，Linux 135 passed / 7 ignored，0 failed。Windows 真实安装、启动原生窗口、96 DPI 下 920×685 像素窗口响应、正常关闭和卸载；宿主工作区 1024×720，更大窗口尺寸跳过，未声称物理多 DPI 验证。经固定摘要核验实际安装 0.1.2 旧 MSI，再安装 0.1.3，确认旧产品不存在、本地合成配置保持、升级后卸载仍保留配置。发布 MSI 204779520 字节 SHA256 `094c4a7b6edeff08d560db9632c570966f4ac42c5fff2294f279de97c0db68d2`，ZIP 208436426 字节 SHA256 `abbdd8824a8b52f6d41bd32aa892bb822cd03e1f455edb3c90419778ea3d83b6`，独立下载的 SHA256SUMS 自身与两项条目均匹配官方 GitHub API。安全凭据独立实验 [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53214837524) 已成功验证真实 Windows 系统凭据库隔离假槽及严格加密导入，但 GUI 仍未启用，首次共享密钥初始化与生命周期尚需解决。
 
-- 第六轮 P0 原生问题修改 / 重答：支持选择真实用户消息节点，严格原生 fork 后仅在新会话 navigate_tree（不摘要），核验独立 UUID、问题文本与父叶节点，预填独立草稿并等待用户主动发送；普通重发明确只能追加。仅完整纯文本，图片/复杂前置节点安全拒绝。实际官方 OMP 确定性本地模型验证修改分支只发送正确前缀+新问题一次，原历史与用量隔离；完整 GPUI 与 Windows 验收待集成。详见 [NATIVE-FORK.md](NATIVE-FORK.md)。
+- 第六轮 P0 原生问题修改 / 重答：支持选择真实用户消息节点，严格原生 fork 后仅在新会话 navigate_tree（不摘要），核验独立 UUID、问题文本与父叶节点，预填独立草稿并等待用户主动发送；普通重发明确只能追加。仅完整纯文本，图片/复杂前置节点安全拒绝。实际官方 OMP 确定性本地模型验证修改分支只发送正确前缀+新问题一次，原历史与用量隔离；实际 Linux GPUI 验收通过，Windows 实机待验。详见 [NATIVE-FORK.md](NATIVE-FORK.md)。
 
-- 第六轮普通目录无需 Git：实际独立进程 PATH 无 Git，生产快照、+2/-2 Diff、恢复及备份通过，损坏/嵌套/可疑裸库安全拒绝；15 项快照测试通过。所有快照使用有界 Rust diff。完整 GUI 与 Windows 待验收，详见 [PLAIN-NO-GIT.md](PLAIN-NO-GIT.md)。
+- 第六轮普通目录无需 Git：实际独立进程 PATH 无 Git，生产快照、+2/-2 Diff、恢复及备份通过，损坏/嵌套/可疑裸库安全拒绝；15 项快照测试通过。所有快照使用有界 Rust diff。实际 Linux GUI 在 PATH 无 Git 时完成真实审批、写入、审查、带备份恢复；Windows 待验收，详见 [PLAIN-NO-GIT.md](PLAIN-NO-GIT.md)。
+
+- 第六轮修改问题 / 重答的实际 Linux GPUI 端到端验收通过：历史消息入口、原生节点确认、真实独立分支预填、模型请求计数不变，主动发送后只增加一次本地模型请求并验证前缀/被替换节点排除，源 native journal 字节、草稿及45 Token 保留，子新增15 Token。Windows 实机尚待测；[截图与证据](NATIVE-FORK.md#第六轮实际-gpui-端到端验收linux)。
+
+### 第六轮实际验证
+
+- Windows 原生 ConPTY 启动光标查询应答修复及真实 [Windows Server 2025 ConPTY CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53216026280) 通过（独立真实 Win32 child，实际 resize 12×70、UTF-16 中文输入/输出、ANSI 红色、文本选择、退出和重启两轮，1/1 passed）。PowerShell 宿主自身初始化失败的首轮试验如实记录，不将直接 Win32 测试等同于所有 PowerShell/CMD 或具体用户环境。见 [CONPTY.md](CONPTY.md)。
+- 附件真实官方 OMP 19.9.2 localhost 图像/文件引用测试通过；1.9MB 原图生成显式确认候选 760835 bytes、JSONL 1014630 bytes，未超过官方建议 1MiB 物理记录，原生模型收到实际归一图片。在普通工具及无工具模式中实际大文件引用仅注入截断预览，不能保证全文。见 [ATTACHMENTS-SMOKE.md](ATTACHMENTS-SMOKE.md)；实际完整 GPUI 附件操作继续验收。
+- 受验证独立 Runtime 管理：实际 Linux 394013200-byte 官方 OMP 19.9.2 managed slot 安装与隔离 version-only 诊断成功，源文件权限及不同 inode 核验通过；保留 bundled/前版、明确选用及回滚、阻止活动会话覆盖。新的 Windows package 采用固定官方 GitHub 下载地址、大小与 checksum 核验，无不可信 fallback；实际 Windows 官方 fixture 门禁已加入，详见 [RUNTIME-INSTALL.md](RUNTIME-INSTALL.md)。
+- 安全凭据已在独立 [Windows 原生 vault](https://github.com/linzhelan/omp-studio-rust/actions/runs/53214837524) 和 [fresh bootstrap](https://github.com/linzhelan/omp-studio-rust/actions/runs/53216380041) CI 中验证严格加密导入、已有主密钥的空配置初始化、无/畸形 vault 拒绝（隔离临时 OS 槽，假密钥，34 项测试）。但 [生命周期审计](https://github.com/linzhelan/omp-studio-rust/actions/runs/53217118817) 证实普通 OMP 可在其他路径回退明文或解密，故实验性 Rust 安全 GUI 仍不启用，正式包继续使用官方固定 Runtime，不采集图形密钥。不将局部导入证明冒充常规运行全生命周期安全。

@@ -46,6 +46,12 @@ jobs:
         run: cargo +stable build --release --locked
       - name: Package portable application
         run: ./scripts/package.ps1
+      - name: Real managed Runtime install and isolated version diagnosis
+        shell: pwsh
+        run: |
+          $env:OMP_STUDIO_RUNTIME_TEST_BINARY = (Resolve-Path dist/omp.exe).Path
+          $env:OMP_STUDIO_RUNTIME_TEST_ROOT = (Resolve-Path .).Path
+          cargo +stable test --locked official_native_fixture_install_and_diagnose -- --ignored --nocapture
       - name: Preserve verified portable package
         shell: pwsh
         run: |
