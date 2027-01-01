@@ -1,91 +1,12 @@
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Local;
 use gpui_component::text::TextView;
-use std::io::Read;
 mod approval;
 mod references;
+mod attachments;
+pub use attachments::Attachment;
+use attachments::{payload_mode, ATTACHMENT_LIMIT, ATTACHMENT_COUNT, ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, PROMPT_WIRE_LIMIT};
 use approval::{FieldKind, Form, FormOption};
-
-const ATTACHMENT_LIMIT: usize = 680_000;
-const ATTACHMENT_COUNT: usize = 16;
-const PROMPT_WIRE_LIMIT: usize = 999_000;
-
-fn image_mime(path: &Path, data: &[u8]) -> Result<Option<&'static str>> {
-    let mime = match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => {
-            ensure!(data.starts_with(&[0xff, 0xd8, 0xff]), "JPEG 图片格式不正确");
-            Some("image/jpeg")
-        }
-        "png" => {
-            ensure!(data.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG 图片格式不正确");
-            Some("image/png")
-        }
-        "webp" => {
-            ensure!(
-                data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP",
-                "WebP 图片格式不正确"
-            );
-            Some("image/webp")
-        }
-        _ => None,
-    };
-    Ok(mime)
-}
-#[cfg(test)]
-fn payload(message: &str, paths: &[PathBuf]) -> Result<V> {
-    payload_mode(message, paths, "followUp")
-}
-fn payload_mode(message: &str, paths: &[PathBuf], mode: &str) -> Result<V> {
-    ensure!(
-        paths.len() <= ATTACHMENT_COUNT,
-        "一次最多添加 {ATTACHMENT_COUNT} 个附件"
-    );
-    ensure!(message.len() < PROMPT_WIRE_LIMIT, "消息过长，请拆分后发送");
-    let mut text = message.to_owned();
-    let mut images = vec![];
-    let mut used = 0usize;
-    let mut seen = HashSet::new();
-    for p in paths {
-        let path = p.canonicalize().context("附件不存在")?;
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        ensure!(path.is_file(), "附件必须是普通文件");
-        let file = std::fs::File::open(&path)?;
-        let meta = file.metadata()?;
-        let left = ATTACHMENT_LIMIT.saturating_sub(used);
-        ensure!(
-            meta.is_file() && meta.len() < left as u64,
-            "附件合计请小于 680 KB"
-        );
-        // Do not trust a stale metadata size: stop reading even if the file grows.
-        let mut data = Vec::new();
-        file.take(left as u64).read_to_end(&mut data)?;
-        ensure!(data.len() < left, "附件合计请小于 680 KB");
-        used += data.len();
-        if let Some(mime) = image_mime(&path, &data)? {
-            images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(data)}));
-        } else {
-            let content = String::from_utf8(data).context("附件必须是 UTF-8 文本或支持的图片")?;
-            ensure!(!content.contains('\0'), "不支持二进制附件");
-            text.push_str(&format!("\n\n--- {} ---\n{}", name(&path), content));
-        }
-    }
-    let v = json!({"type":"prompt","message":text,"images":images,"streamingBehavior":mode});
-    // Check base64 and JSON escaping overhead before opening OMP or recording a snapshot.
-    ensure!(
-        serde_json::to_vec(&v)?.len() < PROMPT_WIRE_LIMIT,
-        "消息与附件编码后的总长度过大，请减少附件"
-    );
-    Ok(v)
-}
 
 /// Panels are local UI only; they never create or switch the OMP session UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,15 +402,14 @@ impl Studio {
             let session_id = self.store.sessions[i].id.clone();
             let mut display = text.clone();
             for p in &paths {
-                display.push_str(&format!("\n附件 · {}", name(p)));
+                display.push_str(&format!("\n附件 · {}", p.caption()));
             }
             let session = &mut self.store.sessions[i];
             session.add("准备发送", display);
             let message_idx = session.messages.len() - 1;
             session.messages[message_idx].original_prompt = Some(text.clone());
-            if include_files {
-                self.attachments.remove(&i);
-            }
+            // Keep the draft attachments until snapshot + dispatch succeed.
+            // Project I/O locks block edits while the accepted payload is pending.
             self.dirty = true;
             let root = project.clone();
             let prompt = text.clone();
@@ -525,14 +445,6 @@ impl Studio {
                                     .text
                                     .push_str(&format!("\n快照失败：{error:#}"));
                             }
-                            if valid_session && include_files {
-                                let existing = s.attachments.entry(i).or_default();
-                                for path in paths {
-                                    if !existing.contains(&path) {
-                                        existing.push(path);
-                                    }
-                                }
-                            }
                             s.report(Err(error));
                             s.dirty = true;
                             return;
@@ -549,6 +461,7 @@ impl Studio {
                         };
                     match result {
                         Ok(()) => {
+                            if include_files { s.attachments.remove(&i); }
                             s.track_snapshot(i, &snapshot);
                             let session = &mut s.store.sessions[i];
                             if session.title == "新对话" {
@@ -578,14 +491,6 @@ impl Studio {
                                 let msg = &mut s.store.sessions[i].messages[message_idx];
                                 msg.role = "发送失败".into();
                                 msg.text.push_str(&format!("\n{error:#}"));
-                                if include_files {
-                                    let existing = s.attachments.entry(i).or_default();
-                                    for path in paths {
-                                        if !existing.contains(&path) {
-                                            existing.push(path);
-                                        }
-                                    }
-                                }
                             }
                             s.report(Err(error));
                         }
@@ -605,7 +510,7 @@ impl Studio {
         let original = text.clone();
         let mut msg = text;
         for p in paths {
-            msg.push_str(&format!("\n附件 · {}", name(&p)));
+            msg.push_str(&format!("\n附件 · {}", p.caption()));
         }
         if include_files {
             self.attachments.remove(&i);
@@ -685,38 +590,50 @@ impl Studio {
         })
         .detach();
     }
+    fn can_edit_attachments(&self, i: usize) -> Result<()> {
+        ensure!(self.save_enabled, "历史记录目前只读");
+        let session=self.store.sessions.get(i).filter(|s| !s.deleted && !s.archived).context("会话已关闭")?;
+        ensure!(!self.project_io_busy(&session.project), "项目正在准备或发送任务，请稍候");
+        Ok(())
+    }
+    fn set_attachments(&mut self, i: usize, next: Vec<Attachment>) -> Result<()> {
+        let others=self.attachments.iter().filter(|(key,_)| **key!=i).flat_map(|(_,files)| files);
+        let count=others.clone().count()+next.len();
+        let size=others.chain(next.iter()).map(Attachment::memory).sum::<usize>();
+        ensure!(count<=ALL_DRAFT_ITEMS && size<=ALL_DRAFT_BYTES, "待发送附件的总内存已满，请先发送或移除其他会话的附件");
+        payload_mode("",&next,"followUp")?;
+        self.attachments.insert(i,next);
+        Ok(())
+    }
     pub fn add_attachments(&mut self, i: usize, paths: Vec<PathBuf>) -> Result<()> {
-        ensure!(
-            self.store
-                .sessions
-                .get(i)
-                .is_some_and(|s| !s.deleted && !s.archived),
-            "会话已关闭"
-        );
-        let mut next = self.attachments.get(&i).cloned().unwrap_or_default();
+        self.can_edit_attachments(i)?;
+        ensure!(paths.len()<=ATTACHMENT_COUNT, "一次最多添加 {ATTACHMENT_COUNT} 个附件");
+        let mut next=self.attachments.get(&i).cloned().unwrap_or_default();
         for path in paths {
-            let p = path.canonicalize().context("附件不存在")?;
-            if !next
-                .iter()
-                .any(|x| x.canonicalize().ok().as_ref() == Some(&p))
-            {
-                next.push(p);
+            let item=Attachment::file(&path, attachments::remaining(&next))?;
+            attachments::push(&mut next,item)?;
+        }
+        self.set_attachments(i,next)
+    }
+    fn paste_attachment(&mut self,i:usize,item:ClipboardItem)->Result<()> {
+        self.can_edit_attachments(i)?;
+        let mut next=self.attachments.get(&i).cloned().unwrap_or_default();
+        let mut found=false;
+        for entry in item.into_entries() {
+            if let ClipboardEntry::Image(image)=entry {
+                found=true;
+                let file=Attachment::clipboard(image,attachments::remaining(&next))?;
+                attachments::push(&mut next,file)?;
             }
         }
-        ensure!(
-            next.len() <= ATTACHMENT_COUNT,
-            "一次最多添加 {ATTACHMENT_COUNT} 个附件"
-        );
-        let mut size = 0u64;
-        for p in &next {
-            ensure!(p.is_file(), "附件必须是普通文件");
-            size = size.checked_add(p.metadata()?.len()).context("附件过大")?;
-            ensure!(
-                size < ATTACHMENT_LIMIT as u64,
-                "附件合计请小于 680 KB；较大的项目内文件请使用 @ 路径引用"
-            );
-        }
-        self.attachments.insert(i, next);
+        ensure!(found,"剪贴板没有可用图片；请先复制图片");
+        self.set_attachments(i,next)
+    }
+    fn remove_attachment(&mut self,i:usize,id:&str)->Result<()> {
+        self.can_edit_attachments(i)?;
+        let files=self.attachments.get_mut(&i).context("附件已移除")?;
+        files.retain(|file| file.id!=id);
+
         Ok(())
     }
     pub fn reset_chat_panel(&mut self, w: &mut Window, cx: &mut C) {
@@ -1979,7 +1896,15 @@ impl Studio {
                     })),
             );
         }
-        let mut composer = card().p_3().border_color(rgb(0xb9ccef)).child(
+        let mut composer = card().p_3().border_color(rgb(0xb9ccef))
+            .id("composer-drop")
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0xe9f2ff)).border_color(rgb(0x4f7fc9)))
+            .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                let result=s.add_attachments(i,paths.paths().to_vec());
+                s.report(result);
+                cx.notify();
+            }))
+            .child(
             div()
                 .key_context("StudioPrompt")
                 .on_action(cx.listener(|s, _: &SendPrompt, w, cx| {
@@ -1992,30 +1917,47 @@ impl Studio {
                         cx.notify();
                     }
                 }))
+                .capture_action(cx.listener(move |s, _: &gpui_component::input::Paste, w, cx| {
+                    // Do not change normal text or mixed clipboard input semantics.
+                    // This is scoped to the focused prompt input, never approval fields.
+                    let Some(item)=cx.read_from_clipboard() else { cx.propagate(); return; };
+                    if item.text().is_some_and(|text| !text.is_empty()) || !attachments::contains_image(&item) {
+                        cx.propagate(); return;
+                    }
+                    cx.stop_propagation();
+                    if composer_is_composing(&s.fields["prompt"], w, cx) { return; }
+                    let result=s.paste_attachment(i,item);
+                    s.report(result);
+                    cx.notify();
+                }))
                 .child(self.input("prompt").appearance(false)),
-        );
-        if self.attachments.get(&i).is_some_and(|p| !p.is_empty()) {
-            let bytes = self.attachments[&i]
-                .iter()
-                .filter_map(|p| p.metadata().ok().map(|m| m.len()))
-                .sum::<u64>();
-            composer = composer.child(hint(format!(
-                "附件 {} 项 · {:.1} KB / 680 KB",
-                self.attachments[&i].len(),
-                bytes as f64 / 1000.
-            )));
-        }
-        for (n, path) in self.attachments.get(&i).into_iter().flatten().enumerate() {
-            composer = composer.child(
-                click(cx, format!("remove{n}"), move |s, _, _| {
-                    let files = s.attachments.get_mut(&i).context("附件已移除")?;
-                    ensure!(n < files.len(), "附件已移除");
-                    files.remove(n);
-                    Ok(())
-                })
-                .child(pill(name(path)))
-                .child(icon(I::Close)),
-            );
+        )
+        .child(hint("拖入文本或图片，也可粘贴图片 · 仅主动发送时上传，退出程序不保存附件"));
+        if let Some(files)=self.attachments.get(&i).filter(|files| !files.is_empty()) {
+            let bytes=files.iter().map(Attachment::len).sum::<usize>();
+            composer=composer.child(hint(format!("附件 {} 项 · {:.1} KB / 680 KB",files.len(),bytes as f64/1000.)));
+            let mut list=div().flex().flex_wrap().gap_2().max_h(px(156.)).id("attachment-previews").overflow_y_scroll();
+            for file in files {
+                let id=file.id.clone();
+                let mut item=row().max_w(px(348.)).min_w(px(210.)).p_2().gap_2().rounded_md().border_1().border_color(rgb(0xd8e3f2));
+                if let Some(preview)=&file.preview {
+                    item=item.child(img(preview.clone()).w(px(52.)).h(px(52.)).object_fit(ObjectFit::Contain).rounded_sm());
+                } else {
+                    item=item.child(icon(I::File));
+                }
+                let details=match file.dimensions {
+                    Some((w,h))=>format!("{} · {}×{} · {:.1} KB",file.source,w,h,file.len() as f64/1000.),
+                    None=>format!("{} · UTF-8 · {:.1} KB",file.source,file.len() as f64/1000.),
+                };
+                let mut description=col().flex_1().min_w(px(0.)).gap_1()
+                    .child(text(&file.label).truncate()).child(hint(details));
+                if let Some(snippet)=file.text_preview() {
+                    description=description.child(hint(snippet).truncate());
+                }
+                item=item.child(description).child(click(cx,format!("remove-{}",file.id),move|s,_,_|s.remove_attachment(i,&id)).child(icon(I::Close)));
+                list=list.child(item);
+            }
+            composer=composer.child(list);
         }
         composer = composer.child(
             row()
@@ -2027,6 +1969,10 @@ impl Studio {
                     .p_2()
                     .child(icon(I::Plus)),
                 )
+                .child(btn(cx,"粘贴图片",I::Plus,move|s,_,cx|{
+                    let item=cx.read_from_clipboard().context("剪贴板为空")?;
+                    s.paste_attachment(i,item)
+                }))
                 .child(
                     click(cx, "models", |s, _, _| {
                         s.show_picker = !s.show_picker;
@@ -2507,34 +2453,8 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 
 #[cfg(test)]
 mod tests {
-    use super::{message_matches, payload, payload_mode, prompt_history, string};
-    #[test]
-    fn attachments_are_explicit_and_bounded() {
-        let d = tempfile::tempdir().unwrap();
-        let text = d.path().join("hello.txt");
-        let image = d.path().join("sample.png");
-        std::fs::write(&text, "你好").unwrap();
-        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
-        let data = payload("read", &[text.clone(), image]).unwrap();
-        assert_eq!(data["images"][0]["data"], "iVBORw0KGgo=");
-        assert!(string(&data["message"]).ends_with("你好"));
-        std::fs::write(&text, vec![0; 680001]).unwrap();
-        assert!(payload("read", &[text]).is_err());
-    }
-    #[test]
-    fn prompt_checks_wire_expansion_and_real_image_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("data.txt");
-        std::fs::write(&file, "\\\"".repeat(300000)).unwrap();
-        assert!(payload("read", &[file]).is_err());
-        let bad = dir.path().join("photo.png");
-        std::fs::write(&bad, "not png").unwrap();
-        assert!(payload("read", &[bad]).is_err());
-        assert_eq!(
-            payload_mode("hello", &[], "steer").unwrap()["streamingBehavior"],
-            "steer"
-        );
-    }
+    use super::{prompt_history,message_matches};
+
     #[test]
     fn prompt_history_is_local_unique_and_never_uses_tool_output() {
         let mut session = crate::data::Session::default();
