@@ -103,6 +103,8 @@ struct Studio {
     pending: usize,
     scroll: ScrollHandle,
     chat_scrolls: HashMap<usize, ScrollHandle>,
+    transcripts: HashMap<usize, chat::TranscriptView>,
+    long_messages: HashSet<(usize, usize)>,
     project_menu: Option<PathBuf>,
     session_menu: Option<usize>,
     confirm_delete: Option<usize>,
@@ -230,6 +232,8 @@ impl Studio {
             pending: 0,
             scroll: ScrollHandle::new(),
             chat_scrolls: HashMap::new(),
+            transcripts: HashMap::new(),
+            long_messages: HashSet::new(),
             project_menu: None,
             session_menu: None,
             confirm_delete: None,
@@ -501,11 +505,7 @@ impl Studio {
                     let failed = state.turn_failed;
                     let unexpected_overlap =
                         state.busy && self.finishing_snapshots.contains_key(&i);
-                    let follow = (self.scroll.offset().y.abs()
-                        - self.scroll.max_offset().height.abs())
-                    .abs()
-                        <= px(64.);
-                    if self.session == Some(i) && self.page == Chat && follow {
+                    if self.follow_transcript(i) {
                         self.agents.get_mut(&i).unwrap().state.unread = false;
                         self.scroll.scroll_to_bottom();
                     }
@@ -542,6 +542,9 @@ impl Studio {
             self.usage_stale = true;
             redraw = true;
         }
+        // Markdown parses asynchronously and can grow the mounted tail even after
+        // the last RPC event. Correct the viewport only if the reader was following.
+        redraw |= self.correct_transcript_scroll(cx);
         for t in &mut self.terminals {
             redraw |= t.poll();
         }
@@ -878,7 +881,9 @@ impl Studio {
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
         }
-        if self.scroll.max_offset().height == px(0.) {
+        if self.scroll.max_offset().height == px(0.)
+            && self.transcripts.entry(i).or_default().timeline.is_tail()
+        {
             self.scroll.scroll_to_bottom();
         }
         if self.store.layout.right_visible {
@@ -951,6 +956,8 @@ impl Studio {
         self.attachments.remove(&i);
         self.chat_mode.remove(&i);
         self.chat_scrolls.remove(&i);
+        self.transcripts.remove(&i);
+        self.long_messages.retain(|(session, _)| *session != i);
         self.chat_approvals.retain(|(session, _), _| *session != i);
         self.expanded.retain(|(session, _)| *session != i);
         let session = &mut self.store.sessions[i];

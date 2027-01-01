@@ -5,11 +5,239 @@ mod agent_hub;
 mod approval;
 mod attachments;
 mod references;
+pub mod transcript;
 use approval::{FieldKind, Form, FormOption};
 pub use attachments::Attachment;
 use attachments::{
     ALL_DRAFT_BYTES, ALL_DRAFT_ITEMS, ATTACHMENT_COUNT, PROMPT_WIRE_LIMIT, payload_mode,
 };
+use transcript::{Pager, Position};
+
+#[derive(Default)]
+pub struct TranscriptView {
+    pub timeline: Pager,
+    search: Pager,
+    search_query: String,
+    search_scroll: ScrollHandle,
+}
+
+pub fn transcript_position(scroll: &ScrollHandle) -> Position {
+    Position {
+        offset: f32::from(scroll.offset().y.abs()),
+        maximum: f32::from(scroll.max_offset().height.abs()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TranscriptNavigation {
+    Previous,
+    Next,
+    Latest,
+}
+
+/// These controls only change the viewport; they do not trigger a history write.
+fn transcript_button(
+    cx: &C,
+    id: impl Into<String>,
+    label: impl Into<String>,
+    action: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(SharedString::from(id.into()))
+        .cursor_pointer()
+        .rounded(px(8.))
+        .px_2()
+        .py_1()
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(white())
+        .text_color(rgb(BLUE))
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .hover(|d| d.bg(rgb(TINT)))
+        .child(label.into())
+        .on_click(cx.listener(move |s, _, w, cx| {
+            let result = action(s, w, cx);
+            s.report(result);
+            cx.notify();
+        }))
+}
+
+impl Studio {
+    /// Only normal, live-tail views follow runtime output. Search has its own
+    /// independent handle, and old transcript pages remain fixed during work.
+    pub fn follow_transcript(&mut self, i: usize) -> bool {
+        self.session == Some(i)
+            && self.page == Chat
+            && self.chat_panel != Some(ChatPanel::Search)
+            && self
+                .transcripts
+                .entry(i)
+                .or_default()
+                .timeline
+                .should_follow(transcript_position(&self.scroll))
+    }
+
+    pub fn correct_transcript_scroll(&mut self, cx: &App) -> bool {
+        let Some(i) = self.session.filter(|_| self.page == Chat) else {
+            return false;
+        };
+        let querying = self.chat_panel == Some(ChatPanel::Search)
+            && !self.val("conversation_search", cx).trim().is_empty();
+        let view = self.transcripts.entry(i).or_default();
+        let (pager, scroll) = if querying {
+            (&mut view.search, view.search_scroll.clone())
+        } else {
+            (&mut view.timeline, self.scroll.clone())
+        };
+        let position = transcript_position(&scroll);
+        if pager.should_follow(position) && !position.at_bottom() {
+            scroll.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn return_to_live(&mut self, i: usize) {
+        if self.session != Some(i) {
+            return;
+        }
+        if self.chat_panel == Some(ChatPanel::Search) {
+            self.chat_panel = None;
+        }
+        self.transcripts.entry(i).or_default().timeline.latest();
+        self.scroll.scroll_to_bottom();
+        if let Some(agent) = self.agents.get_mut(&i) {
+            agent.state.unread = false;
+        }
+    }
+
+    fn navigate_transcript(
+        &mut self,
+        i: usize,
+        search: bool,
+        action: TranscriptNavigation,
+        total: usize,
+    ) -> Result<()> {
+        ensure!(self.session == Some(i), "会话已改变");
+        let state = self.transcripts.entry(i).or_default();
+        let (pager, scroll) = if search {
+            (&mut state.search, state.search_scroll.clone())
+        } else {
+            (&mut state.timeline, self.scroll.clone())
+        };
+        let total = if search {
+            total
+        } else {
+            self.store.sessions[i].messages.len()
+        };
+        match action {
+            TranscriptNavigation::Previous => {
+                pager.previous();
+                scroll.set_offset(point(px(0.), px(0.)));
+            }
+            TranscriptNavigation::Next => {
+                pager.next(total);
+                scroll.set_offset(point(px(0.), px(0.)));
+            }
+            TranscriptNavigation::Latest => {
+                pager.latest();
+                scroll.scroll_to_bottom();
+                if !search && let Some(agent) = self.agents.get_mut(&i) {
+                    agent.state.unread = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn locate_transcript_message(&mut self, i: usize, j: usize) -> Result<()> {
+        ensure!(self.session == Some(i), "会话已改变");
+        let total = self.store.sessions[i].messages.len();
+        let offset = self
+            .transcripts
+            .entry(i)
+            .or_default()
+            .timeline
+            .reveal(j, total)
+            .context("找不到原消息")?;
+        self.chat_panel = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.scroll_to_top_of_item(offset);
+        Ok(())
+    }
+
+    fn transcript_navigation(
+        &self,
+        i: usize,
+        searching: bool,
+        range: std::ops::Range<usize>,
+        total: usize,
+        tail: bool,
+        following: bool,
+        cx: &C,
+    ) -> Div {
+        let first = if range.is_empty() { 0 } else { range.start + 1 };
+        let label = if searching { "匹配消息" } else { "消息" };
+        row()
+            .gap_2()
+            .flex_wrap()
+            .px_1()
+            .child(hint(format!(
+                "显示 {first}–{} / {total} 条{label}",
+                range.end
+            )))
+            .child(spacer())
+            .when(range.start > 0, |d| {
+                d.child(transcript_button(
+                    cx,
+                    "transcript-older",
+                    "更早消息",
+                    move |s, _, _| {
+                        s.navigate_transcript(i, searching, TranscriptNavigation::Previous, total)
+                    },
+                ))
+            })
+            .when(range.end < total, |d| {
+                d.child(transcript_button(
+                    cx,
+                    "transcript-newer",
+                    "更新消息",
+                    move |s, _, _| {
+                        s.navigate_transcript(i, searching, TranscriptNavigation::Next, total)
+                    },
+                ))
+            })
+            .when(!tail || !following, |d| {
+                d.child(transcript_button(
+                    cx,
+                    "transcript-latest",
+                    if searching {
+                        "最新匹配".into()
+                    } else if range.end < total {
+                        format!("回到最新 · {} 条新消息", total - range.end)
+                    } else {
+                        "回到最新".into()
+                    },
+                    move |s, _, _| {
+                        s.navigate_transcript(i, searching, TranscriptNavigation::Latest, total)
+                    },
+                ))
+            })
+            .when(searching, |d| {
+                d.child(transcript_button(
+                    cx,
+                    "transcript-live",
+                    "返回实时对话",
+                    move |s, _, _| {
+                        s.return_to_live(i);
+                        Ok(())
+                    },
+                ))
+            })
+    }
+}
 
 /// Panels are local UI only; they never create or switch the OMP session UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +272,7 @@ impl ReferenceSearch {
 }
 fn message_matches(m: &data::Message, q: &str) -> bool {
     q.is_empty()
+        || m.text.contains(q)
         || m.text.to_lowercase().contains(q)
         || m.role.to_lowercase().contains(q)
         || m.time.contains(q)
@@ -64,17 +293,15 @@ fn message_excerpt(text: &str, q: &str) -> String {
         }
     }
     let start = text.floor_char_boundary(source.saturating_sub(36));
-    let snippet = text[start..].lines().collect::<Vec<_>>().join(" ");
-    let display = snippet.chars().take(145).collect::<String>();
+    let mut snippet = text[start..]
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch });
+    let display = snippet.by_ref().take(145).collect::<String>();
     format!(
         "{}{}{}",
         if start > 0 { "…" } else { "" },
         display,
-        if display.len() < snippet.len() {
-            "…"
-        } else {
-            ""
-        }
+        if snippet.next().is_some() { "…" } else { "" }
     )
 }
 fn prompt_history(session: &data::Session, q: &str) -> Vec<(usize, String)> {
@@ -481,7 +708,7 @@ impl Studio {
                             let msg = &mut session.messages[message_idx];
                             msg.role = "你".into();
                             msg.snapshot = Some(snapshot);
-                            if s.session == Some(i) {
+                            if s.follow_transcript(i) {
                                 s.scroll.scroll_to_bottom();
                             }
                         }
@@ -525,7 +752,9 @@ impl Studio {
         m.snapshot = snapshot;
         m.original_prompt = Some(original);
         self.dirty = true;
-        self.scroll.scroll_to_bottom();
+        if self.follow_transcript(i) {
+            self.scroll.scroll_to_bottom();
+        }
         Ok(())
     }
     pub fn submit(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
@@ -565,6 +794,7 @@ impl Studio {
             self.set("minutes", "", w, cx);
         } else {
             self.prompt(i, msg)?;
+            self.return_to_live(i);
         }
         self.set("prompt", "", w, cx);
         self.store.sessions[i].draft.clear();
@@ -1634,11 +1864,52 @@ impl Studio {
         } else {
             String::new()
         };
-        let matching = session
-            .messages
-            .iter()
-            .filter(|m| message_matches(m, &search_query))
-            .count();
+        // The normal path is O(PAGE_SIZE), not O(history length). Search still
+        // examines the complete history to preserve matches, but only mounts one
+        // bounded result page and retains a separate reading position.
+        let searching = !search_query.is_empty();
+        let matched: Vec<usize> = if searching {
+            session
+                .messages
+                .iter()
+                .enumerate()
+                .filter_map(|(j, m)| message_matches(m, &search_query).then_some(j))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let matching = if searching {
+            matched.len()
+        } else {
+            session.messages.len()
+        };
+        let (range, view_scroll, tail, following) = {
+            let view = self.transcripts.entry(i).or_default();
+            if searching && view.search_query != search_query {
+                view.search_query = search_query.clone();
+                view.search.latest();
+                view.search_scroll = ScrollHandle::new();
+                view.search_scroll.scroll_to_bottom();
+            }
+            let (pager, handle) = if searching {
+                (&mut view.search, view.search_scroll.clone())
+            } else {
+                (&mut view.timeline, self.scroll.clone())
+            };
+            let range = pager.range(matching, transcript_position(&handle));
+            let tail = pager.is_tail();
+            let following = pager.following();
+            if following && !transcript_position(&handle).at_bottom() {
+                handle.scroll_to_bottom();
+            }
+            (range, handle, tail, following)
+        };
+        let shown: Vec<usize> = if searching {
+            matched[range.clone()].to_vec()
+        } else {
+            range.clone().collect()
+        };
+        let show_live = !searching && tail;
         if self.chat_panel == Some(ChatPanel::Search) {
             body = body.child(
                 card()
@@ -1655,14 +1926,55 @@ impl Studio {
                     )
                     .child(self.input("conversation_search"))
                     .child(hint(format!(
-                        "匹配 {matching} / {} 条消息；关闭搜索可恢复完整时间线",
+                        "匹配 {matching} / {} 条消息；关闭搜索会恢复之前的阅读位置",
                         session.messages.len()
                     ))),
             );
         }
-        let mut messages = scroll_list("conversation")
-            .track_scroll(&self.scroll)
-            .gap_4();
+        if matching > 0 || searching || !session.messages.is_empty() {
+            body = body.child(self.transcript_navigation(
+                i,
+                searching,
+                range.clone(),
+                matching,
+                tail,
+                following,
+                cx,
+            ));
+        }
+        if !show_live && live.is_some_and(|state| state.busy || !state.requests.is_empty()) {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .bg(rgb(GRAY))
+                    .p_2()
+                    .child(hint(
+                        if live.is_some_and(|state| !state.requests.is_empty()) {
+                            "有待处理审批或回答，实时任务仍在等待。"
+                        } else {
+                            "AI 仍在运行；此页保持在你的阅读位置。"
+                        },
+                    ))
+                    .child(spacer())
+                    .child(transcript_button(
+                        cx,
+                        "transcript-live-task",
+                        "查看实时任务",
+                        move |s, _, _| {
+                            s.return_to_live(i);
+                            Ok(())
+                        },
+                    )),
+            );
+        }
+        let mut messages = scroll_list(if searching {
+            "conversation-search-results"
+        } else {
+            "conversation"
+        })
+        .track_scroll(&view_scroll)
+        .gap_4();
         if session.messages.is_empty() {
             messages = messages.child(
                 col()
@@ -1699,12 +2011,12 @@ impl Studio {
         if !search_query.is_empty() && matching == 0 {
             messages = messages.child(hint("当前对话没有匹配的消息"));
         }
-        for (j, m) in session.messages.iter().enumerate() {
-            if !message_matches(m, &search_query) {
-                continue;
-            }
+        for j in shown {
+            let m = &session.messages[j];
             let fold = matches!(m.role.as_str(), "思考" | "工具结果" | "调用工具");
             let open = !fold || self.expanded.contains(&(i, j));
+            let full = self.long_messages.contains(&(i, j));
+            let (display, shortened) = transcript::preview(&m.text, full);
             let mut msg = col()
                 .gap_2()
                 .p_3()
@@ -1743,6 +2055,14 @@ impl Studio {
                             )
                         })
                         .child(spacer())
+                        .when(searching, |d| {
+                            d.child(transcript_button(
+                                cx,
+                                format!("locate-message-{j}"),
+                                "原文位置",
+                                move |s, _, _| s.locate_transcript_message(i, j),
+                            ))
+                        })
                         .when(
                             m.role == "你" || (m.role == "发送失败" && m.original_prompt.is_some()),
                             |d| {
@@ -1780,16 +2100,56 @@ impl Studio {
                             .child(icon(I::Copy).text_color(rgb(DIM))),
                         ),
                 );
+            if searching {
+                let source = m
+                    .original_prompt
+                    .as_deref()
+                    .filter(|prompt| prompt.to_lowercase().contains(&search_query))
+                    .unwrap_or(&m.text);
+                msg = msg.child(hint(format!(
+                    "匹配：{}",
+                    message_excerpt(source, &search_query)
+                )));
+            }
             if open {
                 if m.role == "OMP" {
-                    msg = msg.child(markdown(format!("reply-{i}-{j}"), m.text.clone(), w, cx));
+                    msg = msg.child(markdown(
+                        format!("reply-{i}-{j}"),
+                        display.to_owned(),
+                        w,
+                        cx,
+                    ));
                 } else {
-                    msg = msg.child(text(&m.text).line_height(px(23.)));
+                    msg = msg.child(text(display).line_height(px(23.)));
+                }
+                if m.text.len() > transcript::PREVIEW_BYTES {
+                    msg = msg.child(
+                        row()
+                            .gap_2()
+                            .when(shortened, |d| {
+                                d.child(hint("仅显示长消息开头，复制和导出为完整记录。"))
+                            })
+                            .child(transcript_button(
+                                cx,
+                                format!("long-message-{i}-{j}"),
+                                if full {
+                                    "收起长消息"
+                                } else {
+                                    "展开完整消息"
+                                },
+                                move |s, _, _| {
+                                    if !s.long_messages.insert((i, j)) {
+                                        s.long_messages.remove(&(i, j));
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                    );
                 }
             }
             messages = messages.child(msg);
         }
-        if let Some(l) = live {
+        if let Some(l) = live.filter(|_| show_live) {
             if busy {
                 messages = messages.child(hint(if !l.ready {
                     "正在启动 OMP…"
@@ -1802,6 +2162,9 @@ impl Studio {
             if !l.thinking.is_empty() {
                 let key = (i, usize::MAX);
                 let opened = self.expanded.contains(&key);
+                let full_key = (i, usize::MAX - 1);
+                let full = self.long_messages.contains(&full_key);
+                let (display, shortened) = transcript::live_preview(&l.thinking, full);
                 messages = messages.child(
                     card()
                         .p_3()
@@ -1816,7 +2179,35 @@ impl Studio {
                             .child(icon(if opened { I::ChevronUp } else { I::ChevronDown }))
                             .child(hint("实时思考")),
                         )
-                        .when(opened, |d| d.child(text(&l.thinking))),
+                        .when(opened, |d| {
+                            d.child(text(display)).when(
+                                l.thinking.len() > transcript::PREVIEW_BYTES,
+                                |d| {
+                                    d.child(
+                                        row()
+                                            .gap_2()
+                                            .when(shortened, |d| {
+                                                d.child(hint("长思考过程 · 正在显示最新部分"))
+                                            })
+                                            .child(transcript_button(
+                                                cx,
+                                                "live-thought-long",
+                                                if full {
+                                                    "收起长思考"
+                                                } else {
+                                                    "展开完整思考"
+                                                },
+                                                move |s, _, _| {
+                                                    if !s.long_messages.insert(full_key) {
+                                                        s.long_messages.remove(&full_key);
+                                                    }
+                                                    Ok(())
+                                                },
+                                            )),
+                                    )
+                                },
+                            )
+                        }),
                 );
             }
             for tool in &l.active_tools {
@@ -1832,6 +2223,9 @@ impl Studio {
                 );
             }
             if !l.partial.is_empty() {
+                let key = (i, usize::MAX);
+                let full = self.long_messages.contains(&key);
+                let (display, shortened) = transcript::live_preview(&l.partial, full);
                 messages = messages.child(
                     col()
                         .gap_2()
@@ -1843,10 +2237,32 @@ impl Studio {
                         )
                         .child(markdown(
                             format!("live-reply-{i}"),
-                            l.partial.clone(),
+                            display.to_owned(),
                             w,
                             cx,
-                        )),
+                        ))
+                        .when(l.partial.len() > transcript::PREVIEW_BYTES, |d| {
+                            d.child(
+                                row()
+                                    .gap_2()
+                                    .when(shortened, |d| d.child(hint("长回复 · 正在展示最新部分")))
+                                    .child(transcript_button(
+                                        cx,
+                                        "live-long",
+                                        if full {
+                                            "收起长回复"
+                                        } else {
+                                            "显示完整实时回复"
+                                        },
+                                        move |s, _, _| {
+                                            if !s.long_messages.insert(key) {
+                                                s.long_messages.remove(&key);
+                                            }
+                                            Ok(())
+                                        },
+                                    )),
+                            )
+                        }),
                 );
             }
             if let Some(q) = l.requests.front() {
