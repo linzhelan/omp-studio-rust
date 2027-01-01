@@ -16,15 +16,142 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Section {
     #[default]
     General,
+    Appearance,
     Models,
+    Behavior,
+    Permissions,
     Mcp,
     Skills,
+    Terminal,
+    Git,
+    Shortcuts,
+    Storage,
     Runtime,
     About,
+}
+impl Section {
+    const GROUPS: &'static [(&'static str, &'static [Self])] = &[
+        (
+            "工作台",
+            &[
+                Self::General,
+                Self::Appearance,
+                Self::Models,
+                Self::Behavior,
+                Self::Permissions,
+            ],
+        ),
+        (
+            "开发能力",
+            &[
+                Self::Mcp,
+                Self::Skills,
+                Self::Terminal,
+                Self::Git,
+                Self::Shortcuts,
+            ],
+        ),
+        ("系统", &[Self::Storage, Self::Runtime, Self::About]),
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Appearance => "外观",
+            Self::Models => "模型与服务商",
+            Self::Behavior => "AI 行为",
+            Self::Permissions => "工具权限",
+            Self::Mcp => "MCP",
+            Self::Skills => "Skills / 插件",
+            Self::Terminal => "终端",
+            Self::Git => "Git",
+            Self::Shortcuts => "快捷键",
+            Self::Storage => "存储与缓存",
+            Self::Runtime => "Runtime / 账号",
+            Self::About => "关于与更新",
+        }
+    }
+    fn description(self) -> &'static str {
+        match self {
+            Self::General => "管理应用启动和当前工作区。",
+            Self::Appearance => "调整原生工作台的面板显示和布局，自动保存偏好。",
+            Self::Models => "配置 OMP 服务商、默认模型和收藏；联网操作需要明确确认。",
+            Self::Behavior => "为新建对话选择默认模型与思考强度。",
+            Self::Permissions => "选择 OMP 工具访问模式与原生审批策略。",
+            Self::Mcp => "管理全局或项目 MCP 配置、测试连接并查看工具列表。",
+            Self::Skills => "管理原生技能、插件和已审查的技能更新。",
+            Self::Terminal => "管理聊天内终端面板偏好，查看系统终端入口。",
+            Self::Git => "在工作台审查 Git 变更并管理右侧栏默认视图。",
+            Self::Shortcuts => "查看当前版本实际支持的键盘操作。",
+            Self::Storage => "查看本地存储状态、历史记录与代码快照偏好。",
+            Self::Runtime => "检测 OMP 运行时、管理账号与官方登录。",
+            Self::About => "了解应用版本、许可证和软件更新。",
+        }
+    }
+    fn icon(self) -> I {
+        match self {
+            Self::General => I::Settings2,
+            Self::Appearance => I::Palette,
+            Self::Models => I::Bot,
+            Self::Behavior => I::Settings,
+            Self::Permissions => I::CircleCheck,
+            Self::Mcp => I::Globe,
+            Self::Skills => I::BookOpen,
+            Self::Terminal => I::SquareTerminal,
+            Self::Git => I::Replace,
+            Self::Shortcuts => I::ALargeSmall,
+            Self::Storage => I::FolderClosed,
+            Self::Runtime => I::Inspector,
+            Self::About => I::Info,
+        }
+    }
+    fn scroll_id(self) -> &'static str {
+        match self {
+            Self::General => "settings-general",
+            Self::Appearance => "settings-appearance",
+            Self::Models => "settings-models",
+            Self::Behavior => "settings-behavior",
+            Self::Permissions => "settings-permissions",
+            Self::Mcp => "settings-mcp",
+            Self::Skills => "settings-skills",
+            Self::Terminal => "settings-terminal",
+            Self::Git => "settings-git",
+            Self::Shortcuts => "settings-shortcuts",
+            Self::Storage => "settings-storage",
+            Self::Runtime => "settings-runtime",
+            Self::About => "settings-about",
+        }
+    }
+    fn needs_inventory(self) -> bool {
+        matches!(
+            self,
+            Self::Models | Self::Mcp | Self::Skills | Self::Runtime
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingsLayout {
+    compact: bool,
+    nav_width: f32,
+}
+impl SettingsLayout {
+    fn fit(width: f32) -> Self {
+        let compact = width < 790.;
+        Self {
+            compact,
+            nav_width: if compact {
+                0.
+            } else if width < 1020. {
+                164.
+            } else {
+                184.
+            },
+        }
+    }
 }
 #[derive(Default)]
 pub struct Panel {
@@ -88,6 +215,12 @@ impl Panel {
     pub fn poll_update_progress(&mut self) -> bool {
         self.updates.progress_changed()
     }
+    pub fn section_needs_inventory(&self) -> bool {
+        self.section.needs_inventory()
+    }
+    pub fn reset_model_page(&mut self) {
+        self.model_page = 0;
+    }
     pub fn needs_refresh(&self) -> bool {
         !self.attempted && !self.busy
     }
@@ -102,20 +235,49 @@ impl Panel {
         }
     }
 }
+/// Native settings controls wrap at small window widths rather than clipping
+/// Chinese labels or squeezing a form input into an unusable sliver.
+fn settings_row() -> Div {
+    row().flex_wrap().gap_2()
+}
 fn action(
     cx: &C,
     id: impl Into<String>,
     label: impl Into<String>,
     f: impl Fn(&mut Studio, &mut Window, &mut C) -> Result<()> + 'static,
 ) -> Stateful<Div> {
-    click(cx, id, f)
+    let label = label.into();
+    let destructive = label.contains("删除")
+        || label.contains("卸载")
+        || label.contains("退出账号")
+        || label.contains("退出登录")
+        || label.contains("退出指定账号");
+    let fg = if destructive { RED } else { BLUE };
+    row()
+        .id(SharedString::from(id.into()))
+        .cursor_pointer()
         .border_1()
         .border_color(rgb(LINE))
+        .rounded(px(8.))
         .px_2()
-        .py_1()
+        .h(px(29.))
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .text_size(px(12.))
-        .text_color(rgb(BLUE))
-        .child(label.into())
+        .text_color(rgb(fg))
+        .hover(move |d| {
+            d.bg(rgb(if destructive { 0xfff1f2 } else { TINT }))
+                .text_color(rgb(fg))
+        })
+        .child(label)
+        .on_click(cx.listener(move |s, _, w, cx| {
+            s.status.clear();
+            let result = f(s, w, cx);
+            s.report(result);
+            s.dirty = true;
+            s.usage_stale = true;
+            cx.notify();
+        }))
 }
 fn choice(
     cx: &C,
@@ -126,19 +288,119 @@ fn choice(
 ) -> Stateful<Div> {
     click(cx, id, f)
         .border_1()
-        .border_color(rgb(LINE))
+        .rounded(px(8.))
+        .border_color(rgb(if active { 0xaac4fd } else { LINE }))
         .px_3()
-        .py_2()
+        .h(px(33.))
         .text_size(px(13.))
-        .when(active, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .when(active, |d| {
+            d.bg(rgb(TINT))
+                .text_color(rgb(BLUE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(icon(I::Check).size(px(14.)))
+        })
         .when(!active, |d| d.bg(white()).text_color(rgb(INK)))
         .child(label.into())
 }
 fn field(s: &Studio, id: &'static str, label: &'static str) -> Div {
-    col().gap_1().child(hint(label)).child(s.input(id))
+    col()
+        .gap_1()
+        .min_w_0()
+        .child(
+            text(label)
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(s.input(id))
 }
 fn section_title(label: &str, description: &str) -> Div {
     col().gap_1().child(title(label)).child(hint(description))
+}
+fn preference_switch(
+    cx: &C,
+    id: &'static str,
+    label: &str,
+    description: &str,
+    current: bool,
+    set: impl Fn(&mut Studio, bool) + 'static,
+) -> Div {
+    settings_row()
+        .gap_3()
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(190.))
+                .gap_1()
+                .child(
+                    text(label)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.)),
+                )
+                .child(hint(description)),
+        )
+        .child(
+            click(cx, id, move |s, _, _| {
+                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                set(s, !current);
+                s.dirty = true;
+                s.save();
+                Ok(())
+            })
+            .gap_2()
+            .rounded(px(8.))
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .child(hint(if current { "已开启" } else { "已关闭" }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w(px(34.))
+                    .h(px(20.))
+                    .p(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if current { BLUE } else { 0xcbd5e1 }))
+                    .when(current, |d| d.justify_end())
+                    .when(!current, |d| d.justify_start())
+                    .child(div().size(px(14.)).rounded_full().bg(white())),
+            ),
+        )
+}
+fn empty_state(icon_name: I, label: &str, detail: &str) -> Div {
+    col()
+        .items_center()
+        .gap_2()
+        .py_5()
+        .px_2()
+        .child(badge(icon_name).bg(rgb(GRAY)).text_color(rgb(DIM)))
+        .child(text(label).font_weight(FontWeight::SEMIBOLD))
+        .child(hint(detail))
+}
+fn note(label: &str, color: u32) -> Div {
+    settings_row()
+        .items_start()
+        .gap_2()
+        .bg(rgb(if color == RED { 0xfff1f2 } else { GRAY }))
+        .rounded(px(8.))
+        .p_3()
+        .child(
+            icon(if color == RED {
+                I::TriangleAlert
+            } else {
+                I::Info
+            })
+            .text_color(rgb(color)),
+        )
+        .child(
+            text(label)
+                .text_size(px(12.))
+                .text_color(rgb(color))
+                .flex_1()
+                .min_w(px(185.)),
+        )
 }
 
 impl Studio {
@@ -152,6 +414,10 @@ impl Studio {
         self.settings_panel.catalog_confirm = false;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
+        if !self.project.is_dir() {
+            self.settings_panel.scope = Scope::User;
+            self.settings_panel.editing_mcp = None;
+        }
         if self.settings_panel.loaded_project != self.project {
             self.settings_panel.skill_update_pending = None;
             self.settings_panel.skill_restore_pending = None;
@@ -193,13 +459,17 @@ impl Studio {
                 }
                 match result {
                     Ok(inv) => {
-                        let message = if inv.online_catalog {
-                            "已完成明确触发的 OMP 目录查询"
-                        } else {
-                            "已读取本地 OMP 配置（在线目录需明确查询）"
-                        };
+                        let queried = inv.online_catalog;
                         s.settings_panel.inventory = Some(inv);
-                        s.info(message);
+                        // Offline inventory status is visible within settings. Avoid
+                        // shifting every navigation row when the background read completes.
+                        if queried {
+                            s.info("已完成明确触发的 OMP 目录查询");
+                        } else if s.page != Settings {
+                            s.info("已读取本地 OMP 配置（在线目录需明确查询）");
+                        } else if !s.error {
+                            s.status.clear();
+                        }
                     }
                     Err(err) => {
                         s.settings_panel.inventory = None;
@@ -481,7 +751,179 @@ impl Studio {
             })
     }
     fn general_settings(&self, cx: &C) -> Div {
-        let mut levels = group();
+        col()
+            .gap_4()
+            .child(
+                card()
+                    .child(section_title(
+                        "启动与恢复",
+                        "关闭恢复不会删除历史会话；仍会打开最近项目，并可以从会话历史继续。",
+                    ))
+                    .child(preference_switch(
+                        cx,
+                        "startup-restore",
+                        "恢复上次对话",
+                        "重新启动后自动选中上次打开的、未归档的会话。",
+                        self.store.restore_session_on_startup,
+                        |s, on| s.store.restore_session_on_startup = on,
+                    )),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "当前工作区",
+                        "所有 AI 会话、文件和 Git 操作均按当前本地项目隔离。",
+                    ))
+                    .child(
+                        settings_row()
+                            .child(badge(I::FolderOpen))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .gap_1()
+                                    .child(text(if self.project.is_dir() {
+                                        name(&self.project)
+                                    } else {
+                                        "尚未打开项目".into()
+                                    }))
+                                    .child(hint(if self.project.is_dir() {
+                                        self.project.display().to_string()
+                                    } else {
+                                        "选择一个本地目录开始工作。".into()
+                                    })),
+                            )
+                            .child(btn(cx, "选择项目", I::FolderOpen, |s, w, cx| {
+                                s.choose(w, cx);
+                                Ok(())
+                            })),
+                    )
+                    .child(
+                        settings_row()
+                            .child(jump(cx, "最近项目", I::Folder, Connect))
+                            .child(jump(cx, "会话历史", I::Undo2, History)),
+                    ),
+            )
+    }
+
+    fn appearance_settings(&self, cx: &C) -> Div {
+        let layout = &self.store.layout;
+        let mut presets = settings_row();
+        for (preset, label, left, right, bottom) in [
+            ("compact", "紧凑", 205., 245., 185.),
+            ("standard", "标准", 228., 280., 215.),
+            ("spacious", "宽松", 285., 350., 275.),
+        ] {
+            let active = (layout.left_width - left).abs() < 1.
+                && (layout.right_width - right).abs() < 1.
+                && (layout.terminal_height - bottom).abs() < 1.;
+            presets = presets.child(choice(
+                cx,
+                format!("layout-{preset}"),
+                label,
+                active,
+                move |s, _, _| {
+                    ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                    s.store.layout.left_width = left;
+                    s.store.layout.right_width = right;
+                    s.store.layout.terminal_height = bottom;
+                    s.dirty = true;
+                    s.save();
+                    Ok(())
+                },
+            ));
+        }
+        col()
+            .gap_4()
+            .child(
+                card()
+                    .child(section_title(
+                        "主题",
+                        "当前版本以高可读性的浅色工作台为主，遵循系统显示缩放。",
+                    ))
+                    .child(
+                        settings_row()
+                            .child(badge(I::Sun))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(text("浅色 · Fluent"))
+                                    .child(hint("白色主面板、浅灰导航、蓝色选中状态")),
+                            )
+                            .child(pill("当前主题")),
+                    )
+                    .child(hint("深色主题尚未提供。")),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "工作台面板",
+                        "偏好会记住。窄窗口会暂时隐藏空间不足的右侧栏，不覆盖保存的宽度。",
+                    ))
+                    .child(preference_switch(
+                        cx,
+                        "appearance-left",
+                        "展开左侧项目与会话导航",
+                        "关闭后仍保留快捷导航图标。",
+                        !self.collapsed,
+                        |s, on| {
+                            s.collapsed = !on;
+                            s.store.layout.left_collapsed = !on;
+                        },
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(preference_switch(
+                        cx,
+                        "appearance-right",
+                        "显示右侧文件与变更",
+                        "空间足够的对话窗口显示右栏。",
+                        layout.right_visible,
+                        |s, on| s.store.layout.right_visible = on,
+                    ))
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(preference_switch(
+                        cx,
+                        "appearance-terminal",
+                        "显示底部终端",
+                        "仅改变对话面板显示偏好，不会启动或关闭终端进程。",
+                        self.split,
+                        |s, on| {
+                            s.split = on;
+                            s.store.layout.terminal_visible = on;
+                        },
+                    )),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "面板尺寸",
+                        "可选尺寸组合，也可以在对话工作台直接拖动分隔线。",
+                    ))
+                    .child(presets)
+                    .child(hint(format!(
+                        "左侧 {:.0} px · 右侧 {:.0} px · 终端 {:.0} px",
+                        layout.left_width, layout.right_width, layout.terminal_height
+                    )))
+                    .child(settings_row().child(btn(
+                        cx,
+                        "恢复默认布局",
+                        I::Undo2,
+                        |s, _, _| {
+                            ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                            s.store.layout = data::LayoutPrefs::default();
+                            s.collapsed = false;
+                            s.split = false;
+                            s.dirty = true;
+                            s.save();
+                            Ok(())
+                        },
+                    ))),
+            )
+    }
+
+    fn behavior_settings(&self, cx: &C) -> Div {
+        let mut levels = settings_row();
         for (level, label) in [
             ("", "自动"),
             ("off", "关闭"),
@@ -490,54 +932,263 @@ impl Studio {
             ("high", "高"),
             ("xhigh", "极高"),
         ] {
-            levels = levels.child(tab(
+            levels = levels.child(choice(
                 cx,
+                format!("default-thinking-{level}"),
                 label,
                 self.store.thinking == level,
                 move |s, _, _| {
+                    ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                     s.store.thinking = level.into();
+                    s.dirty = true;
                     s.save();
                     Ok(())
                 },
             ));
         }
-        let access = group()
-            .child(tab(cx, "仅对话", self.store.readonly, |s, _, _| {
-                s.store.readonly = true;
-                s.save();
-                Ok(())
-            }))
-            .child(tab(
-                cx,
-                "使用 OMP 工具",
-                !self.store.readonly,
-                |s, _, _| {
-                    s.store.readonly = false;
-                    s.save();
-                    Ok(())
-                },
-            ));
-        col().gap_4().child(card()
-            .child(section_title("新对话默认设置","新会话继承默认值；已运行会话的模型和工具以 OMP 实际返回为准。"))
-            .child(field(self,"model","模型标识（提供商/模型 ID，留空由 OMP 选择）"))
-            .child(row().child(hint("思考强度")).child(levels))
-            .child(row().child(hint("工作模式")).child(access))
-            .child(row().child(hint("工具审批")).child(group()
-                .child(tab(cx,"每次询问",!self.store.follow_runtime_approval,|s,_,_|{
-                    s.store.follow_runtime_approval=false;s.save();Ok(())
-                }))
-                .child(tab(cx,"遵循 OMP 设置",self.store.follow_runtime_approval,|s,_,_|{
-                    s.store.follow_runtime_approval=true;s.save();Ok(())
-                }))))
-            .child(hint("默认使用 OMP 原生 always-ask；选择遵循 OMP 设置则由既有运行时策略决定。新会话生效，Studio 从不自动同意。"))
-            .child(primary_btn(cx,"保存默认设置",I::Check,|s,_,cx|{
-                s.store.model=s.val("model",cx).trim().into();
-                s.save();s.info("默认设置已保存");Ok(())
-            })))
-            .child(card().child(row().child(title("任务前代码快照")).child(spacer())
-                .child(group().child(tab(cx,"关闭",!self.store.checkpoints,|s,_,_|{s.store.checkpoints=false;s.save();Ok(())}))
-                .child(tab(cx,"开启",self.store.checkpoints,|s,_,_|{s.store.checkpoints=true;s.save();Ok(())}))))
-                .child(hint("开启后按会话记录本机代码备份，备份可能含项目敏感内容。")))
+        col()
+            .gap_4()
+            .child(
+                card()
+                    .child(section_title(
+                        "新对话默认模型",
+                        "新建会话继承默认设置。已运行会话以其 OMP 返回的实际模型配置为准。",
+                    ))
+                    .child(field(
+                        self,
+                        "model",
+                        "模型标识（提供商/模型 ID；留空由 OMP 选择）",
+                    ))
+                    .child(
+                        settings_row()
+                            .child(primary_btn(
+                                cx,
+                                "保存默认模型",
+                                I::Check,
+                                |s, _, cx| {
+                                    ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                                    s.store.model = s.val("model", cx).trim().into();
+                                    s.dirty = true;
+                                    s.save();
+                                    s.info("默认模型已更新；新建会话生效");
+                                    Ok(())
+                                },
+                            ))
+                            .child(btn(
+                                cx,
+                                "管理模型与服务商",
+                                I::ArrowRight,
+                                |s, _, _| {
+                                    s.settings_panel.section = Section::Models;
+                                    if !s.settings_panel.project_matches(&s.project)
+                                        && !s.settings_panel.busy
+                                    {
+                                        s.refresh_settings();
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                    )
+                    .child(hint(format!(
+                        "当前默认：{}",
+                        if self.store.model.is_empty() {
+                            "跟随 OMP".into()
+                        } else {
+                            self.store.model.clone()
+                        }
+                    ))),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "默认思考强度",
+                        "实际可用的思考级别由所选模型与 OMP 运行时决定。",
+                    ))
+                    .child(levels)
+                    .child(hint("选择后自动保存，应用于新建会话。")),
+            )
+    }
+
+    fn permissions_settings(&self, cx: &C) -> Div {
+        col().gap_4()
+            .child(card().child(section_title("新对话工具模式","此设置只影响之后创建的会话；当前会话可在对话选项中单独调整。"))
+                .child(settings_row().child(choice(cx,"access-chat","仅对话",self.store.readonly,|s,_,_|{
+                    ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
+                    s.store.readonly=true;s.dirty=true;s.save();Ok(())
+                })).child(choice(cx,"access-tools","使用 OMP 工具",!self.store.readonly,|s,_,_|{
+                    ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
+                    s.store.readonly=false;s.dirty=true;s.save();Ok(())
+                })))
+                .child(note("仅对话不会加载项目扩展和工具；工具模式仅应在信任项目、运行时与配置时开启。",DIM)))
+            .child(card().child(section_title("工具审批","Studio 使用原生 OMP 权限机制，不提供自动代为同意的选项。"))
+                .child(settings_row().child(choice(cx,"approval-ask","每次询问",!self.store.follow_runtime_approval,|s,_,_|{
+                    ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
+                    s.store.follow_runtime_approval=false;s.dirty=true;s.save();Ok(())
+                })).child(choice(cx,"approval-native","遵循 OMP 设置",self.store.follow_runtime_approval,|s,_,_|{
+                    ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
+                    s.store.follow_runtime_approval=true;s.dirty=true;s.save();Ok(())
+                })))
+                .child(note("默认每次询问（OMP always-ask）。选择遵循 OMP 设置后，工具权限由现有运行时策略决定；Studio 不绕过确认。",DIM)))
+            .child(card().child(section_title("任务开始前的保护","代码快照在本机记录项目改动前的可恢复状态。"))
+                .child(preference_switch(cx,"permissions-checkpoints","任务前自动快照","可能包含项目敏感文件，存储在本地 Studio 数据目录。",self.store.checkpoints,|s,on|s.store.checkpoints=on)))
+    }
+
+    fn terminal_settings(&self, cx: &C) -> Div {
+        col().gap_4()
+            .child(card().child(section_title("对话内终端","终端在原生窗口中运行，使用当前项目作为工作目录。"))
+                .child(preference_switch(cx,"terminal-panel","默认显示底部终端","关闭面板不会停止终端中正在运行的命令。",self.split,|s,on|{s.split=on;s.store.layout.terminal_visible=on;}))
+                .child(hint(format!("已保存的终端面板高度：{:.0} px，可在工作台拖动调整。",self.store.layout.terminal_height)))
+                .child(settings_row().child(jump(cx,"打开终端",I::SquareTerminal,Shell))
+                    .child(jump(cx,"SSH / WSL 入口",I::Globe,Connect))))
+            .child(card().child(section_title("终端使用说明","当前本地终端使用平台默认启动方式；SSH、WSL 保留在连接与项目页。"))
+                .child(text(if cfg!(windows){"本地终端：Windows PowerShell"}else{"本地终端：系统 SHELL（缺省时使用 /bin/sh）"}))
+                .child(hint("滚轮 / Shift+PgUp 查看历史 · 拖动文本选择 · Ctrl+Shift+V 粘贴。终端输入焦点内不会截获全局工作台快捷键。")))
+    }
+
+    fn git_settings(&self, cx: &C) -> Div {
+        col()
+            .gap_4()
+            .child(
+                card()
+                    .child(section_title(
+                        "对话右侧变更视图",
+                        "在工作台中快速查看当前项目文件或 Git 工作区差异。",
+                    ))
+                    .child(
+                        settings_row()
+                            .child(choice(
+                                cx,
+                                "right-files",
+                                "文件树",
+                                !self.store.layout.right_changes,
+                                |s, _, _| {
+                                    ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                                    s.store.layout.right_changes = false;
+                                    s.dirty = true;
+                                    s.save();
+                                    Ok(())
+                                },
+                            ))
+                            .child(choice(
+                                cx,
+                                "right-diff",
+                                "Git 变更",
+                                self.store.layout.right_changes,
+                                |s, _, _| {
+                                    ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
+                                    s.store.layout.right_changes = true;
+                                    s.dirty = true;
+                                    s.save();
+                                    Ok(())
+                                },
+                            )),
+                    )
+                    .child(hint(
+                        "这是右侧栏开启时的默认视图。不会执行 Git 命令、提交、拉取或推送。",
+                    ))
+                    .child(settings_row().child(jump(cx, "打开 Git 变更页", I::Replace, Git))),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "当前项目",
+                        "Git 页支持工作区差异、分支、提交、暂存、工作树和安全审查。",
+                    ))
+                    .child(text(if self.project.is_dir() {
+                        name(&self.project)
+                    } else {
+                        "尚未打开项目".into()
+                    }))
+                    .child(hint(
+                        "工作区已有修改与 AI 快照是不同记录；恢复前请审查待恢复文件。",
+                    )),
+            )
+    }
+
+    fn shortcuts_settings(&self) -> Div {
+        let mut list = card().child(section_title(
+            "工作台快捷键",
+            "以下是当前版本实际绑定；文本输入法或终端正在处理按键时优先交给该组件。",
+        ));
+        for (keys, label) in [
+            ("N", "新建对话"),
+            ("O", "打开项目"),
+            ("K", "搜索会话历史"),
+            ("P", "快速打开文件 / 文件名搜索"),
+            ("B", "展开或折叠左侧栏"),
+            ("Shift+B", "显示或隐藏右侧栏（对话）"),
+            ("J", "显示或隐藏终端"),
+            ("S", "保存当前文件"),
+            ("Shift+S", "保存全部文件"),
+            ("W", "关闭当前文件"),
+            ("F", "搜索历史 / 查找编辑器内容"),
+            ("Shift+F", "项目全局内容搜索"),
+            (",", "打开设置"),
+        ] {
+            let binding = format!(
+                "{}{keys}",
+                if cfg!(target_os = "macos") {
+                    "⌘+"
+                } else {
+                    "Ctrl+"
+                }
+            );
+            list = list.child(
+                settings_row()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .py_2()
+                    .child(text(label).flex_1().min_w(px(160.)))
+                    .child(
+                        text(binding)
+                            .text_size(px(12.))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(8.))
+                            .bg(rgb(GRAY)),
+                    ),
+            );
+        }
+        col().gap_4().child(list).child(
+            card()
+                .child(section_title(
+                    "对话输入与退出",
+                    "Enter 发送、Shift+Enter 换行；中文输入法组合状态下确认选字时不会发送。",
+                ))
+                .child(settings_row().child(pill("Enter")).child(text("发送消息")))
+                .child(
+                    settings_row()
+                        .child(pill("Shift+Enter"))
+                        .child(text("换行")),
+                )
+                .child(
+                    settings_row()
+                        .child(pill("Esc"))
+                        .child(text("关闭当前菜单 / 搜索控件")),
+                ),
+        )
+    }
+
+    fn storage_settings(&self, cx: &C) -> Div {
+        let directory = home();
+        let sessions = self.store.sessions.iter().filter(|s| !s.deleted).count();
+        let messages: usize = self
+            .store
+            .sessions
+            .iter()
+            .filter(|s| !s.deleted)
+            .map(|s| s.messages.len())
+            .sum();
+        col().gap_4()
+            .child(card().child(section_title("本地数据","工作台历史、草稿和界面偏好保存在本机数据目录；原生 OMP 配置与账号凭据由 OMP 管理。"))
+                .child(settings_row().child(pill(format!("{sessions} 个历史会话"))).child(pill(format!("{messages} 条本地消息")))
+                    .child(text(if self.save_enabled{"本地数据可写"}else{"本地数据只读"}).text_color(rgb(if self.save_enabled{GREEN}else{RED}))))
+                .child(hint(directory.display().to_string()))
+                .child(settings_row().child(btn(cx,"查看数据目录",I::FolderOpen,|_,_,cx|{let path=home();ensure!(path.is_dir(),"数据目录尚未创建");cx.reveal_path(&path);Ok(())}))
+                    .child(btn(cx,"复制目录路径",I::Copy,|_,_,cx|{cx.write_to_clipboard(ClipboardItem::new_string(home().display().to_string()));Ok(())}))))
+            .child(card().child(section_title("代码快照","在本机记录任务前的代码，用于审查和安全恢复。"))
+                .child(preference_switch(cx,"storage-checkpoints","自动创建任务快照","关闭只影响未来任务，现有快照与项目文件不会删除。",self.store.checkpoints,|s,on|s.store.checkpoints=on))
+                .child(note("数据目录可能包含项目文件和历史敏感内容。请自行备份并谨慎共享。",DIM)))
     }
     fn start_model_test(&mut self) -> Result<()> {
         ensure!(
@@ -759,22 +1410,33 @@ impl Studio {
         let state = &self.settings_panel;
         let matching = state.account_runtime == self.store.runtime;
         let mut panel=card().child(section_title("已登录账号","点击后启动 OMP 官方 RPC，运行时可能联系模型提供商刷新目录或解析配置中的凭据命令；账号列表仅显示服务商和账号标识，不读取或显示密钥。退出可能撤销远端授权。"))
-            .child(row().child(primary_btn(cx,"读取登录服务商",I::Redo2,|s,_,_|s.load_account_providers())).child(spacer())
+            .child(settings_row().child(primary_btn(cx,"读取登录服务商",I::Redo2,|s,_,_|s.load_account_providers())).child(spacer())
                 .when(state.account_busy,|d| d.child(hint("处理中…"))))
             .when(matching && !state.account_status.is_empty(),|d|d.child(hint(&state.account_status)));
+        if matching && state.account_providers.is_empty() && !state.account_busy {
+            panel = panel.child(empty_state(
+                I::CircleUser,
+                if state.account_status.is_empty() {
+                    "尚未读取账号列表"
+                } else {
+                    "暂无可显示的登录服务商"
+                },
+                "只有点击读取服务商后，才会通过 OMP 官方接口查询。",
+            ));
+        }
         if matching {
             for provider in &state.account_providers {
                 let id = provider.id.clone();
                 let active = state.account_provider.as_deref() == Some(provider.id.as_str());
                 panel = panel.child(
-                    row()
+                    settings_row()
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .py_2()
                         .child(
                             col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(185.))
                                 .child(text(if provider.name.is_empty() {
                                     provider.id.clone()
                                 } else {
@@ -813,14 +1475,14 @@ impl Studio {
                             account.label.clone()
                         };
                         list = list.child(
-                            row()
-                                .child(col().flex_1().min_w_0().child(text(label)).child(hint(
-                                    format!(
+                            settings_row()
+                                .child(col().flex_1().min_w(px(185.)).child(text(label)).child(
+                                    hint(format!(
                                         "凭据 #{} · {}",
                                         account.id,
                                         if account.oauth { "OAuth" } else { "API Key" }
-                                    ),
-                                )))
+                                    )),
+                                ))
                                 .child(action(
                                     cx,
                                     format!("logout-{}-{}", provider.id, account.id),
@@ -833,6 +1495,9 @@ impl Studio {
                                 )),
                         );
                     }
+                    if state.accounts.is_empty() && !state.account_busy {
+                        list = list.child(hint("此服务商暂无可显示的账号。"));
+                    }
                     if let Some(a) = &state.confirm_logout {
                         list = list.child(
                             card()
@@ -844,7 +1509,7 @@ impl Studio {
                                     "此操作可能撤销服务端授权并影响当前正在使用此账号的会话。",
                                 ))
                                 .child(
-                                    row()
+                                    settings_row()
                                         .child(action(cx, "logout-cancel", "取消", |s, _, _| {
                                             s.settings_panel.confirm_logout = None;
                                             Ok(())
@@ -944,23 +1609,24 @@ impl Studio {
                 .child(title("确认修改加密偏好？"))
                 .child(hint(format!("只将 {} 的 auth.encrypt 设为布尔值 true，保留其他键。YAML 格式及注释会重新序列化。",path.display())))
                 .child(hint("不会读取、导入、迁移或重新加密已有凭据；未来 OMP 写入时仍可能回退到未加密存储。"))
-                .child(row().child(action(cx,"auth-pref-cancel","取消",|s,_,_|{s.settings_panel.auth_enable_pending=None;Ok(())}))
+                .child(settings_row().child(action(cx,"auth-pref-cancel","取消",|s,_,_|{s.settings_panel.auth_enable_pending=None;Ok(())}))
                     .child(action(cx,"auth-pref-confirm","确认仅保存偏好",|s,_,_|s.apply_local_encryption_preference()))));
         }
-        card.child(row().child(btn(cx,"刷新本地偏好",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())}))
+        card.child(settings_row().child(btn(cx,"刷新本地偏好",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())}))
             .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
             .child(hint("Studio 尚不提供安全的图形化密钥录入。OMP 的官方登录由用户主动打开，仍须确认操作系统凭据库及其存储策略。"))
     }
     fn runtime_settings(&self, cx: &C) -> Div {
         col().gap_4().child(card()
-            .child(row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
+            .child(settings_row().child(badge(I::Bot)).child(title("oh-my-pi Runtime")).child(spacer()).child(pill(&self.version)))
             .child(field(self,"runtime","运行时完整路径（留空自动查找）"))
             .child(hint(format!("当前检测路径：{}",self.runtime_path)))
             .when(self.settings_panel.inventory.is_some(),|d|d.child(hint(format!("本地 OMP 配置目录：{}",self.settings_panel.inventory.as_ref().unwrap().agent.display()))))
             .when(!self.runtime_error.is_empty(),|d|d.child(text(&self.runtime_error).text_color(rgb(RED))))
-            .child(row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
+            .child(settings_row().child(primary_btn(cx,"保存并检查",I::Redo2,|s,_,cx|{
+                ensure!(s.save_enabled,"本地工作台设置为只读，不能保存");
                 ensure!(!s.settings_panel.account_busy && s.settings_panel.active_probe.is_none() && s.settings_panel.active_mcp.is_none(),"请等待账号操作或取消连接测试后再切换 Runtime");
-                s.store.runtime=s.val("runtime",cx).trim().into();s.save();s.detect();
+                s.store.runtime=s.val("runtime",cx).trim().into();s.dirty=true;s.save();s.detect();
                 s.settings_panel.auth_enable_pending=None;s.settings_panel.auth_login_pending=None;s.settings_panel.probe_result=None;s.settings_panel.probe_pending=None;s.settings_panel.confirm_logout=None;s.settings_panel.mcp_result=None;s.settings_panel.mcp_test_pending=None;s.settings_panel.mcp_transfer=None;s.settings_panel.skill_update_pending=None;s.settings_panel.skill_restore_pending=None;s.discard_skill_stage();
                 s.settings_panel.attempted=false;s.settings_panel.inventory=None;Ok(())
             })).child(btn(cx,"安装说明",I::ExternalLink,|_,_,cx|{
@@ -968,16 +1634,16 @@ impl Studio {
             })))
             .child(hint("Runtime 的安装与更新由官方安装器/更新命令负责。便携版请保留同目录的 omp.exe。")))
             .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
-                .child(row()
+                .child(settings_row()
                     .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,_,_|{s.settings_panel.auth_login_pending=Some((s.store.runtime.clone(),s.project.clone()));Ok(())}))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
-                .child(row()
+                .child(settings_row()
                     .child(btn(cx,"官方渠道检查（不安装）",I::Redo2,|s,w,cx|s.settings_terminal("OMP 官方更新检查",&["update","--check"],w,cx)))
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
                 .child(hint("官方登录支持 OAuth 和服务商实际支持的密钥输入。在 Windows 中，OMP 可使用 Windows 凭据管理器保护其加密主密钥。")))
             .when(self.settings_panel.auth_login_pending.is_some(),|d|d.child(card().child(title("确认打开 OMP 官方登录？"))
                 .child(hint("这将启动 OMP 官方进程；运行时可能联系提供商或解析配置的凭据命令。Studio 不采集密钥。即使加密偏好开启，OMP 仍可能在系统凭据库不可用时回退到未加密存储。"))
-                .child(row().child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
+                .child(settings_row().child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
                     .child(action(cx,"official-login-confirm","确认打开官方登录",|s,w,cx|{
                         ensure!(s.settings_panel.auth_login_pending.take()==Some((s.store.runtime.clone(),s.project.clone())),"运行时或项目已改变，请重新确认");
                         s.settings_terminal("OMP 登录",&["login"],w,cx)
@@ -994,7 +1660,7 @@ impl Studio {
                 if inv.is_some_and(|i|i.online_catalog) {"本次查询的 OMP 模型目录"}else{"本地配置模型"},
                 if inv.is_some_and(|i|i.online_catalog) {"仅来自本次明确触发的 OMP 查询，可能为缓存目录，不代表实际连接成功。"}else{"只读取 models.yml / models.yaml 中的自定义模型，不启动 OMP、不联系提供商；内置/发现模型须明确查询。"},
             ))
-            .child(row().child(self.input("model_search")).child(btn(
+            .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("model_search"))).child(btn(
                 cx,
                 "刷新本地配置",
                 I::Redo2,
@@ -1004,7 +1670,7 @@ impl Studio {
                 },
             )))
             .child(
-                row()
+                settings_row()
                     .child(choice(
                         cx,
                         "model-favorites",
@@ -1030,18 +1696,18 @@ impl Studio {
         if state.catalog_confirm {
             catalog=catalog.child(card().child(title("确认在线查询目录？"))
                 .child(hint("OMP 可能联系多个内置和已配置提供商以发现模型或读取缓存。将使用 OMP 原有认证流程，不触发强制刷新或 !command 凭据命令。仅在信任此运行时和配置时继续。"))
-                .child(row().child(action(cx,"catalog-cancel","取消",|s,_,_|{s.settings_panel.catalog_confirm=false;Ok(())}))
+                .child(settings_row().child(action(cx,"catalog-cancel","取消",|s,_,_|{s.settings_panel.catalog_confirm=false;Ok(())}))
                     .child(action(cx,"catalog-confirm","确认在线查询一次",|s,_,_|{ensure!(!s.settings_panel.busy&&s.settings_panel.catalog_confirm,"请先确认查询");s.settings_panel.catalog_confirm=false;s.reload_settings(true);Ok(())}))));
         }
         if let Some(pending) = &state.probe_pending {
             catalog=catalog.child(card().child(text(format!("测试 {}？",pending.key())))
                 .child(hint("将通过 OMP 联系模型服务并解析其凭据。运行时启动还可能刷新其他内置/已配置模型目录、解析配置中的凭据命令；不会发送项目文件或历史对话，不加载 MCP / Skills。仅限可信配置，取消不能撤销已发生的计费。"))
-                .child(row().child(action(cx,"model-test-cancel-pending","取消",|s,_,_|{s.settings_panel.probe_pending=None;Ok(())}))
+                .child(settings_row().child(action(cx,"model-test-cancel-pending","取消",|s,_,_|{s.settings_panel.probe_pending=None;Ok(())}))
                     .child(action(cx,"model-test-confirm","确认发送测试请求",|s,_,_|s.start_model_test()))));
         }
         if let Some(active) = &state.active_probe {
             catalog = catalog.child(
-                row()
+                settings_row()
                     .child(hint(format!("正在测试 {}（最长 60 秒）", active.key)))
                     .child(spacer())
                     .child(action(
@@ -1088,14 +1754,14 @@ impl Studio {
                 let set_key = key.clone();
                 let test_target = (**m).clone();
                 catalog = catalog.child(
-                    row()
+                    settings_row()
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .py_2()
                         .child(
                             col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(185.))
                                 .gap_1()
                                 .child(
                                     text(if m.name.is_empty() {
@@ -1121,11 +1787,13 @@ impl Studio {
                             format!("fav-{key}"),
                             if favorite { "已收藏" } else { "收藏" },
                             move |s, _, _| {
+                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                                 if s.store.model_favorites.contains(&k) {
                                     s.store.model_favorites.retain(|v| v != &k);
                                 } else {
                                     s.store.model_favorites.push(k.clone());
                                 }
+                                s.dirty = true;
                                 s.save();
                                 Ok(())
                             },
@@ -1150,8 +1818,10 @@ impl Studio {
                             format!("default-{key}"),
                             if current { "默认" } else { "设为默认" },
                             move |s, w, cx| {
+                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                                 s.store.model = set_key.clone();
                                 s.set("model", set_key.clone(), w, cx);
+                                s.dirty = true;
                                 s.save();
                                 Ok(())
                             },
@@ -1159,13 +1829,15 @@ impl Studio {
                 );
             }
             if models.is_empty() {
-                catalog = catalog.child(hint(
-                    "当前目录没有匹配模型。可配置自定义服务商，或明确发起在线查询。",
+                catalog = catalog.child(empty_state(
+                    I::Bot,
+                    "没有匹配的模型",
+                    "调整搜索条件、配置自定义服务商，或明确发起在线查询。",
                 ));
             }
             if models.len() > 40 {
                 catalog = catalog.child(
-                    row()
+                    settings_row()
                         .child(btn(cx, "上一页", I::Undo2, move |s, _, _| {
                             s.settings_panel.model_page = (start / 40).saturating_sub(1);
                             Ok(())
@@ -1186,17 +1858,25 @@ impl Studio {
                 );
             }
         } else {
-            catalog = catalog.child(hint("请先读取本地配置。"));
+            catalog = catalog.child(empty_state(
+                I::Bot,
+                if state.busy {
+                    "正在读取本地配置"
+                } else {
+                    "尚未读取模型目录"
+                },
+                "点击刷新本地配置，不会向模型服务发起请求。",
+            ));
         }
 
         let mut form=card().child(section_title("自定义服务商 / 模型","直接更新 OMP 的 models.yml / models.yaml，保留未编辑字段，保存会重排 YAML 格式和注释。"))
-            .child(row().child(btn(cx,"OpenAI",I::Plus,|s,w,cx|{
+            .child(settings_row().child(btn(cx,"OpenAI",I::Plus,|s,w,cx|{
                 s.settings_preset("my-openai","https://api.openai.com/v1","openai-completions",false,w,cx);Ok(())
             })).child(btn(cx,"Anthropic",I::Plus,|s,w,cx|{
                 s.settings_preset("my-anthropic","https://api.anthropic.com","anthropic-messages",false,w,cx);Ok(())
             })).child(btn(cx,"Gemini",I::Plus,|s,w,cx|{
                 s.settings_preset("my-gemini","https://generativelanguage.googleapis.com/v1beta","google-generative-ai",false,w,cx);Ok(())
-            }))).child(row()
+            }))).child(settings_row()
                 .child(btn(cx,"DeepSeek",I::Plus,|s,w,cx|{
                     s.settings_preset("my-deepseek","https://api.deepseek.com","openai-completions",false,w,cx);Ok(())
                 })).child(btn(cx,"OpenRouter",I::Plus,|s,w,cx|{
@@ -1208,7 +1888,7 @@ impl Studio {
                 })))
             .child(field(self,"provider_id","服务商 ID"))
             .child(field(self,"provider_url","Base URL（不包含密钥或查询参数）"));
-        let mut api = row();
+        let mut api = settings_row();
         for (value, label) in [
             ("openai-completions", "Chat Completions"),
             ("openai-responses", "Responses"),
@@ -1229,7 +1909,7 @@ impl Studio {
                 },
             ));
         }
-        form=form.child(api).child(row()
+        form=form.child(api).child(settings_row()
             .child(choice(cx,"auth-env","环境变量凭据",state.provider_auth==Auth::Env,|s,_,_|{s.settings_panel.provider_auth=Auth::Env;Ok(())}))
             .child(choice(cx,"auth-none","无认证 / 本地",state.provider_auth==Auth::None,|s,_,_|{s.settings_panel.provider_auth=Auth::None;Ok(())}))
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
@@ -1237,12 +1917,12 @@ impl Studio {
             .child(hint("内置服务商请使用 Runtime 页面的 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 设置表单不采集密钥。工具启用的 OMP 会话启动的命令可能继承环境变量，请仅在可信环境中使用。"))
             .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
             .child(field(self,"provider_label","模型显示名（可选）"))
-            .child(row().child(field(self,"provider_context","上下文 Token").flex_1().min_w_0())
-                .child(field(self,"provider_output","最大输出 Token").flex_1().min_w_0()))
-            .child(row()
-                .child(choice(cx,"provider-reasoning","推理能力",state.reasoning,|s,_,_|{s.settings_panel.reasoning=!s.settings_panel.reasoning;Ok(())}))
-                .child(choice(cx,"provider-images","图片输入",state.images,|s,_,_|{s.settings_panel.images=!s.settings_panel.images;Ok(())}))
-                .child(choice(cx,"provider-discovery","自动发现",state.discovery,|s,_,_|{s.settings_panel.discovery=!s.settings_panel.discovery;Ok(())})))
+            .child(settings_row().child(field(self,"provider_context","上下文 Token").flex_1().min_w(px(140.)))
+                .child(field(self,"provider_output","最大输出 Token").flex_1().min_w(px(140.))))
+            .child(settings_row()
+                .child(choice(cx,"provider-reasoning","推理能力",state.reasoning,|s,_,_|{s.settings_panel.reasoning = !s.settings_panel.reasoning;Ok(())}))
+                .child(choice(cx,"provider-images","图片输入",state.images,|s,_,_|{s.settings_panel.images = !s.settings_panel.images;Ok(())}))
+                .child(choice(cx,"provider-discovery","自动发现",state.discovery,|s,_,_|{s.settings_panel.discovery = !s.settings_panel.discovery;Ok(())})))
             .child(primary_btn(cx,"保存服务商 / 模型",I::Check,|s,_,cx|s.apply_provider(cx)));
         let mut providers = card().child(title("已写入的原生服务商"));
         if let Some(inv) = inv {
@@ -1251,11 +1931,11 @@ impl Studio {
                 let pid = p.id.clone();
                 let confirm = state.confirm_provider.as_deref() == Some(p.id.as_str());
                 providers = providers.child(
-                    row()
+                    settings_row()
                         .child(
                             col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(185.))
                                 .child(text(&p.id))
                                 .child(hint(format!("{} · {} 个手动模型", p.api, p.models.len()))),
                         )
@@ -1294,9 +1974,12 @@ impl Studio {
                 );
                 for (index, m) in p.models.iter().enumerate() {
                     let p_copy = p.clone();
-                    providers =
-                        providers.child(row().pl_4().child(hint(&m.id)).child(spacer()).child(
-                            action(
+                    providers = providers.child(
+                        settings_row()
+                            .pl_4()
+                            .child(hint(&m.id))
+                            .child(spacer())
+                            .child(action(
                                 cx,
                                 format!("edit-model-{}/{}", p.id, m.id),
                                 "编辑模型",
@@ -1304,13 +1987,19 @@ impl Studio {
                                     s.edit_provider(&p_copy, Some(index), w, cx);
                                     Ok(())
                                 },
-                            ),
-                        ));
+                            )),
+                    );
                 }
             }
             if inv.providers.is_empty() {
-                providers = providers.child(hint("尚未设置自定义服务商。"));
+                providers = providers.child(empty_state(
+                    I::Building2,
+                    "尚未设置自定义服务商",
+                    "可从上方预设开始填写；密钥由 OMP 原生认证管理。",
+                ));
             }
+        } else {
+            providers = providers.child(hint("读取本地原生配置后显示已保存的服务商。"));
         }
         col().gap_4().child(catalog).child(form).child(providers)
     }
@@ -1446,7 +2135,7 @@ impl Studio {
         let state = &self.settings_panel;
         let mut servers=card().child(section_title("MCP 服务","原生配置状态包含全局覆盖；实时连接需对单个服务进行独立测试。"))
             .child(self.setting_scope(cx))
-            .child(row().child(btn(cx,"官方 MCP 说明",I::ExternalLink,|_,_,cx|{
+            .child(settings_row().child(btn(cx,"官方 MCP 说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/mcp-config.md");Ok(())
             })).child(btn(cx,"刷新配置",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
             .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。"));
@@ -1454,13 +2143,13 @@ impl Studio {
             let fallback = pending.clone();
             servers=servers.child(card().child(text(format!("确认连接 {} · {}？",pending.scope.label(),pending.name)))
                 .child(hint(format!("目标：{}。诊断可能运行此服务外部程序或联系远端，并启动 OMP（其模型目录初始化可能联系其他提供商或解析配置中的凭据命令）。请确认信任服务和运行时配置。",pending.target)))
-                .child(row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
+                .child(settings_row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
                     .child(action(cx,"mcp-test-confirm","确认连接与列出工具",|s,_,_|s.start_mcp_test()))
                     .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,w,cx)}))));
         }
         if let Some(active) = &state.active_mcp {
             servers = servers.child(
-                row()
+                settings_row()
                     .child(hint(format!("正在诊断 {}（最长 60 秒）", active.key)))
                     .child(spacer())
                     .child(action(cx, "mcp-test-cancel", "取消测试", |s, _, _| {
@@ -1495,12 +2184,12 @@ impl Studio {
                 let enabled = m.enabled;
                 let confirm = state.confirm_mcp.as_ref() == Some(&(scope, n.clone()));
                 servers = servers.child(
-                    row()
+                    settings_row()
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .py_2()
                         .child(
-                            col().flex_1().min_w_0().child(text(&m.name)).child(
+                            col().flex_1().min_w(px(185.)).child(text(&m.name)).child(
                                 hint(format!(
                                     "{} · {} · {}{}",
                                     m.transport.value(),
@@ -1576,11 +2265,25 @@ impl Studio {
                 );
             }
             if count == 0 {
-                servers = servers.child(hint("此范围暂无原生 MCP 服务配置。"));
+                servers = servers.child(empty_state(
+                    I::Globe,
+                    "此范围暂无 MCP 服务",
+                    "可添加命令行、HTTP 或 SSE 服务；新定义保持关闭，等待审核。",
+                ));
             }
+        } else {
+            servers = servers.child(empty_state(
+                I::Globe,
+                if state.busy {
+                    "正在读取配置"
+                } else {
+                    "尚未读取 MCP 配置"
+                },
+                "使用刷新配置读取原生本地文件。",
+            ));
         }
         let form=card().child(section_title("添加或编辑原生服务","新建/编辑后保持关闭；服务命令和地址必须由你审核，启用时 OMP 才可运行或连接。"))
-            .child(row()
+            .child(settings_row()
                 .child(choice(cx,"stdio","命令行",state.mcp_transport==Transport::Stdio,|s,_,_|{s.settings_panel.mcp_transport=Transport::Stdio;Ok(())}))
                 .child(choice(cx,"http","HTTP",state.mcp_transport==Transport::Http,|s,_,_|{s.settings_panel.mcp_transport=Transport::Http;Ok(())}))
                 .child(choice(cx,"sse","SSE",state.mcp_transport==Transport::Sse,|s,_,_|{s.settings_panel.mcp_transport=Transport::Sse;Ok(())}))
@@ -1599,13 +2302,13 @@ impl Studio {
             .child(primary_btn(cx,"保存服务配置",I::Check,|s,_,cx|s.apply_mcp(cx)));
         let mut transfer=card().child(section_title("JSON 导入 / 导出","导入仅支持无明文认证的基础原生定义，不覆盖同名服务，全部保持关闭；不复制全局启用覆盖。导出为连接骨架模板，不是凭据备份。"))
             .child(field(self,"mcp_json_path","本地 JSON 绝对路径（导出目标不得存在）"))
-            .child(row()
+            .child(settings_row()
                 .child(action(cx,"mcp-import-start","导入 JSON",|s,_,cx|{let p=s.val("mcp_json_path",cx).trim().to_owned();ensure!(!p.is_empty(),"请输入 JSON 文件路径");s.settings_panel.mcp_transfer=Some((true,s.settings_panel.scope,p));Ok(())}))
                 .child(action(cx,"mcp-export-start","导出连接模板",|s,_,cx|{let p=s.val("mcp_json_path",cx).trim().to_owned();ensure!(!p.is_empty(),"请输入新 JSON 文件路径");s.settings_panel.mcp_transfer=Some((false,s.settings_panel.scope,p));Ok(())})));
         if let Some((import, scope, path)) = &state.mcp_transfer {
             transfer=transfer.child(card().child(text(format!("{} · {}",scope.label(),path)))
                 .child(hint(if *import{"确认导入此文件。请先确认文件不含密钥；任意命令参数的内容无法自动识别全部秘密。服务不会自动运行。"}else{"确认导出本地模板。不包含 args/env/headers/OAuth 等字段。命令路径或 URL 路径本身仍可能含敏感信息，请勿随意分享。"}))
-                .child(row().child(action(cx,"mcp-transfer-cancel","取消",|s,_,_|{s.settings_panel.mcp_transfer=None;Ok(())}))
+                .child(settings_row().child(action(cx,"mcp-transfer-cancel","取消",|s,_,_|{s.settings_panel.mcp_transfer=None;Ok(())}))
                     .child(action(cx,"mcp-transfer-confirm",if *import{"确认导入关闭状态"}else{"确认导出模板"},|s,_,cx|s.mcp_transfer_confirm(cx)))));
         }
         col().gap_4().child(servers).child(form).child(transfer)
@@ -1705,8 +2408,8 @@ impl Studio {
         let state = &self.settings_panel;
         let mut list=card().child(section_title("已安装 Skills","仅扫描原生全局/项目技能文件夹，不启动 OMP 或插件发现；其他来源请通过明确打开的 OMP 官方界面管理。目录开启不代表当前会话一定加载。"))
             .child(self.setting_scope(cx))
-            .child(row().child(self.input("skill_search")).child(btn(cx,"刷新列表",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
-            .child(row().child(btn(cx,"插件列表",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 插件",&["plugin","list"],w,cx)))
+            .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("skill_search"))).child(btn(cx,"刷新列表",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
+            .child(settings_row().child(btn(cx,"插件列表",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 插件",&["plugin","list"],w,cx)))
                 .child(btn(cx,"插件诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 诊断",&["plugin","doctor"],w,cx)))
                 .child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
         if let Some(inv) = state.inventory.as_ref() {
@@ -1717,7 +2420,9 @@ impl Studio {
                         .to_lowercase()
                         .contains(&q)
             });
+            let mut visible_count = 0;
             for (i, r) in rows.enumerate().take(150) {
+                visible_count += 1;
                 let preview = r.clone();
                 let update = r.clone();
                 let restore = r.clone();
@@ -1725,14 +2430,14 @@ impl Studio {
                 let remove = r.clone();
                 let confirmed = state.confirm_skill.as_ref() == Some(&r.file);
                 list = list.child(
-                    row()
+                    settings_row()
                         .py_2()
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .child(
                             col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(185.))
                                 .child(text(&r.name).truncate())
                                 .child(
                                     hint(format!(
@@ -1859,6 +2564,25 @@ impl Studio {
                         }),
                 );
             }
+            if visible_count == 0 {
+                list = list.child(empty_state(
+                    I::BookOpen,
+                    "没有匹配的 Skills",
+                    "切换范围或搜索关键词；也可从本地目录或 GitHub 安装并审核。",
+                ));
+            } else if visible_count >= 150 {
+                list = list.child(hint("仅显示前 150 项，可输入关键词筛选更多。"));
+            }
+        } else {
+            list = list.child(empty_state(
+                I::BookOpen,
+                if state.busy {
+                    "正在读取技能目录"
+                } else {
+                    "尚未读取技能目录"
+                },
+                "刷新仅扫描本地文件，不执行技能。",
+            ));
         }
         let install = card()
             .child(section_title(
@@ -1898,7 +2622,7 @@ impl Studio {
                     .child(hint(format!("来源：{} · 当前提交：{}",receipt.source,receipt.commit)))
                     .child(hint(format!("原目录：{}",pending.file.parent().unwrap_or(&pending.file).display())))
                     .child(hint("已记录来源，下载前还会核对当前目录的文件与权限指纹；有本地修改、无法证明提交继承关系或内容不安全则拒绝。只下载和检查，不运行脚本。"))
-                    .child(row().child(action(cx,"skill-update-cancel","取消",|s,_,_|{s.settings_panel.skill_update_pending=None;Ok(())}))
+                    .child(settings_row().child(action(cx,"skill-update-cancel","取消",|s,_,_|{s.settings_panel.skill_update_pending=None;Ok(())}))
                         .child(action(cx,"skill-update-download","确认下载暂存版本",|s,_,_|s.prepare_selected_skill_update(false)))));
             }
         }
@@ -1908,7 +2632,7 @@ impl Studio {
                     .child(hint(format!("当前提交：{}",receipt.commit)))
                     .child(hint(format!("待检查备份：{}",receipt.backup.as_deref().unwrap_or_default())))
                     .child(hint("仅在本机检查 Studio 原生备份目录与来源记录，核对备份和当前版本指纹。不联网、不执行脚本。当前版本如果存在本地修改将不自动替换。"))
-                    .child(row().child(action(cx,"skill-restore-cancel","取消",|s,_,_|{s.settings_panel.skill_restore_pending=None;Ok(())}))
+                    .child(settings_row().child(action(cx,"skill-restore-cancel","取消",|s,_,_|{s.settings_panel.skill_restore_pending=None;Ok(())}))
                         .child(action(cx,"skill-restore-stage","检查并暂存备份",|s,_,_|s.prepare_selected_skill_update(true)))));
             }
         }
@@ -1960,7 +2684,7 @@ impl Studio {
                 review = review.child(hint(item));
             }
             review = review.child(
-                row()
+                settings_row()
                     .child(action(
                         cx,
                         "skill-stage-cancel",
@@ -1995,7 +2719,7 @@ impl Studio {
                 .child(title(format!("{} / SKILL.md", skill.name)))
                 .child(hint(skill.file.display().to_string()))
                 .child(
-                    row()
+                    settings_row()
                         .child(btn(cx, "关闭预览", I::Close, |s, _, _| {
                             s.settings_panel.preview = None;
                             s.settings_panel.skill_editing = false;
@@ -2033,64 +2757,238 @@ impl Studio {
         }
         result
     }
-    pub(crate) fn settings_view(&self, cx: &C) -> Stateful<Div> {
-        let state = &self.settings_panel;
-        let sections = [
-            (Section::General, "常规 / AI 行为"),
-            (Section::Models, "模型与服务商"),
-            (Section::Mcp, "MCP 服务"),
-            (Section::Skills, "Skills / 插件"),
-            (Section::Runtime, "Runtime / 账号"),
-            (Section::About, "关于与更新"),
-        ];
-        let mut menu = col()
-            .w(px(148.))
-            .flex_shrink_0()
+    fn settings_nav(&self, section: Section, compact: bool, cx: &C) -> Stateful<Div> {
+        let active = self.settings_panel.section == section;
+        row()
+            .id(SharedString::from(format!(
+                "settings-nav-{}",
+                section.scroll_id()
+            )))
+            .h(px(32.))
+            .px_2()
             .gap_2()
-            .child(hint("设置分类"));
-        for (section, label) in sections {
-            menu = menu.child(choice(
-                cx,
-                format!("settings-section-{label}"),
-                label,
-                state.section == section,
-                move |s, _, _| {
-                    s.settings_panel.section = section;
-                    if !s.settings_panel.project_matches(&s.project) && !s.settings_panel.busy {
-                        s.refresh_settings();
-                    }
-                    Ok(())
-                },
-            ));
-        }
-        let main = match state.section {
+            .rounded(px(8.))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_size(px(13.))
+            .when(active, |d| {
+                d.bg(rgb(TINT))
+                    .text_color(rgb(BLUE))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| d.text_color(rgb(INK)))
+            .hover(|d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+            .when(!compact, |d| {
+                d.child(div().h(px(19.)).w(px(3.)).rounded_full().bg(rgb(if active {
+                    BLUE
+                } else {
+                    GRAY
+                })))
+            })
+            .child(icon(section.icon()).size(px(15.)))
+            .child(section.label())
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.settings_panel.section = section;
+                if !s.error {
+                    s.status.clear();
+                }
+                if section.needs_inventory()
+                    && !s.settings_panel.project_matches(&s.project)
+                    && !s.settings_panel.busy
+                {
+                    s.refresh_settings();
+                }
+                cx.notify();
+            }))
+    }
+
+    pub(crate) fn settings_view(&self, width: f32, cx: &C) -> Stateful<Div> {
+        let state = &self.settings_panel;
+        let section = state.section;
+        let layout = SettingsLayout::fit(width);
+        let menu = if layout.compact {
+            let mut nav = settings_row().gap_1();
+            for (_, sections) in Section::GROUPS {
+                for section in *sections {
+                    nav = nav.child(self.settings_nav(*section, true, cx));
+                }
+            }
+            col()
+                .flex_shrink_0()
+                .gap_1()
+                .p_2()
+                .bg(rgb(GRAY))
+                .rounded(px(8.))
+                .child(hint("设置分类"))
+                .child(nav)
+        } else {
+            let mut list = scroll_list("settings-nav-scroll").gap_1();
+            for (label, sections) in Section::GROUPS {
+                list = list.child(hint(*label).px_2().pt_2().pb_1());
+                for section in *sections {
+                    list = list.child(self.settings_nav(*section, false, cx));
+                }
+            }
+            col()
+                .w(px(layout.nav_width))
+                .flex_shrink_0()
+                .h_full()
+                .min_h_0()
+                .p_2()
+                .gap_1()
+                .bg(rgb(GRAY))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .child(
+                    row()
+                        .px_2()
+                        .py_2()
+                        .gap_2()
+                        .child(icon(I::Settings).text_color(rgb(BLUE)))
+                        .child(title("设置中心").text_size(px(15.))),
+                )
+                .child(div().h(px(1.)).mx_2().bg(rgb(LINE)))
+                .child(list)
+        };
+
+        let main = match section {
             Section::General => self.general_settings(cx),
+            Section::Appearance => self.appearance_settings(cx),
             Section::Models => self.models_settings(cx),
+            Section::Behavior => self.behavior_settings(cx),
+            Section::Permissions => self.permissions_settings(cx),
             Section::Mcp => self.mcp_settings(cx),
             Section::Skills => self.skills_settings(cx),
+            Section::Terminal => self.terminal_settings(cx),
+            Section::Git => self.git_settings(cx),
+            Section::Shortcuts => self.shortcuts_settings(),
+            Section::Storage => self.storage_settings(cx),
             Section::Runtime => self.runtime_settings(cx),
             Section::About => self.studio_update_view(cx),
         };
-        let mut content = col().flex_1().min_w_0().gap_3();
-        if state.busy {
-            content = content.child(pill("正在后台读取 / 保存…"));
+        let heading = settings_row()
+            .items_start()
+            .gap_3()
+            .when(!layout.compact, |d| {
+                d.child(badge(section.icon()).size(px(42.)))
+            })
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(190.))
+                    .gap_1()
+                    .child(title(section.label()).text_size(px(22.)))
+                    .child(hint(section.description())),
+            )
+            .when(section.needs_inventory() && state.busy, |d| {
+                d.child(pill("后台处理中"))
+            })
+            .when(
+                section.needs_inventory()
+                    && !state.busy
+                    && state.inventory.as_ref().is_some_and(|i| {
+                        i.project == self.project && i.runtime == self.store.runtime
+                    }),
+                |d| {
+                    d.child(pill(
+                        if state.inventory.as_ref().is_some_and(|i| i.online_catalog) {
+                            "目录已查询"
+                        } else {
+                            "本地配置已读取"
+                        },
+                    ))
+                },
+            );
+        let mut content = scroll_list(section.scroll_id()).gap_3();
+        if !self.save_enabled {
+            content=content.child(note("工作台本地数据为只读，无法持久化工作台偏好。OMP 原生配置操作仍需通过各页的独立检查。",RED));
         }
-        if let Some(inv) = state.inventory.as_ref() {
-            if !inv.project.eq(&self.project) || inv.runtime != self.store.runtime {
-                content = content.child(text("配置范围已变化，请先刷新").text_color(rgb(RED)));
+        if section.needs_inventory() {
+            let changed = state
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.project != self.project || i.runtime != self.store.runtime);
+            if changed {
+                content = content.child(note("配置范围已变化，请先刷新本地配置再修改。", RED));
             }
-            for warning in &inv.warnings {
-                content = content.child(hint(warning));
+            if !state.busy && (changed || state.inventory.is_none()) {
+                content = content.child(
+                    card().p_3().child(
+                        settings_row()
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w(px(185.))
+                                    .gap_1()
+                                    .child(text("本地 OMP 配置尚未就绪"))
+                                    .child(hint("刷新只读取本地配置，不发起模型连接测试。")),
+                            )
+                            .child(btn(cx, "刷新本地配置", I::Redo2, |s, _, _| {
+                                s.refresh_settings();
+                                Ok(())
+                            })),
+                    ),
+                );
+            }
+            if let Some(inv) = state.inventory.as_ref() {
+                for warning in &inv.warnings {
+                    content = content.child(note(warning, DIM));
+                }
             }
         }
-        content = content.child(main);
-        scroll_list("settings").child(
-            div()
-                .flex()
-                .items_start()
-                .gap_4()
-                .child(menu)
-                .child(content),
-        )
+        let detail = col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(!layout.compact, |d| d.h_full())
+            .gap_3()
+            .child(heading)
+            .child(div().h(px(1.)).bg(rgb(LINE)))
+            .child(content.child(main));
+        let root = if layout.compact {
+            col().gap_3()
+        } else {
+            row().items_start().gap_4()
+        };
+        root.id("settings-page")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .child(menu)
+            .child(detail)
+    }
+}
+
+#[cfg(test)]
+mod settings_layout_tests {
+    use super::{Section, SettingsLayout};
+    #[test]
+    fn compact_settings_nav_keeps_content_width() {
+        let compact = SettingsLayout::fit(620.);
+        assert!(compact.compact);
+        assert_eq!(compact.nav_width, 0.);
+        let desktop = SettingsLayout::fit(920.);
+        assert!(!desktop.compact);
+        assert_eq!(desktop.nav_width, 164.);
+        let wider = SettingsLayout::fit(1260.);
+        assert_eq!(wider.nav_width, 184.);
+    }
+    #[test]
+    fn every_real_section_has_unique_navigation_and_scroll_identity() {
+        let sections: Vec<_> = Section::GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
+            .collect();
+        assert_eq!(sections.len(), 13);
+        let ids: std::collections::HashSet<_> =
+            sections.iter().map(|section| section.scroll_id()).collect();
+        assert_eq!(ids.len(), sections.len());
+        assert!(Section::Models.needs_inventory());
+        assert!(Section::Mcp.needs_inventory());
+        assert!(!Section::Appearance.needs_inventory());
+        assert!(!Section::About.needs_inventory());
     }
 }

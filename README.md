@@ -48,6 +48,10 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ![终端真实命令输出](docs/terminal.png)
 
+![原生设置中心和真实布局偏好](docs/settings-center.png)
+
+![实际窄窗口设置](docs/settings-narrow.png)
+
 ![原生工作台加载 100003 条合成历史及展开的实际目录树](docs/transcript-100k.png)
 
 ![原生搜索定位独立的第 3 条历史记录](docs/transcript-search.png)

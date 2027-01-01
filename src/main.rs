@@ -222,7 +222,7 @@ impl Studio {
             .filter(|p| p.is_dir())
             .or_else(|| store.projects.iter().find(|p| p.is_dir()).cloned())
             .unwrap_or_default();
-        let session = store.restore_session(&project);
+        let session = store.startup_session(&project);
         let collapsed = store.layout.left_collapsed;
         let split = store.layout.terminal_visible;
         let period = store.usage_days;
@@ -393,6 +393,8 @@ impl Studio {
                         this.keep_draft(cx);
                     } else if id == "attached" {
                         this.schedule_reference_search(cx);
+                    } else if id == "model_search" {
+                        this.settings_panel.reset_model_page();
                     }
                     cx.notify();
                 }
@@ -899,8 +901,9 @@ impl Studio {
                 }
             }
             Settings
-                if self.settings_panel.needs_refresh()
-                    || !self.settings_panel.project_matches(&self.project) =>
+                if self.settings_panel.section_needs_inventory()
+                    && (self.settings_panel.needs_refresh()
+                        || !self.settings_panel.project_matches(&self.project)) =>
             {
                 self.refresh_settings()
             }

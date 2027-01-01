@@ -1548,7 +1548,7 @@ impl Render for Studio {
             Git => self.git_page(cx).into_any_element(),
             Shell => self.shell(cx).into_any_element(),
             Connect => self.connections(cx).into_any_element(),
-            Settings => self.settings(cx).into_any_element(),
+            Settings => self.settings(fit.center - 40., cx).into_any_element(),
             Usage => {
                 let usage = self.usage_summary();
                 self.usage_page(fit.center - 40., &usage, cx)

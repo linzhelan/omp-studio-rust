@@ -168,3 +168,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - Agent Hub 实际 OMP v19.9.2 `/tan`、`task` 子任务原生 RPC smoke 验证实时文字、turn_end、steer 内容实际进入子会话、父 toolCallId、停止/重复停止拒绝、进程暂停/恢复、终止记录保留。修复异步父工具已返回、子任务仍运行时的父关系丢失及原生 text_delta/turn_end 渲染遗漏。复现：`scripts/agent-hub-smoke.py` 使用校验过的官方 runtime 和本地模型。
 - 前两个模块 root 集成完整 GPUI check/default tests 107 pass、0 fail、5 ignored；实际完整 Rust ignored native fork 与 Agent Hub 适配器各 1 pass（非 stub）。合入更新模块与只对话修复后 fmt/check/default tests 111 pass、0 fail、5 ignored，debug build 通过；最终其他第四轮模块及五项 release 门禁仍待验证。
 - 更新流程新增官方摘要绑定断点续传、取消、进度、重新完整校验、明确确认后仅打开终端系统文件管理器，以及退出准备检查；不自动执行安装程序，不冒充 Windows Authenticode 签名验证，用户保存/结束任务后手动安装。见 [UPDATING.md](UPDATING.md)。
+
+- 设置中心：13 个真实设置分类，固定左导航及独立滚动、窄窗口换行分类；保留模型/账号/MCP/Skills/权限/更新真实操作与安全确认，新的启动恢复开关和紧凑布局持久化。独立 GPUI 全目标、Clippy、105 项单测和 debug 构建通过。真实 1180×770 与 900×640 原生 GUI 各主要页、独立滚动、模型收藏/默认及布局启动偏好实测成功；实机发现并修复重复 hover 样式导致的崩溃后重新验证。没有真实账号/密钥或联网模型请求。[桌面设置](settings-center.png)、[窄尺寸适配](settings-narrow.png)。

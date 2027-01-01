@@ -99,6 +99,7 @@ fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
 #[serde(default)]
 pub struct Store {
     pub checkpoints: bool,
+    pub restore_session_on_startup: bool,
     pub projects: Vec<PathBuf>,
     pub sessions: Vec<Session>,
     pub runtime: String,
@@ -121,6 +122,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             checkpoints: true,
+            restore_session_on_startup: true,
             projects: Vec::new(),
             sessions: Vec::new(),
             runtime: String::new(),
@@ -594,6 +596,13 @@ impl Store {
         });
         indices
     }
+    pub fn startup_session(&self, project: &Path) -> Option<usize> {
+        if self.restore_session_on_startup {
+            self.restore_session(project)
+        } else {
+            None
+        }
+    }
     pub fn restore_session(&self, project: &Path) -> Option<usize> {
         let id = self.last_session.as_ref()?;
         self.sessions
@@ -880,6 +889,23 @@ mod tests {
         let s = Store::load(p).unwrap();
         assert_eq!(s.projects.len(), 1);
         assert_eq!(s.sessions[0].messages[0].text, "你好");
+    }
+    #[test]
+    fn startup_session_preference_persists_without_deleting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let mut store = Store::default();
+        let i = store.create(&project);
+        store.last_session = Some(store.sessions[i].id.clone());
+        assert_eq!(store.startup_session(&project), Some(i));
+        store.restore_session_on_startup = false;
+        store.save(dir.path()).unwrap();
+        let restored = Store::load(dir.path()).unwrap();
+        assert!(!restored.restore_session_on_startup);
+        assert_eq!(restored.startup_session(&project), None);
+        assert_eq!(restored.restore_session(&project), Some(i));
+        let legacy: Store = serde_json::from_str("{}").unwrap();
+        assert!(legacy.restore_session_on_startup);
     }
     #[test]
     fn project_and_session_restore() {
