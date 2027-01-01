@@ -1857,7 +1857,7 @@ impl Studio {
                 })))))
             .when(!self.runtime_change_blockers().is_empty(),|d|d.child(col().gap_1()
                 .children(self.runtime_change_blockers().into_iter().map(|reason|hint(reason))))))
-            .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录、凭据库及交互提示，Studio 不读取令牌、密钥或认证导出。"))
+            .child(card().child(section_title("账号与运行时诊断","使用 OMP 自身登录与凭据库；Studio 不提供密钥表单或读取认证导出。内置终端会显示原生 CLI 输出，可能包含敏感回调或输入。"))
                 .child(settings_row()
                     .child(primary_btn(cx,"登录账号 / OAuth",I::Globe,|s,_,_|{s.settings_panel.auth_login_pending=Some((s.store.runtime.clone(),s.project.clone()));Ok(())}))
                     .child(btn(cx,"模型诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 模型",&["models"],w,cx))))
@@ -1866,7 +1866,7 @@ impl Studio {
                     .child(btn(cx,"打开 OMP 终端",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP",&[],w,cx))))
                 .child(hint("官方登录支持 OAuth 和服务商实际支持的密钥输入。在 Windows 中，OMP 可使用 Windows 凭据管理器保护其加密主密钥。")))
             .when(self.settings_panel.auth_login_pending.is_some(),|d|d.child(card().child(title("确认打开 OMP 官方登录？"))
-                .child(hint("这将启动 OMP 官方进程；运行时可能联系提供商或解析配置的凭据命令。Studio 不采集密钥。即使加密偏好开启，OMP 仍可能在系统凭据库不可用时回退到未加密存储。"))
+                .child(hint("这将在内置终端启动 OMP 官方进程，可能联系提供商或解析配置的凭据命令。终端可能回显敏感内容，登录完成后请关闭该终端，不复制或分享输出；如需避免 Studio 显示登录内容，可自行在系统终端运行 omp login。即使加密偏好开启，OMP 仍可能在系统凭据库不可用时回退到未加密存储。"))
                 .child(settings_row().child(action(cx,"official-login-cancel","取消",|s,_,_|{s.settings_panel.auth_login_pending=None;Ok(())}))
                     .child(action(cx,"official-login-confirm","确认打开官方登录",|s,w,cx|{
                         ensure!(s.settings_panel.auth_login_pending.take()==Some((s.store.runtime.clone(),s.project.clone())),"运行时或项目已改变，请重新确认");
