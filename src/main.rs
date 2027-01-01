@@ -609,6 +609,10 @@ impl Studio {
             redraw = true;
         }
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
+            if let Some(changed) = self.poll_mcp_restart(i) {
+                redraw |= changed;
+                continue;
+            }
             let before = self.agents[&i].state.settled_count;
             let result = self
                 .agents

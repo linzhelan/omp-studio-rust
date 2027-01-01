@@ -12,6 +12,27 @@
 
 成功只证明该次临时连接成功，不代表其他会话仍在线。OMP RPC 启动需要已配置可用的模型，但此诊断不会向其发送消息。在没有可用模型、未声明 builtin 或连接失败时，保留按单服务打开 OMP 官方终端诊断的入口。OAuth、持久会话重连/运行日志仍由 OMP 官方界面负责。
 
+## 当前 RPC 会话的真实能力与控制边界
+
+MCP 页面将“当前会话能力”“原生配置”和“独立连接测试”分开显示。选项只读取已运行的当前 OMP RPC 会话；没有 Runtime 时不自动启动。明确刷新只发 `get_state` 和 `get_available_commands`，不会发送模型提示、执行 MCP 工具或启动另一个 OMP 进程。
+
+- `get_state.dumpTools` 仅是当前 Agent **顶层**工具定义。Studio 保留符合 OMP 命名规则的 MCP 工具名，不保留或显示 schema、description、参数、系统提示或原始日志。OMP 默认 `tools.commands: true` 将很多 MCP 工具挂载给 bash/eval，这些不会出现在 dumpTools；空列表绝不是连接失败证明。
+- 官方 `available_commands_update` / `get_available_commands` 中 `source: "mcp_prompt"` 的安全格式名称是真实注册的 MCP prompt 命令证据，不证明服务此时在线，也不暴露配置来源作用域。Studio 不把配置、提示和顶层工具名称猜测为 live PID、连接状态或完整实时工具列表。
+- OMP v19.9.2 的 RPC / ACP 实现没有可靠的单服务启停、重连、完整连接日志接口。[MCP helper](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/packages/coding-agent/src/slash-commands/helpers/mcp.ts) 中 `/mcp list` 仅列原生定义和有效 enabled 配置；`/mcp reload` 仅调用 `refreshCommands`，RPC [实现](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/packages/coding-agent/src/modes/rpc/rpc-mode.ts) 传入的是命令元数据更新；`/mcp reconnect <name>` 返回需要 TUI 的说明。Studio 不把这些结果标记为成功重新连接。
+- 需要原生 TUI 服务状态或单服务重连时，选择一个已审核的原生服务，明确确认“打开独立 TUI 服务管理”。不同于无工具的单服务测试终端，此独立 OMP 进程允许以 `--only-mcp <name>` 自动连接所选服务；不自动发送任何指令。先手动执行 `/mcp list` 核对来源与状态，再按需执行 `/mcp reconnect <name>` 或 `/mcp reload`。以 TUI 真正报告的结果为准；不是原 RPC 会话。共享 MCP daemon 的重连/重载可能影响其他会话，运行时启动也可能涉及提供商目录与配置凭据命令。
+
+### 将新配置应用于当前会话
+
+对已运行的工具模式会话可明确二次确认“应用配置：重开整会话 Runtime”。程序检查 OMP 的 `isSettled:true`、同一会话 ID、无等待中的 RPC、任务、待审批、排队、定时发送、活动工具、项目快照或 Git/文件操作。保存草稿并请求既有保存流程后，通过关闭原 OMP stdin 发起正常退出，持续处理最后的完整 RPC 事件；不会强制终止，不会同时启动第二个 Runtime。
+
+只有旧子进程已实际退出（成功状态、stdout 已结束、没有未完成交互/工具）、仍选择同一项目与会话、保存可用且配置未切换时，才启动同一原生会话 ID。运行时可能重新发现多个已启用服务、联系提供商及解析凭据命令；共享 daemon 不保证单服务进程一定重启。这是整个会话 Runtime 的重开，不是单服务 reconnect，也不是在线状态证明。如果未能确认完整退出或会话已改变则不自动重开；超过 15 秒仍安全等待，不主动 kill。取消自动重开只取消后续启动，不能恢复已关闭的 stdin。请在等待期间保留 Studio 窗口；应用自身的普通退出仍遵循既有关闭清理机制。
+
+### 实际协议验证
+
+新脚本 `scripts/mcp-session-smoke.py` 使用用户提供、SHA-256 校验的 pinned OMP、本地 stdio fixture、临时 HOME/profile/project、空凭据、本地 keyless 模型（不调用）及拒绝转发的 loopback proxy。fixture 遵循 initialize 协议，允许 OMP 的 server/discover 元数据协商回退，拒绝实际 tools/call 或 prompts/get。
+
+已实际运行：OMP 19.9.2 返回顶层 `mcp__fixture_echo` 和 `fixture:hello` MCP prompt；三个 RPC slash 命令 `/mcp list`、`/mcp reload`、`/mcp reconnect fixture` 都返回 `agentInvoked:false`，预期配置/元数据/TUI-only 输出匹配，服务启动标记没有增加。stdin EOF 后等待进程成功退出，再按相同 session ID 重开，重新得到两项能力证据。没有调用模型或 MCP 工具，没有真实用户凭据或外部服务。脚本可另接编译后的 Rust 测试二进制测试 Studio Agent 适配器；Windows 和真实共享/远程 MCP daemon 影响需在授权的实际环境验证。
+
 ## JSON
 
 - 导入只支持原生 `mcpServers` 针对 stdio、http 或 sse 的基础定义。拒绝覆盖同名服务、明文 env、认证字段、嵌入 URL 凭据及不支持字段；整批验证成功后才写入，全部强制关闭，不导入全局启用覆盖。用户需先检查任意自定义命令参数是否含秘密，程序无法可靠识别所有任意字符串中的密钥。
