@@ -10,8 +10,8 @@ mod auth_posture;
 mod local_config;
 #[path = "settings_plugins.rs"]
 mod plugin_catalog;
-pub use plugin_catalog::{PluginKind, PluginRow, PluginScope, PluginState, installed_plugins};
 pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
+pub use plugin_catalog::{PluginKind, PluginRow, PluginScope, PluginState, installed_plugins};
 #[path = "settings_skill.rs"]
 mod skill_update;
 use serde_json::{Map, Value as V, json};

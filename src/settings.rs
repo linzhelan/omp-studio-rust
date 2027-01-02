@@ -10,9 +10,8 @@ pub(crate) mod probe;
 mod updates;
 use super::*;
 use native::{
-    Auth, Inventory, McpEdit, McpRow, PluginKind, PluginRow, PluginScope, PluginState, ProviderEdit,
-    ProviderRow, Scope, SkillPreview, SkillRow,
-    Transport,
+    Auth, Inventory, McpEdit, McpRow, PluginKind, PluginRow, PluginScope, PluginState,
+    ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow, Transport,
 };
 use std::sync::{
     Arc,
@@ -3117,7 +3116,11 @@ impl Studio {
             "请等待其他配置操作完成"
         );
         ensure!(!self.project_io_busy(&self.project), "请等待项目后台操作");
-        let inventory = self.settings_panel.inventory.as_ref().context("请先刷新本地 OMP 配置")?;
+        let inventory = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新本地 OMP 配置")?;
         ensure!(
             inventory.project == self.project
                 && inventory.runtime == self.store.runtime
@@ -3140,13 +3143,20 @@ impl Studio {
             move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     native::installed_plugins(&runtime, &project, &agent)
-                })).unwrap_or_else(|_| Err(anyhow::anyhow!("插件查询后台操作异常终止")));
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("插件查询后台操作异常终止")));
                 Ok(result)
             },
             move |s, result| {
                 s.settings_panel.busy = false;
-                if s.project != p || s.store.runtime != r
-                    || !s.settings_panel.inventory.as_ref().is_some_and(|i| i.agent == a) {
+                if s.project != p
+                    || s.store.runtime != r
+                    || !s
+                        .settings_panel
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|i| i.agent == a)
+                {
                     s.settings_panel.plugin_report = None;
                     s.settings_panel.plugin_status.clear();
                     s.settings_panel.attempted = false;
@@ -3177,9 +3187,12 @@ impl Studio {
     fn plugin_settings_card(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let report = state.plugin_report.as_ref().filter(|report| {
-            report.project == self.project && report.runtime == self.store.runtime
+            report.project == self.project
+                && report.runtime == self.store.runtime
                 && state.inventory.as_ref().is_some_and(|i| {
-                    i.project == report.project && i.runtime == report.runtime && i.agent == report.agent
+                    i.project == report.project
+                        && i.runtime == report.runtime
+                        && i.agent == report.agent
                 })
         });
         let mut card = card()
@@ -3197,8 +3210,11 @@ impl Studio {
                 }))
                 .child(btn(cx, "官方插件列表", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 插件", &["plugin", "list"], w, cx)))
                 .child(btn(cx, "插件诊断", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 诊断", &["plugin", "doctor"], w, cx))));
-        if state.plugin_confirm.as_ref().is_some_and(|(p, r, a)| p == &self.project
-            && r == &self.store.runtime && state.inventory.as_ref().is_some_and(|i| &i.agent == a)) {
+        if state.plugin_confirm.as_ref().is_some_and(|(p, r, a)| {
+            p == &self.project
+                && r == &self.store.runtime
+                && state.inventory.as_ref().is_some_and(|i| &i.agent == a)
+        }) {
             card = card.child(col().p_3().gap_2().border_1().border_color(rgb(0xe1c68e)).rounded_md()
                 .child(hint("仅对可信的当前 Runtime/项目执行 omp --version 与 omp plugin list --json。OMP 会读取本地配置及插件注册文件，可能产生日志；不安装、更新、启停插件或导入扩展，不查询在线市场。Studio 仅保留安全列表字段，不显示插件路径、设置、凭据默认值或原始输出。"))
                 .child(settings_row()
@@ -3206,26 +3222,81 @@ impl Studio {
                     .child(action(cx, "plugin-query-confirm", "确认读取本地列表", |s, _, _| s.query_installed_plugin_report()))));
         }
         if !state.plugin_status.is_empty() {
-            card = card.child(note(&state.plugin_status, if state.busy { DIM } else { RED }));
+            card = card.child(note(
+                &state.plugin_status,
+                if state.busy { DIM } else { RED },
+            ));
         }
         if let Some(report) = report {
-            card = card.child(hint(format!(
-                "上次明确查询：{} · 共 {} 条原生记录。状态不是持续监控，外部更改后请重新查询。",
-                report.at, report.rows.len()
-            )))
-            .child(group()
-                .child(tab(cx, "全部插件", state.plugin_filter.is_none(), |s, _, _| { s.settings_panel.plugin_filter = None; Ok(()) }))
-                .child(tab(cx, "全局插件", state.plugin_filter == Some(PluginScope::User), |s, _, _| { s.settings_panel.plugin_filter = Some(PluginScope::User); Ok(()) }))
-                .child(tab(cx, "项目插件", state.plugin_filter == Some(PluginScope::Project), |s, _, _| { s.settings_panel.plugin_filter = Some(PluginScope::Project); Ok(()) })));
-            let matching = report.rows.iter().filter(|row| state.plugin_filter.is_none_or(|scope| scope == row.scope)).collect::<Vec<_>>();
+            card = card
+                .child(hint(format!(
+                    "上次明确查询：{} · 共 {} 条原生记录。状态不是持续监控，外部更改后请重新查询。",
+                    report.at,
+                    report.rows.len()
+                )))
+                .child(
+                    group()
+                        .child(tab(
+                            cx,
+                            "全部插件",
+                            state.plugin_filter.is_none(),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = None;
+                                Ok(())
+                            },
+                        ))
+                        .child(tab(
+                            cx,
+                            "全局插件",
+                            state.plugin_filter == Some(PluginScope::User),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = Some(PluginScope::User);
+                                Ok(())
+                            },
+                        ))
+                        .child(tab(
+                            cx,
+                            "项目插件",
+                            state.plugin_filter == Some(PluginScope::Project),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = Some(PluginScope::Project);
+                                Ok(())
+                            },
+                        )),
+                );
+            let matching = report
+                .rows
+                .iter()
+                .filter(|row| state.plugin_filter.is_none_or(|scope| scope == row.scope))
+                .collect::<Vec<_>>();
             for row in matching.iter().take(120) {
-                let mut versions = row.versions.iter().take(5).cloned().collect::<Vec<_>>().join(" · ");
+                let mut versions = row
+                    .versions
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 if row.versions.len() > 5 {
                     versions.push_str(&format!(" · 另有 {} 版本", row.versions.len() - 5));
                 }
-                let color = match row.state { PluginState::Enabled => GREEN, PluginState::Disabled => DIM, PluginState::Mixed => RED };
-                let mut item = col().gap_1().flex_1().min_w(px(185.)).child(text(&row.id))
-                    .child(hint(format!("{} · {} · 版本 {} · {} 条记录", row.scope.label(), row.kind.label(), versions, row.record_count)));
+                let color = match row.state {
+                    PluginState::Enabled => GREEN,
+                    PluginState::Disabled => DIM,
+                    PluginState::Mixed => RED,
+                };
+                let mut item = col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w(px(185.))
+                    .child(text(&row.id))
+                    .child(hint(format!(
+                        "{} · {} · 版本 {} · {} 条记录",
+                        row.scope.label(),
+                        row.kind.label(),
+                        versions,
+                        row.record_count
+                    )));
                 if row.kind == PluginKind::Package {
                     item = item.child(hint(match row.feature_count {
                         Some(n) => format!("OMP 报告选择了 {n} 项特性（此项目生效配置可能含覆盖）"),
@@ -3233,16 +3304,32 @@ impl Studio {
                     }));
                 }
                 if row.shadowed_by_project {
-                    item = item.child(hint("OMP 报告当前项目安装优先；全局记录被覆盖").text_color(rgb(DIM)));
+                    item = item.child(
+                        hint("OMP 报告当前项目安装优先；全局记录被覆盖").text_color(rgb(DIM)),
+                    );
                 }
-                card = card.child(settings_row().py_2().border_b_1().border_color(rgb(LINE))
-                    .child(item).child(text(row.state.label()).text_color(rgb(color)).text_size(px(12.))));
+                card = card.child(
+                    settings_row()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(item)
+                        .child(
+                            text(row.state.label())
+                                .text_color(rgb(color))
+                                .text_size(px(12.)),
+                        ),
+                );
             }
             if matching.is_empty() {
-                card = card.child(hint("此查询范围没有 OMP 返回的注册记录。其他来源请使用官方技能 / 插件界面。"));
+                card = card.child(hint(
+                    "此查询范围没有 OMP 返回的注册记录。其他来源请使用官方技能 / 插件界面。",
+                ));
             }
             if matching.len() > 120 {
-                card = card.child(hint("界面仅显示前 120 条；可切换范围，或打开官方插件列表查看完整结果。"));
+                card = card.child(hint(
+                    "界面仅显示前 120 条；可切换范围，或打开官方插件列表查看完整结果。",
+                ));
             }
         } else if state.plugin_status.is_empty() {
             card = card.child(hint("尚未查询。普通设置刷新不会运行 OMP 插件命令。"));
@@ -3478,7 +3565,11 @@ impl Studio {
                     })
                 },
             ));
-        let mut result = col().gap_4().child(self.plugin_settings_card(cx)).child(list).child(install);
+        let mut result = col()
+            .gap_4()
+            .child(self.plugin_settings_card(cx))
+            .child(list)
+            .child(install);
         if let Some(pending) = &state.skill_update_pending {
             if let Some(receipt) = &pending.provenance {
                 result=result.child(card().child(title(format!("检查 {} 更新",pending.name)))

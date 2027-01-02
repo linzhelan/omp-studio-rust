@@ -103,12 +103,16 @@ fn package_segment(value: &str) -> bool {
         && value.len() <= 214
         && !value.starts_with('-')
         && (value.as_bytes()[0].is_ascii_alphanumeric() || value.starts_with('~'))
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
 }
 fn package_id(id: &str) -> bool {
     id.len() <= 214
         && if let Some(scoped) = id.strip_prefix('@') {
-            scoped.split_once('/').is_some_and(|(scope, name)| package_segment(scope) && package_segment(name))
+            scoped
+                .split_once('/')
+                .is_some_and(|(scope, name)| package_segment(scope) && package_segment(name))
         } else {
             package_segment(id)
         }
@@ -117,18 +121,29 @@ fn market_segment(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
 }
 fn marketplace_id(id: &str) -> bool {
-    id.len() <= 128 && id.rsplit_once('@').is_some_and(|(name, market)| market_segment(name) && market_segment(market))
+    id.len() <= 128
+        && id
+            .rsplit_once('@')
+            .is_some_and(|(name, market)| market_segment(name) && market_segment(market))
 }
 fn safe_version(version: &str) -> String {
     if !version.is_empty()
         && version.len() <= 80
         && (version.as_bytes()[0].is_ascii_digit()
-            || (version.starts_with('v') && version.as_bytes().get(1).is_some_and(u8::is_ascii_digit)))
-        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+            || (version.starts_with('v')
+                && version.as_bytes().get(1).is_some_and(u8::is_ascii_digit)))
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
     {
         version.to_owned()
     } else {
@@ -147,7 +162,10 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
     for p in raw.npm {
         ensure!(package_id(&p.name), "OMP 返回无效的包标识；未显示原始响应");
         let count = p.enabled_features.as_ref().map(Vec::len);
-        ensure!(count.is_none_or(|n| n <= MAX_ENTRIES), "OMP 插件特性数量超过安全限制");
+        ensure!(
+            count.is_none_or(|n| n <= MAX_ENTRIES),
+            "OMP 插件特性数量超过安全限制"
+        );
         ensure!(
             identities.insert((PluginKind::Package, PluginScope::User, p.name.clone())),
             "OMP 插件列表存在重复的包标识"
@@ -157,7 +175,11 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
             scope: PluginScope::User,
             kind: PluginKind::Package,
             versions: vec![safe_version(&p.version)],
-            state: if p.enabled { PluginState::Enabled } else { PluginState::Disabled },
+            state: if p.enabled {
+                PluginState::Enabled
+            } else {
+                PluginState::Disabled
+            },
             record_count: 1,
             feature_count: count,
             shadowed_by_project: false,
@@ -169,7 +191,8 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
             "OMP 返回无效的市场插件标识；未显示原始响应"
         );
         ensure!(
-            !p.entries.is_empty() && p.entries.len() <= MAX_ENTRIES
+            !p.entries.is_empty()
+                && p.entries.len() <= MAX_ENTRIES
                 && p.entries.iter().all(|e| e.scope == p.scope),
             "OMP 插件注册范围或记录数不一致；未显示原始响应"
         );
@@ -189,7 +212,11 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
         } else {
             PluginState::Mixed
         };
-        let mut versions = p.entries.iter().map(|e| safe_version(&e.version)).collect::<Vec<_>>();
+        let mut versions = p
+            .entries
+            .iter()
+            .map(|e| safe_version(&e.version))
+            .collect::<Vec<_>>();
         versions.sort();
         versions.dedup();
         rows.push(PluginRow {
@@ -204,8 +231,16 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
         });
     }
     rows.sort_by(|a, b| {
-        (a.scope == PluginScope::User, &a.id, a.kind == PluginKind::Package)
-            .cmp(&(b.scope == PluginScope::User, &b.id, b.kind == PluginKind::Package))
+        (
+            a.scope == PluginScope::User,
+            &a.id,
+            a.kind == PluginKind::Package,
+        )
+            .cmp(&(
+                b.scope == PluginScope::User,
+                &b.id,
+                b.kind == PluginKind::Package,
+            ))
     });
     Ok(rows)
 }
@@ -221,8 +256,15 @@ fn query_with(mut run: impl FnMut(&[&str]) -> Result<String>) -> Result<Vec<Plug
 
 /// Only the user explicitly invokes this query. The official CLI may do its
 /// normal local bootstrap and logging; no plugin install, enable or import.
-pub fn installed_plugins(runtime: &str, project: &Path, expected_agent: &Path) -> Result<Vec<PluginRow>> {
-    ensure!(agent_dir(project)? == expected_agent, "OMP 配置目录已变化，请刷新后重新确认");
+pub fn installed_plugins(
+    runtime: &str,
+    project: &Path,
+    expected_agent: &Path,
+) -> Result<Vec<PluginRow>> {
+    ensure!(
+        agent_dir(project)? == expected_agent,
+        "OMP 配置目录已变化，请刷新后重新确认"
+    );
     let binary = rpc::resolve_binary(runtime)?;
     let report = query_with(|args| {
         let mut cmd = rpc::command(&binary);
@@ -232,7 +274,10 @@ pub fn installed_plugins(runtime: &str, project: &Path, expected_agent: &Path) -
         }
         command_output(cmd, Duration::from_secs(20))
     })?;
-    ensure!(agent_dir(project)? == expected_agent, "OMP 配置目录在查询期间改变，结果已丢弃");
+    ensure!(
+        agent_dir(project)? == expected_agent,
+        "OMP 配置目录在查询期间改变，结果已丢弃"
+    );
     Ok(report)
 }
 
@@ -259,7 +304,10 @@ mod tests {
         let package = rows.iter().find(|r| r.kind == PluginKind::Package).unwrap();
         assert_eq!(package.state, PluginState::Disabled);
         assert_eq!(package.feature_count, Some(2));
-        let user = rows.iter().find(|r| r.kind == PluginKind::Marketplace && r.scope == PluginScope::User).unwrap();
+        let user = rows
+            .iter()
+            .find(|r| r.kind == PluginKind::Marketplace && r.scope == PluginScope::User)
+            .unwrap();
         assert_eq!(user.state, PluginState::Enabled);
         assert!(user.shadowed_by_project);
         let safe = format!("{rows:?}");
@@ -296,11 +344,21 @@ mod tests {
             } else {
                 r#"{"npm":[],"marketplace":[]}"#.into()
             })
-        }).unwrap();
+        })
+        .unwrap();
         assert!(rows.is_empty());
-        assert_eq!(calls, vec![vec!["--version"], vec!["plugin", "list", "--json"]]);
+        assert_eq!(
+            calls,
+            vec![vec!["--version"], vec!["plugin", "list", "--json"]]
+        );
         let mut count = 0;
-        assert!(query_with(|_| { count += 1; Ok("omp/unknown".into()) }).is_err());
+        assert!(
+            query_with(|_| {
+                count += 1;
+                Ok("omp/unknown".into())
+            })
+            .is_err()
+        );
         assert_eq!(count, 1);
     }
 
@@ -313,9 +371,21 @@ mod tests {
         assert!(input.contains("MANIFEST_SECRET_SHOULD_NOT_APPEAR"));
         let rows = parse_report(&input).unwrap();
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().any(|r| r.id == "fixture-linked-plugin" && r.kind == PluginKind::Package && r.state == PluginState::Enabled));
-        assert!(rows.iter().any(|r| r.id == "fixture-plugin@synthetic-catalog" && r.scope == PluginScope::User && r.shadowed_by_project));
-        assert!(rows.iter().any(|r| r.id == "fixture-plugin@synthetic-catalog" && r.scope == PluginScope::Project && !r.shadowed_by_project));
+        assert!(rows.iter().any(|r| r.id == "fixture-linked-plugin"
+            && r.kind == PluginKind::Package
+            && r.state == PluginState::Enabled));
+        assert!(
+            rows.iter()
+                .any(|r| r.id == "fixture-plugin@synthetic-catalog"
+                    && r.scope == PluginScope::User
+                    && r.shadowed_by_project)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.id == "fixture-plugin@synthetic-catalog"
+                    && r.scope == PluginScope::Project
+                    && !r.shadowed_by_project)
+        );
         assert!(!format!("{rows:?}").contains("MANIFEST_SECRET_SHOULD_NOT_APPEAR"));
     }
 }
