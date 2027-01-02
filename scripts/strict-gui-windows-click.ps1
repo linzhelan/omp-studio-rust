@@ -347,7 +347,7 @@ try {
         # Exact native session proof performs actual reviewed HWND button
         # interactions and composer Enter, read/deny/write/loss rules; it
         # records result then normally closes its independent session window.
-        Wait-Stage 'session_verified' 380
+        Wait-Stage 'session_verified' 520
         Write-Host 'ACTUAL WINDOWS GUI SESSION FLOW VERIFIED'
         return
     }
@@ -372,3 +372,4 @@ try {
     try {Capture 'failure.png'} catch {}
     throw
 }
+

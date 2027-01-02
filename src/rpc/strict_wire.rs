@@ -340,6 +340,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let argv = args(&profile, &session_id);
     let cmd = profile.command(&argv, true, true)?;
     let mut process = Process::start(cmd)?;
+    #[cfg(all(test, windows))]
+    if profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_spawned", None);
+    }
     let stdin = process.child.stdin.take().ok_or(Failure::Launch)?;
     let stdout = process.child.stdout.take().ok_or(Failure::Launch)?;
     let mut stderr = process.child.stderr.take().ok_or(Failure::Launch)?;
@@ -412,6 +416,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let deadline = Instant::now() + TIMEOUT;
     let r = a.required(deadline)?;
     a.frame_limit = ready(&r, &a._profile, &a.session_id)?;
+    #[cfg(all(test, windows))]
+    if a._profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_ready_verified", None);
+    }
     let negotiation = a.id()?;
     a.write(json!({"type":"negotiate_protocol","id":negotiation,"protocolVersion":2}))?;
     let r = a.await_response(deadline, &negotiation)?;
@@ -425,6 +433,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     a.write(json!({"type":"get_state","id":state_id}))?;
     let r = a.await_response(deadline, &state_id)?;
     state(&r, &a._profile, &a.session_id)?;
+    #[cfg(all(test, windows))]
+    if a._profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_state_verified", None);
+    }
     Ok(a)
 }
 impl StrictSession {

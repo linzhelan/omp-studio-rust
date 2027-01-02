@@ -333,6 +333,8 @@ fn run_worker(
     }))
     .unwrap_or(Err(Failure::Unconfirmed));
     if let Err(e) = result {
+        #[cfg(all(test, windows))]
+        strict::record_windows_gui_session_phase("worker_failed", Some(e));
         let _ = send_event(&events, UiEvent::Failed(e));
     }
 }
@@ -345,7 +347,11 @@ fn worker(
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
+    #[cfg(all(test, windows))]
+    strict::record_windows_gui_session_phase("factory_start", None);
     let mut session = factory()?;
+    #[cfg(all(test, windows))]
+    strict::record_windows_gui_session_phase("factory_ready", None);
     if cancel.load(Ordering::Acquire)
         || !send_event(tx, UiEvent::Ready(session.session_id().to_owned()))
     {
@@ -727,6 +733,8 @@ impl Dialog {
             changed = true;
             match event {
                 UiEvent::Ready(id) => {
+                    #[cfg(all(test, windows))]
+                    strict::record_windows_gui_session_phase("ui_ready", None);
                     self.session = Some(id);
                     self.phase = Phase::Ready;
                 }
@@ -1518,7 +1526,16 @@ pub(crate) async fn verify_hosted_session_window(
         cx: &mut AsyncApp,
         check: impl Fn(&Dialog) -> bool,
     ) -> anyhow::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(65);
+        wait_for_until(handle, dialog, cx, Duration::from_secs(65), check).await
+    }
+    async fn wait_for_until(
+        handle: AnyWindowHandle,
+        dialog: &Entity<Dialog>,
+        cx: &mut AsyncApp,
+        timeout: Duration,
+        check: impl Fn(&Dialog) -> bool,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
         loop {
             Timer::after(Duration::from_millis(120)).await;
             let (done, phase) = handle.update(cx, |_, _, cx| {
@@ -1530,7 +1547,7 @@ pub(crate) async fn verify_hosted_session_window(
             }
             ensure!(
                 !matches!(phase, Phase::Failed(_)),
-                "strict hosted stage failed: {}",
+                "strict hosted stage failed: {} ({phase:?})",
                 phase.label()
             );
             ensure!(
@@ -1578,7 +1595,10 @@ pub(crate) async fn verify_hosted_session_window(
         })
     })??;
     native_click("strict-start").await?;
-    wait_for(handle, &dialog, cx, |d| {
+    // Two independently bounded native status calls, seven full PE hashes,
+    // and the bounded RPC handshake can legitimately exceed 65s in a hosted
+    // unoptimized debug binary. Do not change production deadlines.
+    wait_for_until(handle, &dialog, cx, Duration::from_secs(210), |d| {
         d.phase == Phase::Ready && d.session.is_some()
     })
     .await?;
