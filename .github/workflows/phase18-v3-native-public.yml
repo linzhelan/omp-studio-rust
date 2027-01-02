@@ -1,0 +1,122 @@
+name: Actual separate v3 mode with exact public marker27 PE (app production disabled)
+on:
+  push:
+    branches: [phase18-v3-disabled-production]
+    paths: ["src/**", "scripts/strict-gui-v3-edit-hosted.ts", "scripts/strict-gui-v3-edit-windows-click.ps1", ".github/workflows/phase18-v3-native-public.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: phase18-v3-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase18-v3-disabled-production'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact native artifact and separately verified public prerelease identity
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=$env:GITHUB_REPOSITORY
+          $c=gh api "repos/$repo/git/commits/36ccb299434ee461fa3a13d80471ec1be97802bd" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $c.tree.sha -ne 'de8a8396624dd7dfde4f2c8c9423525cde38f936') { throw 'Exact source tree mismatch' }
+          $r=gh api "repos/$repo/actions/runs/53272813521" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.status -ne 'completed' -or $r.conclusion -ne 'success' -or $r.run_attempt -ne 2 -or $r.head_sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd' -or $r.head_branch -ne 'phase17-strict-edit-explicit-once') { throw 'Exact native source run not green' }
+          foreach ($j in @(@{id='164978427657';name='cross-build'},@{id='164978428507';name='linux-build'},@{id='164978426655';name='windows-native'},@{id='164978465437';name='linux-positive'},@{id='164978993319';name='windows-positive'})) {
+            $job=gh api "repos/$repo/actions/jobs/$($j.id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53272813521' -or $job.name -ne $j.name -or $job.conclusion -ne 'success' -or $job.status -ne 'completed') { throw "Exact native proof failed: $($j.name)" }
+          }
+          $artifact=gh api "repos/$repo/actions/artifacts/18454918122" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'experimental-phase17-strict-edit-once-omp-windows-x64-no-release' -or $artifact.digest -ne 'sha256:30fc9193b9056d35ee01530ad4729c47cdf890e2a8c9802e69a2dba96b3327ae' -or "$($artifact.workflow_run.id)" -ne '53272813521' -or $artifact.workflow_run.head_sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact unsigned Windows artifact provenance mismatch' }
+          $p=gh api "repos/$repo/git/commits/ccf3cfdbfb7defa9926a6ac4d348e345d4ccf9eb" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $p.tree.sha -ne '8e01b3e22996fb1740efc9f4bbd21eab448597e4') { throw 'Exact promotion source tree mismatch' }
+          $r=gh api "repos/$repo/actions/runs/53275237485" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.status -ne 'completed' -or $r.conclusion -ne 'success' -or $r.head_sha -ne 'ccf3cfdbfb7defa9926a6ac4d348e345d4ccf9eb') { throw 'Exact promotion proof run not green' }
+          $job=gh api "repos/$repo/actions/jobs/164985045985" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53275237485' -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') { throw 'Exact promotion proof job not green' }
+          $tag='experimental-omp-v19.9.2-strict-phase17'
+          $ref=gh api "repos/$repo/git/ref/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $ref.object.type -ne 'commit' -or $ref.object.sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact public tag mismatch' }
+          $release=gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or "$($release.id)" -ne '507419953' -or $release.draft -or -not $release.prerelease -or $release.tag_name -ne $tag -or $release.target_commitish -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact public prerelease identity mismatch' }
+          $expected=@(
+            @{name='omp-windows-x64.exe';id='988649373';size=394761216;sha='043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae'},
+            @{name='windows-bundle-evidence.json';id='988650293';size=903;sha='62d36178d66cfcf7b8b357c9ddabb114e1018950b50c6ca35877f53f58095411'},
+            @{name='promotion-evidence.json';id='988650097';size=5683;sha='7ebf2606e30cad165ad77aeb4e98eab64bc5f85a88e72490874b5cbd4c1134b1'}
+          )
+          foreach ($f in $expected) {
+            $matches=@($release.assets | Where-Object {$_.name -eq $f.name -and "$($_.id)" -eq $f.id -and $_.state -eq 'uploaded' -and $_.size -eq $f.size -and $_.digest -eq ("sha256:"+$f.sha)})
+            if ($matches.Count -ne 1) { throw "Exact public asset metadata mismatch: $($f.name)" }
+          }
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          gh release download $tag --repo $repo --dir $root --pattern 'omp-windows-x64.exe' --pattern 'windows-bundle-evidence.json' --pattern 'promotion-evidence.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact public artifact download failed' }
+          foreach ($f in $expected) {
+            $file=Join-Path $root $f.name
+            if ((Get-Item -LiteralPath $file).Length -ne $f.size -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $f.sha) { throw "Exact downloaded public asset mismatch: $($f.name)" }
+          }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Compile actual Studio fixture and gates, production disabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +stable test --locked --no-run --message-format=json > bundled-gui-build.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates=@(Get-Content bundled-gui-build.jsonl | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'omp-studio' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { $_.executable } | Select-Object -Unique)
+          if ($candidates.Count -ne 1) { throw 'Actual Studio test target not uniquely identified' }
+          "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
+          & "$($candidates[0])" wire::exact_edit::tests --nocapture | Tee-Object v3-host-contract.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-host-contract.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
+          & "$($candidates[0])" edit_mode_tests --nocapture | Tee-Object v3-mode-gates.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-mode-gates.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
+          & "$($candidates[0])" strict_profile_chooser --nocapture | Tee-Object v3-chooser-gates.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-chooser-gates.log -SimpleMatch '7 passed; 0 failed')) { exit 1 }
+          & "$($candidates[0])" public_v3_asset_pin_is_distinct_but_app_gates_remain_disabled --nocapture | Tee-Object v3-public-pin-gate.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-public-pin-gate.log -SimpleMatch '1 passed; 0 failed')) { exit 1 }
+      - name: Native GPUI exact v3 candidate fixture with synthetic local model and vault
+        shell: pwsh
+        env:
+          STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
+          bun --no-env-file scripts/strict-gui-v3-edit-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" v3-edit-ui | Tee-Object v3-host-native.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path v3-host-native.log -SimpleMatch 'BUNDLED V3 EXACT EDIT GUI VERIFIED')) { exit 1 }
+          $label=@(Select-String -Path v3-host-native.log -SimpleMatch 'hosted v3 exact edit one-time native label: Approve Once / Deny')
+          if ($label.Count -ne 3) { throw 'Expected three exact one-time edit native labels' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase18-mode-isolated-v3-native-public-proof
+          path: |
+            v3-host-contract.log
+            v3-mode-gates.log
+            v3-host-native.log
+            v3-chooser-gates.log
+            v3-public-pin-gate.log
+            strict-gui-proof/
+          if-no-files-found: ignore
+          retention-days: 7
