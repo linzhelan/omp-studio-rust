@@ -352,3 +352,8 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 实际 Windows per-user MSI 安装、全部 payload、版本信息、快捷方式、原生 PerMonitorV2 awareness、正常关闭、卸载。实际从经过校验的 0.1.8 MSI 升级至 0.1.9，原本地合成配置保留，卸载后仍保留。托管单显示器 96 DPI，不宣称真实多显示器/物理 IME。
 - [Linux CI 53264991253](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991253) job164952298964 成功：218 常规、0 失败、24 默认忽略，完整五项检查。另 [实际官方 Runtime 14/14](STOCK-NATIVE-FIXTURES.md) 确切 19.9.2 SHA，真实本地模型 RPC、审批、分支、Agent、Git、MCP、作用域插件和安装诊断；独立仅回环的网络与 PID namespace，完全隔离合成配置。
 - [0.1.9 正式预览发布](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e) 两份完整发布文件均实际流式读取且独立 SHA256 与官方清单一致：MSI 205549568 bytes，86fe1a2094e03a841c28aa92622bda3b8512bf7c06cedd8519609611d119e0ed；ZIP 209250800 bytes，ee2c4ebee3606a64774814db0b8b7736c921a8431379df1409b68cea23c34b41；清单 188 bytes，9a38224e7f0ea5822fd391a72320d4c94a38e6c1c8540629ab33b0e77f3a5d1f。
+
+### 0.1.10 开发证据（尚未发布）
+
+- 专用配置选择器可在独立设置中明确浏览受保护的本地公开清单、查看身份后缀/参考日期、选择并审核精确项目和路由、通过既有系统凭据无需重新填写 API Key 打开独立严格会话。清单不读数据库内容、凭据或联网；手动输入保留。[独立真实 Windows 原生验收](STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)，2027-01-02 托管原生测试 53266359750：4 项 GUI 绑定、1 项安装门禁、1 项完整真实窗口交互全通过。这是下一版集成候选贡献，非 0.1.9 已发行功能。
+- 严格文件路径独立候选 [53266591296](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266591296)：Windows/Linux 53 项各自通过并实际验证忽略规则、过期审批拒绝、原始 UTF-8 BOM/CRLF 字节及 SHA-256；没有生产启用、发行或新运行时审核。继续精确编辑和安全恢复后再独立审核。

@@ -156,6 +156,13 @@ cargo build --release --locked
 - [x] Windows 实际独立运行时下载取消、另行安装、受保护目录及身份核验；真实 GUI 新用户创建、遮蔽输入、专用 ID、明确会话启动、流式读写审批、拒绝与失效阻断。
 - [x] 仅对已审核 Windows x64 非测试生产配置采用明确安全模式门禁；实际 GUI fixture 仍隔离。
 - [x] 第十一轮完整 Windows/Linux 主构建、生产二进制入口无自动动作验证、真实 MSI 从第十版升级、发行文件完整摘要核验。
-- [ ] 独立配置选择器图形集成、精确文件搜索/编辑、恢复、完整模型管理与真实用户设备验收（仍不扩展 Shell/MCP 作为所谓 OS 沙箱）。
+- [x] 独立配置选择器图形开发与隔离 Windows 原生测试（下一版整合验收/发行验证待完成）。
+- [ ] 精确文件搜索/编辑、恢复、完整模型管理与真实用户设备验收（仍不扩展 Shell/MCP 作为所谓 OS 沙箱）。
 
 第十一版 0.1.9 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e)、[实际 Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991190)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991253)。后续优先专用配置选择器、严格模式精确文件操作/恢复，不扩展不具备真实凭据隔离的 shell。
+
+### 第十二轮 0.1.10（开发中）
+
+- [x] 专用配置选择器：明确点击、受保护公开清单、路由审核、无需重新填写密钥重开。通过 [Windows 原生测试](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266359750)，[真实截图与证据](STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
+- [x] 独立严格文件路径候选：Windows/Linux 真实候选测试通过；仍未发布、未启用或替换已审核的 Phase 14 运行时。
+- [ ] 精确单处文件编辑、新的明确工具审批、集成与发行验收；后续安全快照恢复。

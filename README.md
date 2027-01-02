@@ -23,6 +23,8 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式生产程序入口与安装升级验收已通过。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md) 与 [实际生产程序安全设置入口](docs/screenshots/windows-019-production-strict-settings.png)。
 
+下一版开发中：独立专用配置可在图形界面浏览，并逐项核对路由后无需重新输入密钥打开会话。此功能已通过独立真实 Windows 原生测试，但尚未进入 0.1.9 下载包。参见[真实测试与截图](docs/STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
+
 ## 已实现的工作流程
 
 - 从首页打开最近项目，查看近 7 天或 30 天的提问与 Token 用量。记录仅包括本应用创建的会话。
