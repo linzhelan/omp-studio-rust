@@ -25,7 +25,7 @@ jobs:
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
             libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-            iproute2 util-linux xvfb xauth
+            iproute2 util-linux xvfb xauth mesa-vulkan-drivers
       - name: Prepare Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@v4
@@ -71,19 +71,29 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$(mktemp -d "$RUNNER_TEMP/studio-approvals-XXXXXXXX")"
-          mkdir -m 700 "$fixture/home" "$fixture/runtime"
+          mkdir -m 700 "$fixture/home" "$fixture/runtime" "$fixture/config" "$fixture/cache" "$fixture/data"
+          icd=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [ ! -f "$icd" ]; then icd=/usr/share/vulkan/icd.d/lvp_icd.json; fi
+          test -f "$icd"
+          echo "approval fixture: verified software Vulkan ICD $icd"
           sudo /usr/bin/unshare --net --pid --fork --mount-proc --kill-child=SIGKILL -- /bin/bash -c '
             set -euo pipefail
             /usr/sbin/ip link set lo up
-            exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
+            echo "approval fixture: isolated loopback ready"
+            # Keep bash as PID 1; xvfb-run must have normal child-signal semantics.
+            /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
               /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" \
+                XDG_CONFIG_HOME="$3/config" XDG_CACHE_HOME="$3/cache" XDG_DATA_HOME="$3/data" \
+                LIBGL_ALWAYS_SOFTWARE=1 VK_ICD_FILENAMES="$5" VK_DRIVER_FILES="$5" RUST_BACKTRACE=1 \
                 OMP_STUDIO_APPROVAL_TEST_ROOT="$3" OMP_STUDIO_HOME="$3/studio" \
                 PI_CODING_AGENT_DIR="$3/agent" OMP_CODING_AGENT_DIR="$3/agent" \
-                /usr/bin/xvfb-run -a -s "-screen 0 1280x900x24 -nolisten tcp" \
+                /usr/bin/timeout --kill-after=10s 150s /usr/bin/xvfb-run -a -e /dev/stderr \
+                -s "-screen 0 1440x1000x24 -nolisten tcp" \
                 "$4" popout::approval_native_tests::local_native_detached_approval_dialogs \
-                  --exact --ignored --nocapture
-          ' _ "$(id -u)" "$(id -g)" "$fixture" "$STUDIO_STOCK_TEST_BINARY" \
+                  --exact --ignored --nocapture --test-threads=1
+          ' _ "$(id -u)" "$(id -g)" "$fixture" "$STUDIO_STOCK_TEST_BINARY" "$icd" \
             2>&1 | tee native-approval-proof.log
+          grep -F 'ACTUAL DETACHED NATIVE DIALOG CONTROLS AND EXACT LOCAL STDIO REPLIES VERIFIED' native-approval-proof.log
           grep -F 'test result: ok. 1 passed; 0 failed;' native-approval-proof.log
       - uses: actions/upload-artifact@v4
         if: always()
