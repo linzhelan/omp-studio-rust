@@ -1,0 +1,78 @@
+name: Strict managed adapter contract
+on:
+  push:
+    branches: [phase9-strict-adapter]
+    paths-ignore: ["**.md", "docs/**"]
+permissions:
+  contents: read
+concurrency:
+  group: strict-adapter-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake libssl-dev \
+            libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev \
+            libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Actual Studio strict gate and synthetic process
+        run: |
+          set -euo pipefail
+          cargo +stable test --locked strict_runtime::tests -- --nocapture | tee strict-gates.log
+          grep -F '2 passed; 0 failed' strict-gates.log
+          cargo +stable test --locked strict_runtime::tests -- --ignored --test-threads=1 --nocapture | tee strict-synthetic.log
+          grep -F '2 passed; 0 failed' strict-synthetic.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-linux-test-logs
+          path: strict-*.log
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Build actual Windows Studio and test disabled production gate
+        shell: pwsh
+        run: |
+          cargo +stable test --locked strict_runtime::tests -- --nocapture | Tee-Object strict-windows-gates.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path strict-windows-gates.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-windows-test-logs
+          path: strict-windows-gates.log
