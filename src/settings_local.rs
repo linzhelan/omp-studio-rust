@@ -278,6 +278,21 @@ pub fn agent_dir(project: &Path) -> Result<PathBuf> {
     }
     Ok(agent)
 }
+/// Marketplace registry resolution additionally depends on the XDG data root
+/// and project discovery temporary-directory ceilings. Do not evaluate dotenv
+/// files or permit a late runtime locator to redirect a confirmed mutation.
+pub fn plugin_location_guard(project: &Path, expected_agent: &Path) -> Result<()> {
+    let (agent, paths) = local_context(project)?;
+    ensure!(agent == expected_agent, "OMP 配置目录已改变，请重新读取");
+    const KEYS: &[&str] = &["XDG_DATA_HOME", "TMPDIR", "TEMP", "TMP"];
+    for path in paths {
+        ensure!(
+            scan_dotenv_keys(&path, KEYS)?.is_empty(),
+            "发现 .env 中的插件注册定位项；请使用官方插件管理"
+        );
+    }
+    Ok(())
+}
 /// Presence only. We deliberately do not parse values from credential-related
 /// dotenv entries, nor initiate any broker, vault, or runtime operation.
 pub fn auth_env_indicators(project: &Path, expected_agent: &Path) -> Result<(bool, bool)> {
