@@ -1,0 +1,1 @@
+14 direct persisted-state checks (12 original, 2 identical confirmed), zero sent messages, original files byte-exact; source SHA-256 ec45fd256d3e9affdefbfcbcc4f454f1278de3bbe8141e92ed026a84b86c0c4e; no neighboring text, raw @, old disk-selected text or cross-project text in confirmed quote. PASS

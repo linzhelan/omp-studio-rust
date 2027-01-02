@@ -81,4 +81,6 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 - 已对公开发行文件及所有证据实际完整下载并独立验证 SHA256。Windows PE 394653184 bytes，`d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42`；Linux ELF 394193424 bytes，`7dfe7b2926f53361c09a27634784dd732dcd1afc2b62f10951a64dec6b8a4f27`；发行 SHA256SUMS 651 bytes，`58a71ecacbe1ab0a2999c8391574a189609415f0a997f53ab1b64f89a79518ba`。发行附有确切源码补丁、配方、许可证/第三方 notices 与 CI 溯源记录。**这些是未签名的实验性字节，不是安全沙箱或操作系统隔离证明。**
 - 安全模式只允许已明确配置的 OpenAI-completions 端点，限制真实文件读写及逐次授权，Shell/MCP/扩展不受该模式支持，不能冒充完整 OMP 工具面。当前严格 profile 要求可验证的现有 OS vault key；新用户专属 vault 建立、独立 GUI 配置和实际受限对话工作流仍在验收中。普通官方 Runtime 不会被静默替换、旧配置/数据库不会自动迁移。不要把实验性 exe 覆盖现有 stock OMP 或对真实账号随意尝试。
 
+- [Linux Rust adapter + 已发布 ELF 实际验收](STRICT-LINUX-BUNDLED-ADAPTER-E2E.md)：[hosted CI 53232206614](https://github.com/linzhelan/omp-studio-rust/actions/runs/53232206614/job/164847667853)，1 项实际 Native（65.91 秒）及 8 项常规/合成测试通过。首次权限安全拒绝后仅修复 Unix 子进程私有 umask，未放宽验证；此 Linux 验收不开放生产 pin 或 GUI。
+
 在受保护图形化工作流实际通过发布门禁前，应用不开放正式密钥录入。真实商业账户和用户设备尚未测试。

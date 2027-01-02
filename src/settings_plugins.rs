@@ -507,6 +507,14 @@ mod tests {
         fs::write(&global_lock, global_before.1).unwrap();
         fs::write(&project_registry, local_before.0).unwrap();
         fs::write(&project_lock, local_before.1).unwrap();
+        // Windows Studio uses a GUI subsystem, so an inherited console may
+        // show no libtest output. The isolated fixture must prove the test
+        // body actually completed, not mistake a zero-test exit for success.
+        let proof = project
+            .parent()
+            .unwrap()
+            .join("native-plugin-adapter-proof");
+        fs::write(&proof, b"PASS actual scoped plugin mutation adapter").unwrap();
     }
 
     #[test]
