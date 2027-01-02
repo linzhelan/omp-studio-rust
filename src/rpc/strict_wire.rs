@@ -311,6 +311,8 @@ struct PendingApproval {
 pub(crate) enum Event {
     /// Exact positive response for the currently issued prompt, not settlement.
     PromptAccepted,
+    /// Exact native strict empty-output warning, no raw provider diagnostics.
+    EmptyOutput,
     Approval(Approval),
     // Actual native message frames; never route raw diagnostics into logs.
     Message(V),
@@ -328,6 +330,7 @@ pub(crate) struct StrictSession {
     next: u64,
     busy: Option<String>,
     prompt_accepted: bool,
+    empty_output: bool,
     abort_request: Option<String>,
     pending_settle: bool,
     failed: bool,
@@ -345,6 +348,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let argv = args(&profile, &session_id);
     let cmd = profile.command(&argv, true, true)?;
     let mut process = Process::start(cmd)?;
+    #[cfg(all(test, windows))]
+    if profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_spawned", None);
+    }
     let stdin = process.child.stdin.take().ok_or(Failure::Launch)?;
     let stdout = process.child.stdout.take().ok_or(Failure::Launch)?;
     let mut stderr = process.child.stderr.take().ok_or(Failure::Launch)?;
@@ -404,6 +411,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
         next: 0,
         busy: None,
         prompt_accepted: false,
+        empty_output: false,
         abort_request: None,
         pending_settle: false,
         failed: false,
@@ -417,6 +425,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let deadline = Instant::now() + TIMEOUT;
     let r = a.required(deadline)?;
     a.frame_limit = ready(&r, &a._profile, &a.session_id)?;
+    #[cfg(all(test, windows))]
+    if a._profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_ready_verified", None);
+    }
     let negotiation = a.id()?;
     a.write(json!({"type":"negotiate_protocol","id":negotiation,"protocolVersion":2}))?;
     let r = a.await_response(deadline, &negotiation)?;
@@ -430,6 +442,10 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     a.write(json!({"type":"get_state","id":state_id}))?;
     let r = a.await_response(deadline, &state_id)?;
     state(&r, &mut a._profile, &a.session_id)?;
+    #[cfg(all(test, windows))]
+    if a._profile.layout.fixture_proxy_port.is_some() {
+        super::record_windows_gui_session_phase("child_state_verified", None);
+    }
     Ok(a)
 }
 impl StrictSession {
@@ -443,6 +459,7 @@ impl StrictSession {
     fn stop(&mut self) {
         self.failed = true;
         self.prompt_accepted = false;
+        self.empty_output = false;
         self.approvals.clear();
         self.calls.clear();
         self.authorized.clear();
@@ -544,6 +561,7 @@ impl StrictSession {
         self.write(json!({"type":"prompt","id":id,"message":text}))?;
         self.busy = Some(id);
         self.prompt_accepted = false;
+        self.empty_output = false;
         Ok(())
     }
     pub(crate) fn abort(&mut self) -> Result<()> {
@@ -708,6 +726,7 @@ impl StrictSession {
                 if v["status"] == "aborted" {
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     self.pending_settle = false;
                     return Ok(Some(Event::Aborted));
                 }
@@ -717,6 +736,7 @@ impl StrictSession {
                 if v["sessionSettled"] == true {
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     Ok(Some(Event::Settled))
                 } else {
                     self.pending_settle = true;
@@ -730,6 +750,7 @@ impl StrictSession {
                     }
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     self.pending_settle = false;
                     Ok(Some(Event::Settled))
                 } else {
@@ -747,6 +768,18 @@ impl StrictSession {
                 | "tool_execution_update"
                 | "tool_stream_update",
             ) => Ok(None),
+            Some("notice")
+                if v["level"] == "warning"
+                    && v["source"] == "strict"
+                    && v["message"]
+                        == "Configured model returned no assistant output; strict automatic retry disabled." =>
+            {
+                if self.busy.is_none() || self.empty_output {
+                    return Err(Failure::Protocol);
+                }
+                self.empty_output = true;
+                Ok(Some(Event::EmptyOutput))
+            }
             Some("notice") if v["level"] != "error" => Ok(Some(Event::Notice)),
             _ if self.passive(&v) => Ok(None),
             _ => Err(Failure::Protocol),

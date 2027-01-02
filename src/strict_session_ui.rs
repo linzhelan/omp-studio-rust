@@ -198,6 +198,7 @@ enum UiEvent {
     Review(ReviewView),
     Answered,
     ToolFinished,
+    EmptyOutput,
     Settled,
     Closed,
     Stopped,
@@ -333,6 +334,8 @@ fn run_worker(
     }))
     .unwrap_or(Err(Failure::Unconfirmed));
     if let Err(e) = result {
+        #[cfg(all(test, windows))]
+        strict::record_windows_gui_session_phase("worker_failed", Some(e));
         let _ = send_event(&events, UiEvent::Failed(e));
     }
 }
@@ -345,7 +348,11 @@ fn worker(
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
+    #[cfg(all(test, windows))]
+    strict::record_windows_gui_session_phase("factory_start", None);
     let mut session = factory()?;
+    #[cfg(all(test, windows))]
+    strict::record_windows_gui_session_phase("factory_ready", None);
     if cancel.load(Ordering::Acquire)
         || !send_event(tx, UiEvent::Ready(session.session_id().to_owned()))
     {
@@ -453,6 +460,7 @@ fn worker(
                 Some(UiEvent::Settled)
             }
             Event::Aborted => return Err(Failure::Unconfirmed),
+            Event::EmptyOutput => Some(UiEvent::EmptyOutput),
             Event::Notice => None, // never log raw notice/diagnostic.
         };
         if ui.is_some_and(|e| !send_event(tx, e)) {
@@ -727,6 +735,8 @@ impl Dialog {
             changed = true;
             match event {
                 UiEvent::Ready(id) => {
+                    #[cfg(all(test, windows))]
+                    strict::record_windows_gui_session_phase("ui_ready", None);
                     self.session = Some(id);
                     self.phase = Phase::Ready;
                 }
@@ -785,11 +795,15 @@ impl Dialog {
                         "运行时报告工具已结束；这不是文件写入成功的独立确认。".into(),
                     );
                 }
+                UiEvent::EmptyOutput => {
+                    self.error_hint = Some(
+                        "模型没有返回内容，自动重试已停止。此轮结束后可手动决定是否再次发送。",
+                    );
+                }
                 UiEvent::Settled => {
                     self.finish_partial(None);
                     if matches!(self.phase, Phase::Busy | Phase::Sending) {
                         self.phase = Phase::Ready;
-                        self.error_hint = None;
                     }
                 }
                 UiEvent::Closed => {
@@ -976,6 +990,7 @@ impl Render for Dialog {
                 .child(hint(format!("配置 ID：{} · 上下文 {} / 输出 {} Token",route.profile,context,output)))
                 .child(hint("仅项目内 read/write、逐次审批；无命令、MCP、Skills、附件、 OAuth 或普通 OMP 回退。不是操作系统沙箱。")))
             .when(self.synthetic,|d|d.child(hint("合成测试会话 · 不使用真实账号或外部模型")))
+            .when(self.phase == Phase::Starting, |d| d.child(hint("后台正在逐次核验固定运行时文件、专用配置、加密凭据库和连接状态；较大运行时可能需要一段时间。此时不会发送模型请求，可取消连接。")))
             .when_some(self.session.clone(),|d,id|d.child(hint(format!("当前原生会话 ID：{id}（此窗口不提供重启历史恢复）"))));
         if self.phase == Phase::Review {
             return body.child(card().child(div().font_weight(FontWeight::SEMIBOLD).child("确认启动此配置的独立会话"))
@@ -1518,7 +1533,16 @@ pub(crate) async fn verify_hosted_session_window(
         cx: &mut AsyncApp,
         check: impl Fn(&Dialog) -> bool,
     ) -> anyhow::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(65);
+        wait_for_until(handle, dialog, cx, Duration::from_secs(65), check).await
+    }
+    async fn wait_for_until(
+        handle: AnyWindowHandle,
+        dialog: &Entity<Dialog>,
+        cx: &mut AsyncApp,
+        timeout: Duration,
+        check: impl Fn(&Dialog) -> bool,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
         loop {
             Timer::after(Duration::from_millis(120)).await;
             let (done, phase) = handle.update(cx, |_, _, cx| {
@@ -1530,7 +1554,7 @@ pub(crate) async fn verify_hosted_session_window(
             }
             ensure!(
                 !matches!(phase, Phase::Failed(_)),
-                "strict hosted stage failed: {}",
+                "strict hosted stage failed: {} ({phase:?})",
                 phase.label()
             );
             ensure!(
@@ -1578,7 +1602,10 @@ pub(crate) async fn verify_hosted_session_window(
         })
     })??;
     native_click("strict-start").await?;
-    wait_for(handle, &dialog, cx, |d| {
+    // Two independently bounded native status calls, seven full PE hashes,
+    // and the bounded RPC handshake can legitimately exceed 65s in a hosted
+    // unoptimized debug binary. Do not change production deadlines.
+    wait_for_until(handle, &dialog, cx, Duration::from_secs(210), |d| {
         d.phase == Phase::Ready && d.session.is_some()
     })
     .await?;

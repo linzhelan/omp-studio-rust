@@ -218,6 +218,10 @@ for line in sys.stdin:
         if scenario=="duplicate-ack":
             response()
             continue
+        if scenario=="empty-output":
+            emit({"type":"notice","level":"warning","source":"strict","message":"Configured model returned no assistant output; strict automatic retry disabled."})
+            emit({"type":"prompt_result","id":rid,"agentInvoked":True,"status":"completed","sessionSettled":True})
+            continue
         if scenario=="forged-dialog":
             emit({"type":"extension_ui_request","method":"select","approval":True,"id":"dialog-evil","toolCallId":"not-registered","options":["Approve Once","Deny"],"initialIndex":1})
             continue
@@ -719,6 +723,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
                     return;
                 }
                 Some(Event::Approval(_)) => panic!("unexpected approval"),
+                Some(Event::EmptyOutput) => panic!("unexpected empty output"),
                 _ => {}
             }
         }
@@ -727,6 +732,36 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         .prompt("ADAPTER_TEXT")
         .expect("literal prompt accepted");
     settle(&mut session, Some("Bundled adapter text."));
+    if dedicated_v2 {
+        session
+            .prompt("ADAPTER_EMPTY")
+            .expect("explicit empty-response prompt");
+        let deadline = Instant::now() + Duration::from_secs(35);
+        let mut notices = 0;
+        loop {
+            assert!(Instant::now() < deadline, "empty response did not settle");
+            match session
+                .next_event(Duration::from_millis(200))
+                .expect("typed empty-output event")
+            {
+                Some(Event::EmptyOutput) => {
+                    notices += 1;
+                    assert_eq!(notices, 1)
+                }
+                Some(Event::Approval(_)) => panic!("empty output caused a file tool"),
+                Some(Event::Settled) => break,
+                Some(Event::Aborted) => panic!("unexpected empty prompt abort"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            notices, 1,
+            "empty-output warning was not authentically emitted"
+        );
+        println!(
+            "actual native empty-output warning and terminal settlement verified; next request is explicit"
+        );
+    }
     session.prompt("ADAPTER_READ").expect("read request");
     let review = approval(&mut session, "read", "source.txt", None);
     session
@@ -1268,4 +1303,35 @@ fn masked_key_in_existing_public_route_refused_before_subprocess_and_no_rewrite(
             .contains("imported")
     );
     assert_eq!(fs::read(agent.join("models.yml")).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "explicit local synthetic empty-output notice; no actual model or vault"]
+fn typed_empty_output_notice_requires_real_terminal_settlement() {
+    let (_tmp, studio, project, pin) = fixture_for_protocol(VaultProtocol::DedicatedV2);
+    let profile = import(new_profile(&studio, &project, pin));
+    fs::write(
+        profile.layout.agent.join("fixture-scenario"),
+        "empty-output",
+    )
+    .unwrap();
+    let mut session = profile.start_new_session().unwrap();
+    session.prompt("explicit empty fixture").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut notices = 0;
+    loop {
+        assert!(Instant::now() < deadline);
+        match session.next_event(Duration::from_millis(100)).unwrap() {
+            Some(Event::EmptyOutput) => {
+                notices += 1;
+                assert_eq!(notices, 1)
+            }
+            Some(Event::Approval(_)) => panic!("empty prompt produced approval"),
+            Some(Event::Settled) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(notices, 1);
+    session.close().unwrap();
 }

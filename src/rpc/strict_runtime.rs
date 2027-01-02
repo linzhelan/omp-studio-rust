@@ -1291,6 +1291,10 @@ impl Profile {
     /// fallback. Ordinary Studio Agent is never given this profile directory.
     pub(crate) fn start_new_session(mut self) -> Result<StrictSession> {
         self.verify_status()?;
+        #[cfg(all(test, windows))]
+        if self.layout.fixture_proxy_port.is_some() {
+            println!("hosted strict session final native vault status verified");
+        }
         wire::launch(self)
     }
     fn one_shot(
@@ -1899,6 +1903,16 @@ impl GuiFixture {
 static GUI_CONTROL_CONTEXT: std::sync::OnceLock<(PathBuf, std::sync::Mutex<String>)> =
     std::sync::OnceLock::new();
 
+#[cfg(all(test, windows))]
+pub(crate) fn record_windows_gui_session_phase(phase: &'static str, failure: Option<Failure>) {
+    if let Some((root, _)) = GUI_CONTROL_CONTEXT.get() {
+        let failure = failure.map(|e| format!("{e:?}"));
+        let marker = serde_json::json!({"phase":phase,"failure":failure}).to_string();
+        println!("hosted strict session phase: {marker}");
+        let _ = fs::write(root.join("gui-session-state.json"), marker);
+    }
+}
+
 /// Native UI test geometry only: actual GPUI prepainted label centers in
 /// client pixels. The hosted wrapper still uses real OS mouse/keyboard events;
 /// these non-secret markers only avoid coordinate assumptions across DPI.
@@ -2045,9 +2059,38 @@ impl WindowsGuiFixture {
         project: &Path,
         selection: &Selection,
     ) -> Result<StrictSession> {
-        let mut profile = self.manager()?.open_existing(id, project, selection)?;
+        let start = Instant::now();
+        if !valid_id(id) {
+            return Err(Failure::Profile);
+        }
+        // A completed import must have released its exclusive lease before
+        // the next worker tries to reopen the reviewed profile.
+        let profile_root = self
+            .studio
+            .join(self.pin.protocol.root_name())
+            .join("profiles")
+            .join(id);
+        plain(&profile_root.join("studio.lock"), false)?;
+        drop(acquire_lock(&profile_root)?);
+        println!("hosted strict session previous lease released");
+        let manager = self.manager()?;
+        println!(
+            "hosted strict session runtime fingerprint verified at {}ms",
+            start.elapsed().as_millis()
+        );
+        let mut profile = manager.open_existing(id, project, selection)?;
+        println!(
+            "hosted strict session profile/status verified at {}ms",
+            start.elapsed().as_millis()
+        );
         profile.install_bundled_fixture_proxy(self.port, self.proxy_port)?;
-        profile.start_new_session()
+        println!("hosted strict session isolated fixture proxy verified");
+        let session = profile.start_new_session()?;
+        println!(
+            "hosted strict session ready at {}ms",
+            start.elapsed().as_millis()
+        );
+        Ok(session)
     }
     /// Non-secret stage markers used exclusively by the hosted test's
     /// native mouse/keyboard automation. No key content, auth DB or buffers.
