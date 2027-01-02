@@ -97,7 +97,35 @@ pub struct ProviderRow {
     pub api: String,
     pub discovery: bool,
     pub models: Vec<ConfigModel>,
+    manual_definition_count: Option<usize>,
+    /// Full provider-entry revision, held in memory only; never show auth.
+    fingerprint: [u8; 32],
 }
+impl ProviderRow {
+    pub(crate) fn model_count_label(&self) -> String {
+        match self.manual_definition_count {
+            Some(total) => format!("{total} 项手动模型定义（{} 项可识别）", self.models.len()),
+            None => "手动模型字段格式未识别，无法准确计数".into(),
+        }
+    }
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.id == other.id && self.fingerprint == other.fingerprint
+    }
+}
+#[derive(Clone)]
+pub struct ProviderGuard {
+    stamp: ModelStamp,
+    fingerprint: Option<[u8; 32]>,
+}
+impl ProviderGuard {
+    pub(crate) fn new(stamp: &ModelStamp, selected: Option<&ProviderRow>) -> Self {
+        Self {
+            stamp: stamp.clone(),
+            fingerprint: selected.map(|p| p.fingerprint),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct McpRow {
     pub name: String,
@@ -462,7 +490,8 @@ fn save_config(path: &Path, root: &V, old: &Option<Vec<u8>>, yaml: bool) -> Resu
 }
 
 fn model_fingerprint(value: &V) -> [u8; 32] {
-    Sha256::digest(value.to_string().as_bytes()).into()
+    let encoded = zeroize::Zeroizing::new(value.to_string());
+    Sha256::digest(encoded.as_bytes()).into()
 }
 fn provider_rows(agent: &Path) -> Result<Vec<ProviderRow>> {
     let (data, _) = read_config(&model_path(agent, false)?, true)?;
@@ -498,6 +527,12 @@ fn provider_rows(agent: &Path) -> Result<Vec<ProviderRow>> {
                 api: text(&value["api"]),
                 discovery: value["discovery"].is_object(),
                 models,
+                manual_definition_count: match value.get("models") {
+                    None | Some(V::Null) => Some(0),
+                    Some(V::Array(rows)) => Some(rows.len()),
+                    _ => None,
+                },
+                fingerprint: model_fingerprint(value),
             });
         }
     }
@@ -522,7 +557,7 @@ pub struct ProviderEdit {
     /// Some only when the user selected an existing manual model row.
     pub expected_model: Option<ConfigModel>,
 }
-pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
+pub(crate) fn validate_provider_edit(edit: &ProviderEdit) -> Result<()> {
     name_ok(&edit.id)?;
     ensure!(
         safe_url(&edit.url),
@@ -548,8 +583,47 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
             "编辑已有模型时不可重命名模型 ID 或切换服务商；要新增模型请重新选择添加"
         );
     }
+    if edit.auth == Auth::Env {
+        ensure!(
+            env_name(&edit.env),
+            "API Key 字段只接受环境变量名称，不能填密钥"
+        );
+    }
+    Ok(())
+}
+fn check_provider_guard(
+    path: &Path,
+    old: &Option<Vec<u8>>,
+    root: &V,
+    id: &str,
+    guard: &ProviderGuard,
+) -> Result<()> {
+    // Bind the exact verified file/path and reviewed complete provider entry
+    // to the mutation. We never display or persist this in-memory digest.
+    ensure!(
+        guard.stamp.path == path
+            && guard.stamp.digest == old.as_ref().map(|raw| Sha256::digest(raw).into()),
+        "模型配置已被修改或配置文件已改变，请刷新并重新审核服务商"
+    );
+    let actual = root
+        .get("providers")
+        .and_then(V::as_object)
+        .and_then(|map| map.get(id));
+    ensure!(
+        actual.map(model_fingerprint) == guard.fingerprint,
+        "服务商已改变，请刷新并重新审核"
+    );
+    Ok(())
+}
+pub fn save_provider(agent: &Path, edit: ProviderEdit, guard: &ProviderGuard) -> Result<()> {
+    validate_provider_edit(&edit)?;
     let path = model_path(agent, true)?;
     let (mut root, old) = read_config(&path, true)?;
+    check_provider_guard(&path, &old, &root, &edit.id, guard)?;
+    ensure!(
+        edit.editing.is_some() == guard.fingerprint.is_some(),
+        "服务商审核状态不匹配，请重新选择编辑或新增"
+    );
     let providers = map_at(&mut root, "providers")?;
     let exists = providers.contains_key(&edit.id);
     // Built-in provider IDs can reuse native OAuth credentials. A newly configured custom
@@ -798,10 +872,12 @@ pub fn delete_model(agent: &Path, provider: &str, selected: &ConfigModel) -> Res
     save_config(&path, &root, &old, true)
 }
 
-pub fn delete_provider(agent: &Path, id: &str) -> Result<()> {
+pub fn delete_provider(agent: &Path, id: &str, guard: &ProviderGuard) -> Result<()> {
     name_ok(id)?;
+    ensure!(guard.fingerprint.is_some(), "请先审核已有服务商");
     let path = model_path(agent, false)?;
     let (mut root, old) = read_config(&path, true)?;
+    check_provider_guard(&path, &old, &root, id, guard)?;
     ensure!(
         map_at(&mut root, "providers")?.remove(id).is_some(),
         "服务商已不存在"
@@ -1761,6 +1837,8 @@ mod tests {
             url: "http://localhost:11434/v1".into(),
             api: "openai-completions".into(),
             discovery: true,
+            fingerprint: [0; 32],
+            manual_definition_count: Some(1),
             models: vec![ConfigModel {
                 id: "model".into(),
                 name: "Local".into(),
@@ -1845,14 +1923,21 @@ mod tests {
             editing: None,
             expected_model: None,
         };
-        assert!(save_provider(d.path(), edit(Auth::Env)).is_err());
-        save_provider(d.path(), edit(Auth::None)).unwrap();
+        let new_guard = ProviderGuard::new(&model_stamp(d.path()).unwrap(), None);
+        assert!(save_provider(d.path(), edit(Auth::Env), &new_guard).is_err());
+        save_provider(d.path(), edit(Auth::None), &new_guard).unwrap();
         let (v, _) = read_config(&p, true).unwrap();
         assert_eq!(v["providers"]["other"]["auth"], "none");
         assert_eq!(v["providers"]["local-test"]["models"][0]["maxTokens"], 4000);
         assert_eq!(v["misc"], true);
         assert!(v["providers"]["local-test"].get("apiKey").is_none());
-        delete_provider(d.path(), "local-test").unwrap();
+        let row = provider_rows(d.path())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "local-test")
+            .unwrap();
+        let guard = ProviderGuard::new(&model_stamp(d.path()).unwrap(), Some(&row));
+        delete_provider(d.path(), "local-test", &guard).unwrap();
         assert!(
             provider_rows(d.path())
                 .unwrap()
@@ -1870,7 +1955,9 @@ mod tests {
                 {"id":"second","name":"Other","contextWindow":8000}
             ]}},"other":true});
         fs::write(&path, serde_yaml::to_string(&root).unwrap()).unwrap();
-        let old = provider_rows(d.path()).unwrap()[0].models[0].clone();
+        let provider = provider_rows(d.path()).unwrap()[0].clone();
+        let old = provider.models[0].clone();
+        let guard = ProviderGuard::new(&model_stamp(d.path()).unwrap(), Some(&provider));
         let make_edit = |expected_model| ProviderEdit {
             id: "custom".into(),
             url: "http://127.0.0.1:11434/v1".into(),
@@ -1889,10 +1976,10 @@ mod tests {
             expected_model,
         };
         assert!(
-            save_provider(d.path(), make_edit(None)).is_err(),
+            save_provider(d.path(), make_edit(None), &guard).is_err(),
             "adding duplicate must not overwrite"
         );
-        save_provider(d.path(), make_edit(Some(old.clone()))).unwrap();
+        save_provider(d.path(), make_edit(Some(old.clone())), &guard).unwrap();
         let (value, _) = read_config(&path, true).unwrap();
         let first = &value["providers"]["custom"]["models"][0];
         assert!(first.get("contextWindow").is_none() && first.get("maxTokens").is_none());
@@ -1903,7 +1990,11 @@ mod tests {
             root["providers"]["custom"]["models"][1]
         );
         assert_eq!(value["providers"]["custom"]["auth"], "none");
-        assert!(save_provider(d.path(), make_edit(Some(old.clone()))).is_err());
+        assert!(save_provider(d.path(), make_edit(Some(old.clone())), &guard).is_err());
+        let fresh_provider = provider_rows(d.path()).unwrap()[0].clone();
+        let fresh_guard =
+            ProviderGuard::new(&model_stamp(d.path()).unwrap(), Some(&fresh_provider));
+        assert!(save_provider(d.path(), make_edit(Some(old.clone())), &fresh_guard).is_err());
         assert!(delete_model(d.path(), "custom", &old).is_err());
         let current = provider_rows(d.path()).unwrap()[0].models[0].clone();
         delete_model(d.path(), "custom", &current).unwrap();
@@ -1919,6 +2010,116 @@ mod tests {
         let (value, _) = read_config(&path, true).unwrap();
         assert_eq!(value["providers"]["custom"]["models"], json!([]));
         assert_eq!(value["providers"]["custom"]["auth"], "none");
+    }
+
+    #[test]
+    fn provider_review_guards_full_route_file_and_preserves_unrelated_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.yml");
+        let original = json!({
+            "providers": {
+                "target": {"baseUrl":"https://fixture.example.invalid/v1","api":"openai-completions",
+                    "auth":"apiKey","apiKey":"SYNTHETIC_TARGET_ENV","headers":{"X-Synthetic":"existing"},
+                    "models":[{"id":"one","name":"Old"},{"id":"two","name":"Second"}]},
+                "unrelated": {"baseUrl":"https://other.example.invalid/v1","api":"openai-completions",
+                    "auth":"apiKey","apiKey":"SYNTHETIC_OTHER_ENV","headers":{"X-Synthetic":"preserve"},
+                    "models":[{"id":"other"}]}
+            },
+            "otherNativeField": {"preserve": true}
+        });
+        fs::write(&path, serde_yaml::to_string(&original).unwrap()).unwrap();
+        fs::write(
+            other.path().join("models.yml"),
+            serde_yaml::to_string(&original).unwrap(),
+        )
+        .unwrap();
+        let row = provider_rows(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "target")
+            .unwrap();
+        let guard = ProviderGuard::new(&model_stamp(dir.path()).unwrap(), Some(&row));
+        let edit = |row: &ProviderRow| ProviderEdit {
+            id: row.id.clone(),
+            url: row.url.clone(),
+            api: row.api.clone(),
+            model: "one".into(),
+            label: "Reviewed".into(),
+            context: String::new(),
+            output: String::new(),
+            reasoning: false,
+            images: false,
+            env: String::new(),
+            auth: Auth::Retain,
+            discovery: false,
+            ollama: false,
+            editing: Some(row.id.clone()),
+            expected_model: Some(row.models[0].clone()),
+        };
+        // Same provider bytes in a different profile path are not the review.
+        assert!(delete_provider(other.path(), "target", &guard).is_err());
+        assert!(save_provider(other.path(), edit(&row), &guard).is_err());
+        let mut external = original.clone();
+        external["providers"]["target"]["baseUrl"] = json!("https://changed.example.invalid/v1");
+        external["providers"]["target"]["authHeader"] = json!(true);
+        fs::write(&path, serde_yaml::to_string(&external).unwrap()).unwrap();
+        let changed = fs::read(&path).unwrap();
+        assert!(delete_provider(dir.path(), "target", &guard).is_err());
+        assert!(save_provider(dir.path(), edit(&row), &guard).is_err());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            changed,
+            "stale review wrote configuration"
+        );
+        let fresh = provider_rows(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "target")
+            .unwrap();
+        assert!(!row.same_revision(&fresh));
+        let fresh_guard = ProviderGuard::new(&model_stamp(dir.path()).unwrap(), Some(&fresh));
+        save_provider(dir.path(), edit(&fresh), &fresh_guard).unwrap();
+        let (after, _) = read_config(&path, true).unwrap();
+        assert_eq!(
+            after["providers"]["target"]["apiKey"],
+            "SYNTHETIC_TARGET_ENV"
+        );
+        assert_eq!(
+            after["providers"]["target"]["headers"],
+            external["providers"]["target"]["headers"]
+        );
+        assert_eq!(
+            after["providers"]["target"]["models"][1],
+            external["providers"]["target"]["models"][1]
+        );
+        assert_eq!(
+            after["providers"]["unrelated"],
+            original["providers"]["unrelated"]
+        );
+        assert_eq!(after["otherNativeField"], original["otherNativeField"]);
+        assert!(
+            delete_provider(dir.path(), "target", &fresh_guard).is_err(),
+            "save invalidates prior delete review"
+        );
+        let final_row = provider_rows(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "target")
+            .unwrap();
+        let final_guard = ProviderGuard::new(&model_stamp(dir.path()).unwrap(), Some(&final_row));
+        delete_provider(dir.path(), "target", &final_guard).unwrap();
+        let (after, _) = read_config(&path, true).unwrap();
+        assert!(after["providers"].get("target").is_none());
+        assert_eq!(
+            after["providers"]["unrelated"],
+            original["providers"]["unrelated"]
+        );
+        assert_eq!(after["otherNativeField"], original["otherNativeField"]);
+        assert!(
+            !dir.path().join("agent.db").exists(),
+            "never modify account DB"
+        );
     }
 
     #[test]

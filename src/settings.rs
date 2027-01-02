@@ -181,8 +181,11 @@ pub struct Panel {
     reasoning: bool,
     images: bool,
     editing_provider: Option<String>,
+    editing_provider_context: Option<ProviderContext>,
     editing_model: Option<native::ConfigModel>,
-    confirm_provider: Option<String>,
+    confirm_provider: Option<ProviderContext>,
+    provider_save_pending: Option<ProviderSaveReview>,
+    provider_write: Option<String>,
     confirm_model: Option<(String, native::ConfigModel)>,
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
@@ -226,6 +229,97 @@ pub struct Panel {
     runtime_restore_pending: Option<String>,
     pending_runtime_field: Option<String>,
 }
+#[derive(Clone)]
+struct ProviderContext {
+    project: PathBuf,
+    runtime: String,
+    agent: PathBuf,
+    stamp: native::ModelStamp,
+    selected: Option<ProviderRow>,
+}
+impl ProviderContext {
+    fn guard(&self) -> native::ProviderGuard {
+        native::ProviderGuard::new(&self.stamp, self.selected.as_ref())
+    }
+    fn matches_inventory(&self, inventory: &Inventory) -> bool {
+        self.project == inventory.project
+            && self.runtime == inventory.runtime
+            && self.agent == inventory.agent
+            && inventory.models_stamp.as_ref() == Some(&self.stamp)
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|row| inventory.providers.iter().any(|p| p.same_revision(row)))
+    }
+}
+struct ProviderSaveReview {
+    context: ProviderContext,
+    edit: ProviderEdit,
+    changes_route: bool,
+}
+#[derive(Default)]
+struct ProviderImpact {
+    default: bool,
+    active: usize,
+    unknown: usize,
+    scheduled: usize,
+    histories: usize,
+    favorites: usize,
+    terminal_or_account: bool,
+}
+fn provider_key_known(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
+}
+fn provider_key_matches(id: &str, key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(provider, model)| provider == id && !model.is_empty())
+}
+impl ProviderImpact {
+    fn blockers(&self, destructive: bool) -> Vec<String> {
+        let mut result = Vec::new();
+        if destructive && self.default {
+            result.push("该服务商仍用于 Studio 默认模型，请先选择另一服务商的默认模型。".into());
+        }
+        if self.active > 0 {
+            result.push(format!(
+                "仍有 {} 个连接中的会话使用该服务商，请先结束或断开。",
+                self.active
+            ));
+        }
+        if self.unknown > 0 {
+            result.push(format!(
+                "有 {} 个仍无法核对模型目标的连接，请先结束或断开。",
+                self.unknown
+            ));
+        }
+        if destructive && self.scheduled > 0 {
+            result.push(format!(
+                "仍有 {} 个定时任务使用该服务商，请先取消或完成。",
+                self.scheduled
+            ));
+        }
+        if self.terminal_or_account {
+            result.push("还有 OMP 配置终端或账号操作进行中，请先结束。".into());
+        }
+        result
+    }
+    fn summary(&self) -> String {
+        format!(
+            "默认：{} · 已连接 {} · 待明确连接 {} · 定时 {} · 已保存历史 {} · 收藏 {}",
+            if self.default {
+                "使用中"
+            } else {
+                "未使用"
+            },
+            self.active,
+            self.unknown,
+            self.scheduled,
+            self.histories,
+            self.favorites
+        )
+    }
+}
 struct PluginReport {
     project: PathBuf,
     runtime: String,
@@ -256,6 +350,9 @@ impl Drop for ActiveProbe {
     }
 }
 impl Panel {
+    pub(crate) fn provider_write_active(&self) -> bool {
+        self.provider_write.is_some()
+    }
     pub fn select_runtime(&mut self) {
         self.section = Section::Runtime;
     }
@@ -490,6 +587,8 @@ impl Studio {
         self.settings_panel.plugin_confirm = None;
         self.settings_panel.plugin_toggle_pending = None;
         self.settings_panel.confirm_model = None;
+        self.settings_panel.confirm_provider = None;
+        self.settings_panel.provider_save_pending = None;
         self.settings_panel.probe_pending = None;
         self.settings_panel.probe_result = None;
         self.settings_panel.auth_enable_pending = None;
@@ -612,6 +711,7 @@ impl Studio {
             move |s, (result, inventory)| {
                 s.end_project_io(&p, ticket);
                 s.settings_panel.busy = false;
+                s.settings_panel.provider_write = None;
                 if s.project != p || s.store.runtime != r {
                     s.settings_panel.attempted = false;
                     match result {
@@ -645,6 +745,10 @@ impl Studio {
         w: &mut Window,
         cx: &mut C,
     ) -> Result<()> {
+        ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
         ensure!(!self.project_io_busy(&self.project), "等待项目快照操作完成");
         self.invalidate_project_snapshots(&self.project.clone(), "任务期间启动 OMP 配置终端");
         let binary = rpc::resolve_binary(self.store.runtime.trim())?;
@@ -671,6 +775,8 @@ impl Studio {
         cx: &mut C,
     ) {
         self.settings_panel.editing_provider = None;
+        self.settings_panel.editing_provider_context = None;
+        self.settings_panel.provider_save_pending = None;
         self.settings_panel.editing_model = None;
         self.settings_panel.confirm_provider = None;
         self.settings_panel.confirm_model = None;
@@ -688,13 +794,157 @@ impl Studio {
         self.set("provider_output", "", w, cx);
         self.set("provider_env", "", w, cx);
     }
+    fn set_default_provider_model(&mut self, key: &str, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled, "本地工作台设置为只读，不能保存");
+        ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
+        ensure!(
+            self.settings_panel
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.project == self.project
+                    && i.runtime == self.store.runtime
+                    && i.models.iter().any(|m| m.key() == key)),
+            "模型目录已改变，请刷新后重新选择"
+        );
+        self.store.model = key.to_owned();
+        self.set("model", key.to_owned(), w, cx);
+        self.info("已设置新会话默认模型；当前会话模型不变，连接能力仍需验证");
+        self.dirty = true;
+        self.save();
+        Ok(())
+    }
+    fn provider_context(&self, selected: Option<&ProviderRow>) -> Result<ProviderContext> {
+        ensure!(!self.settings_panel.busy, "请等待当前配置读取或写入完成");
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新本地模型配置")?;
+        ensure!(
+            inv.project == self.project && inv.runtime == self.store.runtime,
+            "项目或 Runtime 已改变，请刷新"
+        );
+        let stamp = inv
+            .models_stamp
+            .clone()
+            .context("无法核验模型配置版本，请先刷新")?;
+        if let Some(row) = selected {
+            ensure!(
+                inv.providers.iter().any(|p| p.same_revision(row)),
+                "服务商已变更，请先刷新并重新选择"
+            );
+        }
+        Ok(ProviderContext {
+            project: inv.project.clone(),
+            runtime: inv.runtime.clone(),
+            agent: inv.agent.clone(),
+            stamp,
+            selected: selected.cloned(),
+        })
+    }
+    fn require_provider_context(&self, context: &ProviderContext) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy
+                && self.project == context.project
+                && self.store.runtime == context.runtime
+                && self
+                    .settings_panel
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|inv| context.matches_inventory(inv)),
+            "服务商审核已过时，项目、Runtime 或配置已改变；请刷新并重新选择"
+        );
+        Ok(())
+    }
+    fn provider_impact(&self, id: &str) -> ProviderImpact {
+        let mut impact = ProviderImpact {
+            default: provider_key_matches(id, &self.store.model),
+            histories: self
+                .store
+                .sessions
+                .iter()
+                .filter(|s| !s.deleted && provider_key_matches(id, &s.model))
+                .count(),
+            scheduled: self
+                .store
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !s.deleted && s.scheduled.is_some() && provider_key_matches(id, &s.model)
+                })
+                .count(),
+            favorites: self
+                .store
+                .model_favorites
+                .iter()
+                .filter(|key| provider_key_matches(id, key))
+                .count(),
+            terminal_or_account: self
+                .terminals
+                .iter()
+                .any(|t| t.is_omp_session() && !t.closed)
+                || self.settings_panel.account_busy
+                || self.settings_panel.auth_login_wait.is_some()
+                || self.settings_panel.auth_login_unresolved,
+            ..Default::default()
+        };
+        impact.unknown += self.forking_sessions.len();
+        for (i, agent) in &self.agents {
+            let current = &agent.state.current;
+            let recorded = self.store.sessions.get(*i).map(|s| s.model.as_str());
+            if provider_key_matches(id, current)
+                || recorded.is_some_and(|key| provider_key_matches(id, key))
+            {
+                impact.active += 1;
+            } else if !provider_key_known(current) {
+                // Even an apparently ready Agent with an unqualified model
+                // cannot establish that it is unrelated to the provider.
+                impact.unknown += 1;
+            }
+        }
+        impact
+    }
+    fn require_durable_provider_dependencies(&mut self) -> Result<()> {
+        ensure!(
+            !self.save(),
+            "工作台默认模型或任务设置保存失败，未修改服务商"
+        );
+        ensure!(
+            self.save_thread.is_none() && !self.dirty,
+            "正在保存工作台默认模型或任务设置；保存后请再次确认"
+        );
+        Ok(())
+    }
+    fn provider_write(
+        &mut self,
+        id: String,
+        message: &'static str,
+        work: impl FnOnce(&Path, &Path) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        ensure!(
+            self.settings_panel.provider_write.is_none(),
+            "请等待当前服务商保存或删除完成"
+        );
+        self.settings_panel.provider_write = Some(id);
+        let result = self.settings_work(message, work);
+        if result.is_err() {
+            self.settings_panel.provider_write = None;
+        }
+        result
+    }
     fn edit_provider(
         &mut self,
         row: &ProviderRow,
         index: Option<usize>,
         w: &mut Window,
         cx: &mut C,
-    ) {
+    ) -> Result<()> {
+        let context = self.provider_context(Some(row))?;
+        self.settings_panel.editing_provider_context = Some(context);
+        self.settings_panel.provider_save_pending = None;
         self.settings_panel.editing_provider = Some(row.id.clone());
         self.settings_panel.confirm_provider = None;
         self.settings_panel.provider_auth = Auth::Retain;
@@ -739,11 +989,12 @@ impl Studio {
             w,
             cx,
         );
+        Ok(())
     }
-    fn apply_provider(&mut self, cx: &C) -> Result<()> {
+    fn review_provider_save(&mut self, cx: &C) -> Result<()> {
         ensure!(
-            self.settings_panel.active_probe.is_none(),
-            "等待模型连接测试结束后再修改配置"
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型连接测试结束后再修改配置；历史必须可保存"
         );
         let edit = ProviderEdit {
             id: self.val("provider_id", cx).trim().into(),
@@ -762,11 +1013,123 @@ impl Studio {
             editing: self.settings_panel.editing_provider.clone(),
             expected_model: self.settings_panel.editing_model.clone(),
         };
+        native::validate_provider_edit(&edit)?;
+        let context = if edit.editing.is_some() {
+            self.settings_panel
+                .editing_provider_context
+                .clone()
+                .context("请重新选择已有服务商")?
+        } else {
+            self.provider_context(None)?
+        };
+        self.require_provider_context(&context)?;
+        ensure!(
+            context.selected.as_ref().is_none_or(|p| p.id == edit.id),
+            "不可更改已有服务商 ID；请选择新建"
+        );
+        let changes_route = context.selected.as_ref().is_some_and(|p| {
+            p.url != edit.url
+                || p.api != edit.api
+                || p.discovery != edit.discovery
+                || edit.auth != Auth::Retain
+        });
+        if context.selected.is_none() {
+            ensure!(
+                self.settings_panel
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|i| i.providers.iter().all(|p| p.id != edit.id)),
+                "该服务商已存在，请选择编辑"
+            );
+        }
+        self.settings_panel.confirm_provider = None;
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.provider_save_pending = Some(ProviderSaveReview {
+            context,
+            edit,
+            changes_route,
+        });
+        Ok(())
+    }
+    fn apply_provider(&mut self) -> Result<()> {
+        ensure!(
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型测试结束；历史必须可保存"
+        );
+        let pending = self
+            .settings_panel
+            .provider_save_pending
+            .as_ref()
+            .context("请先审核保存内容")?;
+        self.require_provider_context(&pending.context)?;
+        let impact = self.provider_impact(&pending.edit.id);
+        if pending.context.selected.is_some() {
+            ensure!(
+                impact.blockers(pending.changes_route).is_empty(),
+                "服务商使用状态已改变，请取消并重新审核"
+            );
+        } else {
+            ensure!(
+                !impact.terminal_or_account,
+                "请先结束 OMP 配置终端或账号操作"
+            );
+        }
+        if pending.changes_route {
+            self.require_durable_provider_dependencies()?;
+        }
+        let pending = self.settings_panel.provider_save_pending.take().unwrap();
+        let guard = pending.context.guard();
+        let id = pending.edit.id.clone();
         self.settings_panel.probe_result = None;
         self.settings_panel.probe_pending = None;
-        self.settings_work(
-            "服务商配置已保存；新会话使用最新 OMP 配置。编辑已保存模型时请重新选择该行以获取最新版本",
-            move |agent, _| native::save_provider(agent, edit),
+        self.provider_write(
+            id,
+            "服务商配置已保存；新会话使用最新 OMP 配置。编辑后请重新选择该行获取最新版本",
+            move |agent, _| native::save_provider(agent, pending.edit, &guard),
+        )
+    }
+    fn review_provider_delete(&mut self, row: &ProviderRow) -> Result<()> {
+        ensure!(
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型测试结束；历史必须可保存"
+        );
+        let context = self.provider_context(Some(row))?;
+        self.settings_panel.provider_save_pending = None;
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.confirm_provider = Some(context);
+        Ok(())
+    }
+    fn remove_configured_provider(&mut self) -> Result<()> {
+        ensure!(
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型测试结束；历史必须可保存"
+        );
+        let review = self
+            .settings_panel
+            .confirm_provider
+            .as_ref()
+            .context("请先审核删除的服务商")?;
+        self.require_provider_context(review)?;
+        let row = review.selected.as_ref().context("服务商审核不完整")?;
+        ensure!(
+            self.provider_impact(&row.id).blockers(true).is_empty(),
+            "服务商仍被使用，请取消并重新审核"
+        );
+        let id = row.id.clone();
+        let guard = review.guard();
+        self.require_durable_provider_dependencies()?;
+        self.settings_panel.confirm_provider = None;
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
+        if self.settings_panel.editing_provider.as_deref() == Some(id.as_str()) {
+            self.settings_panel.editing_provider = None;
+            self.settings_panel.editing_provider_context = None;
+            self.settings_panel.editing_model = None;
+        }
+        self.provider_write(
+            id.clone(),
+            "已删除所审查服务商的完整定义；未注销独立账号，其它配置、历史及收藏保留",
+            move |agent, _| native::delete_provider(agent, &id, &guard),
         )
     }
     fn remove_configured_model(&mut self) -> Result<()> {
@@ -813,6 +1176,7 @@ impl Studio {
                 .is_some_and(|m| m.id == selected.id)
         {
             self.settings_panel.editing_provider = None;
+            self.settings_panel.editing_provider_context = None;
             self.settings_panel.editing_model = None;
         }
         self.settings_work(
@@ -1411,6 +1775,10 @@ impl Studio {
     }
     fn start_model_test(&mut self) -> Result<()> {
         ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
+        ensure!(
             self.settings_panel.active_probe.is_none(),
             "请等待当前测试完成"
         );
@@ -1522,6 +1890,10 @@ impl Studio {
         Ok(())
     }
     fn login_operation_ready(&self) -> Result<()> {
+        ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
         ensure!(
             !self.settings_panel.account_busy
                 && self.settings_panel.auth_login_wait.is_none()
@@ -2395,15 +2767,7 @@ impl Studio {
                             cx,
                             format!("default-{key}"),
                             if current { "默认" } else { "设为默认" },
-                            move |s, w, cx| {
-                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
-                                s.store.model = set_key.clone();
-                                s.set("model", set_key.clone(), w, cx);
-                                s.info("已设置新会话默认模型；当前会话模型不变，连接能力仍需验证");
-                                s.dirty = true;
-                                s.save();
-                                Ok(())
-                            },
+                            move |s, w, cx| s.set_default_provider_model(&set_key, w, cx),
                         )),
                 );
                 if detail_open {
@@ -2518,13 +2882,59 @@ impl Studio {
                 .child(choice(cx,"provider-reasoning","推理能力",state.reasoning,|s,_,_|{s.settings_panel.reasoning = !s.settings_panel.reasoning;Ok(())}))
                 .child(choice(cx,"provider-images","图片输入",state.images,|s,_,_|{s.settings_panel.images = !s.settings_panel.images;Ok(())}))
                 .child(choice(cx,"provider-discovery","自动发现",state.discovery,|s,_,_|{s.settings_panel.discovery = !s.settings_panel.discovery;Ok(())})))
-            .child(primary_btn(cx,"保存服务商 / 模型",I::Check,|s,_,cx|s.apply_provider(cx)));
+            .child(primary_btn(cx,"审核保存服务商 / 模型",I::Check,|s,_,cx|s.review_provider_save(cx)));
+        if let Some(pending) = &state.provider_save_pending {
+            let impact = self.provider_impact(&pending.edit.id);
+            let mut blockers = if pending.context.selected.is_some() {
+                impact.blockers(pending.changes_route)
+            } else if impact.terminal_or_account {
+                vec!["请先结束 OMP 配置终端或账号操作。".into()]
+            } else {
+                Vec::new()
+            };
+            if self.require_provider_context(&pending.context).is_err() {
+                blockers.push("配置、项目或 Runtime 已改变，请取消并刷新后重新审核。".into());
+            }
+            if state.active_probe.is_some() || !self.save_enabled {
+                blockers.push("当前模型测试尚未结束或工作台设置只读。".into());
+            }
+            form = card()
+                .child(title("确认保存所审核的服务商配置"))
+                .child(text(format!("服务商：{} · {}", pending.edit.id, if pending.context.selected.is_some() {"编辑已有"} else {"新增"})))
+                .child(hint(format!("手动模型：{} · 接口类型：{}", if pending.edit.model.is_empty() {"未新增模型"} else {"填写了模型定义"}, pending.edit.api)))
+                .child(hint(impact.summary()))
+                .child(hint("仅保存原生模型配置。其他服务商、历史与账号凭据不被修改或迁移；不连接模型，不执行凭据命令。"))
+                .when(pending.changes_route, |d|d.child(hint("地址、接口、认证方式或发现设置有改动。请确认表单中的目标可信；新连接将按修改后的路由使用原生认证。")))
+                .child(hint("认证字段值不会在此显示。若表单需修改，请取消并重新审核。"));
+            for blocker in &blockers {
+                form = form.child(text(blocker.clone()).text_color(rgb(RED)));
+            }
+            form = form.child(
+                settings_row()
+                    .child(action(cx, "provider-save-cancel", "取消", |s, _, _| {
+                        s.settings_panel.provider_save_pending = None;
+                        Ok(())
+                    }))
+                    .when(blockers.is_empty(), |d| {
+                        d.child(action(
+                            cx,
+                            "provider-save-confirm",
+                            "确认仅保存配置",
+                            |s, _, _| s.apply_provider(),
+                        ))
+                    }),
+            );
+        }
         let mut providers = card().child(title("已写入的原生服务商"));
         if let Some(inv) = inv {
             for p in &inv.providers {
                 let p_copy = p.clone();
-                let pid = p.id.clone();
-                let confirm = state.confirm_provider.as_deref() == Some(p.id.as_str());
+                let delete_row = p.clone();
+                let confirm = state
+                    .confirm_provider
+                    .as_ref()
+                    .and_then(|c| c.selected.as_ref())
+                    .is_some_and(|row| row.id == p.id);
                 providers = providers.child(
                     settings_row()
                         .child(
@@ -2532,41 +2942,72 @@ impl Studio {
                                 .flex_1()
                                 .min_w(px(185.))
                                 .child(text(&p.id))
-                                .child(hint(format!("{} · {} 个手动模型", p.api, p.models.len()))),
+                                .child(hint(format!("{} · {}", p.api, p.model_count_label()))),
                         )
                         .child(action(
                             cx,
                             format!("edit-provider-{}", p.id),
                             "编辑 / 添加模型",
-                            move |s, w, cx| {
-                                s.edit_provider(&p_copy, None, w, cx);
-                                Ok(())
-                            },
+                            move |s, w, cx| s.edit_provider(&p_copy, None, w, cx),
                         ))
                         .child(action(
                             cx,
                             format!("delete-provider-{}", p.id),
                             if confirm {
-                                "确认删除服务商"
+                                "正在审核"
                             } else {
-                                "删除"
+                                "审核删除"
                             },
-                            move |s, _, _| {
-                                if s.settings_panel.confirm_provider.as_deref()
-                                    != Some(pid.as_str())
-                                {
-                                    s.settings_panel.confirm_provider = Some(pid.clone());
-                                    return Ok(());
-                                }
-                                let id = pid.clone();
-                                s.settings_panel.confirm_provider = None;
-                                s.settings_work(
-                                    "已删除服务商的原生配置，未删除账号凭据",
-                                    move |a, _| native::delete_provider(a, &id),
-                                )
-                            },
+                            move |s, _, _| s.review_provider_delete(&delete_row),
                         )),
                 );
+                if confirm {
+                    if let Some(review) = state.confirm_provider.as_ref() {
+                        if let Some(selected) = review.selected.as_ref() {
+                            let impact = self.provider_impact(&selected.id);
+                            let mut blockers = impact.blockers(true);
+                            if self.require_provider_context(review).is_err() {
+                                blockers.push(
+                                    "配置、项目或 Runtime 已改变，请取消并刷新后重新审核。".into(),
+                                );
+                            }
+                            if state.active_probe.is_some() || !self.save_enabled {
+                                blockers.push("当前模型测试尚未结束或工作台设置只读。".into());
+                            }
+                            let mut review_card = card()
+                                .child(title("确认仅删除此服务商的原生定义？"))
+                                .child(text(format!("{} · {}",selected.id,selected.model_count_label())))
+                                .child(hint(impact.summary()))
+                                .child(hint("删除此服务商的完整定义、其手动模型及定义内的认证字段。不会注销独立 OMP 账号，也不会删除其它服务商的凭据、历史或收藏。原生内置或覆盖模型仍可能存在；历史会话再次使用前请重新选择可用模型。"));
+                            for blocker in &blockers {
+                                review_card =
+                                    review_card.child(text(blocker.clone()).text_color(rgb(RED)));
+                            }
+                            providers = providers.child(
+                                review_card.child(
+                                    settings_row()
+                                        .child(action(
+                                            cx,
+                                            "provider-delete-cancel",
+                                            "取消",
+                                            |s, _, _| {
+                                                s.settings_panel.confirm_provider = None;
+                                                Ok(())
+                                            },
+                                        ))
+                                        .when(blockers.is_empty(), |d| {
+                                            d.child(action(
+                                                cx,
+                                                "provider-delete-confirm",
+                                                "确认仅删除服务商",
+                                                |s, _, _| s.remove_configured_provider(),
+                                            ))
+                                        }),
+                                ),
+                            );
+                        }
+                    }
+                }
                 for (index, m) in p.models.iter().enumerate() {
                     let p_copy = p.clone();
                     let delete_provider = p.id.clone();
@@ -2584,10 +3025,7 @@ impl Studio {
                                 cx,
                                 format!("edit-model-{}/{}", p.id, m.id),
                                 "编辑模型",
-                                move |s, w, cx| {
-                                    s.edit_provider(&p_copy, Some(index), w, cx);
-                                    Ok(())
-                                },
+                                move |s, w, cx| s.edit_provider(&p_copy, Some(index), w, cx),
                             ))
                             .child(action(
                                 cx,
@@ -2595,6 +3033,7 @@ impl Studio {
                                 "删除模型",
                                 move |s, _, _| {
                                     s.settings_panel.confirm_provider = None;
+                                    s.settings_panel.provider_save_pending = None;
                                     s.settings_panel.confirm_model =
                                         Some((delete_provider.clone(), delete_model.clone()));
                                     Ok(())
@@ -4500,3 +4939,49 @@ mod settings_layout_tests {
         assert!(!Section::About.needs_inventory());
     }
 }
+
+#[cfg(test)]
+mod provider_lifecycle_tests {
+    use super::{Panel, ProviderImpact, provider_key_known, provider_key_matches};
+    #[test]
+    fn exact_provider_prefix_and_dependency_policy() {
+        assert!(provider_key_matches("my-local", "my-local/model"));
+        assert!(provider_key_matches("my-local", "my-local/vendor/model"));
+        assert!(!provider_key_matches("my-local", "my-local-other/model"));
+        assert!(!provider_key_matches("my-local", "my-local"));
+        assert!(!provider_key_matches("my-local", "my-local/"));
+        assert!(!provider_key_known("/model"));
+        assert!(!provider_key_known("my-local/"));
+        assert!(provider_key_known("my-local/vendor/model"));
+        let mut impact = ProviderImpact {
+            default: true,
+            scheduled: 2,
+            histories: 8,
+            favorites: 3,
+            ..Default::default()
+        };
+        assert_eq!(impact.blockers(true).len(), 2);
+        assert!(
+            impact.blockers(false).is_empty(),
+            "metadata editing must preserve default and scheduled identity without reroute"
+        );
+        impact.active = 1;
+        impact.unknown = 1;
+        impact.terminal_or_account = true;
+        assert_eq!(impact.blockers(false).len(), 3);
+        assert_eq!(impact.blockers(true).len(), 5);
+    }
+    #[test]
+    fn local_provider_write_latch_blocks_other_entry_points_until_cleared() {
+        let mut panel = Panel::default();
+        assert!(!panel.provider_write_active());
+        panel.provider_write = Some("synthetic".into());
+        assert!(panel.provider_write_active());
+        panel.provider_write = None;
+        assert!(!panel.provider_write_active());
+    }
+}
+
+#[cfg(test)]
+#[path = "provider_native_tests.rs"]
+mod provider_native_tests;
