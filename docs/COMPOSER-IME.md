@@ -1,0 +1,19 @@
+# 输入法、发送快捷键与独立会话窗口
+
+## 输入边界
+
+- 主窗口和独立对话窗口共享 GPUI 实际输入框与键绑定。普通 Enter / Ctrl+Enter / Cmd+Enter 发送，Shift+Enter 通过 GPUI 原有多行 Enter 插入换行，Tab 仅在可用补全时补全。
+- GPUI 0.2.2 的 Windows 平台键盘处理会在输入处理器存在 marked text 时阻止正常 KeyDown action dispatch。应用再检查输入框实际 marked range；在 Windows 的活动、聚焦输入框，额外通过当前 UI 线程的 IMM32 上下文查询未提交的 composition string **长度**（不读取文字、不存储、不上传）。仅打开中文输入法而没有预编辑内容不会阻止正常发送。
+- 主窗口所有提交入口（直接键盘动作、InputEvent 的辅助 Enter、发送按钮）最终经过同一个发送检查；独立窗口也一样。输入法组合阶段禁止发送、补全和 Shift+Enter 替换 marked text。组合提交后，普通键盘和换行恢复工作。
+- 同一会话 UUID 只允许一个独立对话窗口。再次打开时激活已存在的窗口，不创建第二份同时编辑同一个独立草稿的视图；关闭后的非拥有窗口句柄在再次打开时清理，从持久化独立草稿初始化新窗口。不同会话仍可各自打开多个独立对话窗口。主窗口草稿和独立窗口草稿仍分离。
+
+## 可复现实验
+
+运行：
+```sh
+cargo run --locked --example composer_ime_probe
+```
+
+实验程序不是发布的应用入口，也不连接 OMP、账户、模型或项目。它打开两个真实 GPUI 窗口，使用与正式应用相同的键绑定与组合检查，为 InputState 通过 EntityInputHandler 合成 marked text `未提交🙂`（含 UTF-16 代理对）。验证 Enter、Ctrl+Enter、Shift+Enter、Tab 在组合中不发送、不补全、不清除或修改 marked 内容；用 GPUI 提交 `中文🙂` 后，测试普通换行、补全和发送次数。Windows 另外对当前测试进程独有的真实原生窗口 HWND 投递合成 WM_KEYDOWN / VK_RETURN，检查标记文本不被发送或修改；不向其他窗口投递。
+
+此实验是**输入框/Win32 合成输入边界测试**，不代表实物键盘、微软拼音、第三方中文 IME、真实候选窗、系统输入法版本或不同 Windows DPI 的真机验收。没有用户配置和凭据。

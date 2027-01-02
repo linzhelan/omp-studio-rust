@@ -1,0 +1,48 @@
+name: Windows composer native boundary probe
+on:
+  push:
+    branches: [phase8-composer-input]
+    paths:
+      - "src/main.rs"
+      - "src/chat.rs"
+      - "src/popout.rs"
+      - "src/composer_keys.rs"
+      - "examples/composer_ime_probe.rs"
+      - ".github/workflows/windows-composer-probe.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-composer-probe-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  desktop-input:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - run: cargo +stable check --all-targets --locked
+      - run: cargo +stable build --locked --example composer_ime_probe
+      - name: Real GPUI synthetic composers and Win32 VK_RETURN boundary
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/debug/examples/composer_ime_probe.exe).Path
+          $process = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput composer-probe.out -RedirectStandardError composer-probe.err
+          if (-not $process.WaitForExit(45000)) {
+            $process.Kill()
+            throw 'Synthetic composer probe timed out'
+          }
+          Get-Content composer-probe.out
+          Get-Content composer-probe.err
+          if ($process.ExitCode -ne 0) { throw "Composer probe exited $($process.ExitCode)" }

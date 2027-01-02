@@ -23,17 +23,35 @@ pub fn open(i: usize, cx: &mut C) -> Result<()> {
     Ok(())
 }
 fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
-    let initial = studio
-        .read(cx)
-        .store
-        .sessions
-        .get(i)
-        .filter(|s| !s.deleted && !s.archived)
-        .context("会话已关闭")?
-        .popout_draft
-        .clone();
+    let (id, initial) = {
+        let s = studio.read(cx);
+        let session = s
+            .store
+            .sessions
+            .get(i)
+            .filter(|s| !s.deleted && !s.archived)
+            .context("会话已关闭")?;
+        (session.id.clone(), session.popout_draft.clone())
+    };
+    // These IDs are non-owning window handles, not view entities. Prune any
+    // closed windows before reusing one, so a reopened session gets a fresh
+    // composer initialized from its persisted independent draft.
+    let live = cx.windows();
+    let existing = studio.update(cx, |s, _| {
+        s.popout_windows.retain(|_, handle| live.contains(handle));
+        s.popout_windows.get(&id).copied()
+    });
+    if let Some(existing) = existing {
+        if existing.update(cx, |_, w, _| w.activate_window()).is_ok() {
+            return Ok(());
+        }
+        studio.update(cx, |s, _| {
+            s.popout_windows.remove(&id);
+        });
+    }
+    let owner = studio.clone();
     let bounds = Bounds::centered(None, size(px(640.), px(740.)), cx);
-    cx.open_window(
+    let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -103,6 +121,9 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
             cx.new(|cx| Root::new(panel, w, cx))
         },
     )?;
+    owner.update(cx, |s, _| {
+        s.popout_windows.insert(id, handle.into());
+    });
     Ok(())
 }
 impl Popout {
@@ -772,7 +793,13 @@ impl Render for Popout {
                             p.send(w, cx);
                         }
                     }))
+                    .on_action(cx.listener(|p, _: &ComposerNewline, w, cx| {
+                        composer_keys::newline(&p.input, w, cx);
+                    }))
                     .on_action(cx.listener(|p, _: &CompleteComposer, w, cx| {
+                        if composer_is_composing(&p.input, w, cx) {
+                            return;
+                        }
                         match p.first_completion(w, cx) {
                             Ok(true) => cx.notify(),
                             Ok(false) => cx.propagate(),

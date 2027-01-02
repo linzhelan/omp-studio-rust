@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod background_notices;
 mod chat;
+mod composer_keys;
 mod data;
 mod editor_find;
 mod entry_fork;
@@ -20,6 +21,9 @@ mod update_watch;
 mod workspace;
 
 use anyhow::{Context as _, Result, ensure};
+use composer_keys::{
+    CompleteComposer, ComposerNewline, SendPrompt, is_composing as composer_is_composing,
+};
 use data::{Document, FileWatch, Store, home, name};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -39,26 +43,7 @@ use std::{
 use ui::*;
 use workspace::{Repo, Terminal};
 
-gpui::actions!(
-    studio,
-    [
-        SendPrompt,
-        CompleteComposer,
-        FindEditor,
-        FindNext,
-        FindPrevious,
-        CloseFind
-    ]
-);
-
-/// Leave an active IME composition untouched. The platform may consume Enter
-/// before it reaches GPUI while the candidate window is open; this is an
-/// additional guard for the marked-text path.
-fn composer_is_composing(input: &Field, w: &mut Window, cx: &mut App) -> bool {
-    input.update(cx, |state, cx| {
-        gpui::EntityInputHandler::marked_text_range(state, w, cx).is_some()
-    })
-}
+gpui::actions!(studio, [FindEditor, FindNext, FindPrevious, CloseFind]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -112,6 +97,7 @@ struct Studio {
     project: PathBuf,
     session: Option<usize>,
     agents: HashMap<usize, Agent>,
+    popout_windows: HashMap<String, AnyWindowHandle>,
     background_notices: background_notices::Notices,
     fields: HashMap<String, Field>,
     status: String,
@@ -257,6 +243,7 @@ impl Studio {
             error: !save_enabled,
             session,
             agents: HashMap::new(),
+            popout_windows: HashMap::new(),
             background_notices: background_notices::Notices::default(),
             fields: HashMap::new(),
             collapsed,
@@ -1662,16 +1649,8 @@ fn main() {
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFindQuery > Input")),
             KeyBinding::new("shift-f3", FindPrevious, Some("StudioFileEditor")),
             KeyBinding::new("escape", CloseFind, Some("StudioFindQuery > Input")),
-            KeyBinding::new("tab", CompleteComposer, Some("StudioPrompt > Input")),
-            KeyBinding::new("enter", SendPrompt, Some("StudioPrompt > Input")),
-            KeyBinding::new("ctrl-enter", SendPrompt, Some("StudioPrompt > Input")),
-            KeyBinding::new("cmd-enter", SendPrompt, Some("StudioPrompt > Input")),
-            KeyBinding::new(
-                "shift-enter",
-                gpui_component::input::Enter { secondary: false },
-                Some("StudioPrompt > Input"),
-            ),
         ]);
+        composer_keys::bind(cx);
         Theme::change(ThemeMode::Light, None, cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(770.)), cx);
         cx.open_window(
