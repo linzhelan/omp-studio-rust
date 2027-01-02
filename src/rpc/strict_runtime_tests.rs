@@ -1175,3 +1175,93 @@ fn strict_prompt_receipt_and_decided_call_cannot_be_replayed() {
         assert!(!project.join("out.txt").exists());
     }
 }
+
+#[test]
+fn actual_masked_key_must_not_appear_in_public_route() {
+    let key = b"secret-fixture-key";
+    for route in [
+        Selection::new(
+            "secret-fixture-key",
+            "test",
+            "https://example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "prefix-secret-fixture-key",
+            "https://example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "test",
+            "https://example.invalid/v1/secret-fixture-key",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "test",
+            "https://SECRET-FIXTURE-KEY.example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+    ] {
+        assert!(public_route_contains_secret(&route, key));
+    }
+    let combined = Selection::new(
+        "provider-secret",
+        "fixture-key",
+        "https://example.invalid/v1",
+        131072,
+        1024,
+    )
+    .unwrap();
+    assert!(public_route_contains_secret(
+        &combined,
+        b"secret/fixture-key"
+    ));
+    assert!(!public_route_contains_secret(&fixture_selection(), key));
+    assert!(!Failure::RouteContainsSecret.label().contains("secret-fixture-key"));
+}
+#[cfg(unix)]
+#[test]
+#[ignore = "synthetic local profile subprocess only; no real key/vault"]
+fn masked_key_in_existing_public_route_refused_before_subprocess_and_no_rewrite() {
+    let (_tmp, studio, project, pin) = fixture_for_protocol(VaultProtocol::DedicatedV2);
+    let key = "synthetic-fixture-KEY-not-real";
+    let route = Selection::new(
+        "studio",
+        "test",
+        &format!("https://example.invalid/v1/{key}"),
+        131072,
+        1024,
+    )
+    .unwrap();
+    let profile = Manager::at(&studio, pin)
+        .unwrap()
+        .plan_fresh(&project, route)
+        .unwrap()
+        .confirm_bootstrap()
+        .unwrap();
+    let agent = profile.layout.agent.clone();
+    let original = fs::read(agent.join("models.yml")).unwrap();
+    let mut entry = profile.review_import().unwrap().confirm();
+    assert!(entry.push(key));
+    // If the host accidentally spawned a fresh status subprocess first,
+    // the synthetic vault loss would give Capability instead of RouteContainsSecret.
+    fs::write(agent.join("fixture-scenario"), "vault-loss").unwrap();
+    assert!(matches!(entry.submit(), Err(Failure::RouteContainsSecret)));
+    assert!(
+        !fs::read_to_string(agent.join("agent.db"))
+            .unwrap()
+            .contains("imported")
+    );
+    assert_eq!(fs::read(agent.join("models.yml")).unwrap(), original);
+}

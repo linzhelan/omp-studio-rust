@@ -44,6 +44,7 @@ pub(crate) enum Failure {
     Identity,
     Profile,
     Input,
+    RouteContainsSecret,
     Capability,
     Refused,
     Launch,
@@ -57,6 +58,9 @@ impl Failure {
             Self::Identity => "严格运行时文件身份或固定指纹不一致；未使用其他运行时。",
             Self::Profile => "专用配置目录、项目或身份未通过核验；没有迁移或回退。",
             Self::Input => "输入不符合严格字面密钥或模型标识限制。",
+            Self::RouteContainsSecret => {
+                "拒绝导入：密钥与已审查的公开模型、服务商或地址重合。请清除误填字段并重新创建专用配置；未发送密钥，也未删除原配置。如果密钥已经暴露，请考虑轮换。"
+            }
             Self::Capability => "严格能力或已存在的 OS vault 未核验；未发送密钥或提示。",
             Self::Refused => "严格运行时拒绝请求；不会自动重试或回退。",
             Self::Launch => "无法安全启动或约束严格运行时。",
@@ -697,6 +701,46 @@ impl Selection {
         }
         Ok(())
     }
+}
+/// Defense in depth: detect the typed key if it already appears in an
+/// explicitly reviewed public route. No copy/format/log of the secret.
+/// URL normalization lowercases host names; compare ASCII case-insensitively
+/// as well to catch accidental key text in the normalized public endpoint.
+/// Unknown future keys cannot be recognized before they are entered.
+fn public_route_contains_secret(selection: &Selection, key: &[u8]) -> bool {
+    if key.len() < 8 {
+        return false;
+    }
+    for value in [&selection.provider, &selection.model, &selection.endpoint] {
+        if value
+            .as_bytes()
+            .windows(key.len())
+            .any(|window| window.eq_ignore_ascii_case(key))
+        {
+            return true;
+        }
+    }
+    // modelRoles.default serializes provider/model. Check the virtual wire
+    // string too without allocating another copy of possibly mistaken text.
+    let provider = selection.provider.as_bytes();
+    let model = selection.model.as_bytes();
+    let total = provider.len() + 1 + model.len();
+    if key.len() > total {
+        return false;
+    }
+    (0..=total - key.len()).any(|start| {
+        key.iter().enumerate().all(|(offset, want)| {
+            let i = start + offset;
+            let actual = if i < provider.len() {
+                provider[i]
+            } else if i == provider.len() {
+                b'/'
+            } else {
+                model[i - provider.len() - 1]
+            };
+            actual.eq_ignore_ascii_case(want)
+        })
+    })
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1487,6 +1531,10 @@ impl ImportEntry {
     /// Single-use; failure never retries. Preflight immediately before the
     /// secret enters a pipe; no key in argv, env, state, manifest or errors.
     pub(crate) fn submit(mut self) -> Result<Profile> {
+        if public_route_contains_secret(&self.profile.manifest.selection, &self.key[..self.len]) {
+            self.clear();
+            return Err(Failure::RouteContainsSecret);
+        }
         self.profile.verify_status()?;
         let key = std::str::from_utf8(&self.key[..self.len]).map_err(|_| Failure::Input)?;
         let document = KeyDocument::encode(&self.profile.manifest.selection.provider, key)?;
