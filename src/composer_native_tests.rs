@@ -74,6 +74,10 @@ fn native_studio_submit_marked_input_probe() {
             *copy.borrow_mut()=Some(studio.clone());
             cx.new(|cx|Root::new(studio,w,cx))
         }).unwrap();
+        // Use the untyped non-owning handle. Typed Root::update leases the
+        // root view and Linux synchronous key dispatch can redraw it while
+        // leased, which is a test-harness re-entrancy panic.
+        let handle:AnyWindowHandle=handle.into();
         let studio=slot.borrow_mut().take().unwrap();
         cx.activate(true);
         cx.spawn(async move|cx|{
