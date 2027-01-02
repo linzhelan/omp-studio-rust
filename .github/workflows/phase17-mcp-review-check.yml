@@ -1,0 +1,113 @@
+name: MCP review Windows/Linux cargo gates (no release)
+on:
+  push:
+    branches: [phase17-mcp-review-check]
+    paths: [".github/workflows/phase17-mcp-review-check.yml", "src/**", "Cargo.toml", "Cargo.lock"]
+permissions:
+  contents: read
+concurrency:
+  group: phase17-mcp-review-cargo-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase17-mcp-review-check'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Formatting
+        run: cargo +stable fmt
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Clippy
+        run: cargo +stable clippy --all-targets --locked
+      - name: Run unit and integration tests
+        run: cargo +stable test --locked
+      - name: Actual isolated Windows native MCP review handlers
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ("mcp-review-native-"+[Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_MCP_REVIEW_TEST_ROOT=$root
+          $env:OMP_STUDIO_HOME=Join-Path $root 'studio'
+          $env:PI_CODING_AGENT_DIR=Join-Path $root 'agent'
+          $env:OMP_CODING_AGENT_DIR=$env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked settings::mcp_review_native_tests::actual_native_mcp_review_stale_guards -- --ignored --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build release
+        run: cargo +stable build --release --locked
+  linux:
+    if: github.ref == 'refs/heads/phase17-mcp-review-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            iproute2 util-linux xvfb xauth mesa-vulkan-drivers
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Formatting patch
+        run: |
+          cargo +stable fmt
+          git diff --binary > "$RUNNER_TEMP/mcp-review-rustfmt.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-review-rustfmt
+          path: ${{ runner.temp }}/mcp-review-rustfmt.patch
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Clippy
+        run: cargo +stable clippy --all-targets --locked
+      - name: Run unit and integration tests
+        run: cargo +stable test --locked
+      - name: Actual isolated Linux native MCP review handlers
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/mcp-review-native-XXXXXXXX")"
+          export OMP_STUDIO_MCP_REVIEW_TEST_ROOT="$root"
+          export OMP_STUDIO_HOME="$root/studio"
+          export PI_CODING_AGENT_DIR="$root/agent"
+          export OMP_CODING_AGENT_DIR="$root/agent"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          fi
+          test -f "$VK_ICD_FILENAMES"
+          xvfb-run -a -s '-screen 0 1440x1000x24' cargo +stable test --locked settings::mcp_review_native_tests::actual_native_mcp_review_stale_guards -- --ignored --exact --nocapture --test-threads=1
+      - name: Build release
+        run: cargo +stable build --release --locked
