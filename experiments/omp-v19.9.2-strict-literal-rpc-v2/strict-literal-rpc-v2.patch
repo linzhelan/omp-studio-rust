@@ -828,25 +828,52 @@ index e48f4c7169495ecef52c4e44167ad316623e2768..fed01203d4ce18d598657d891a726020
  			"provider",
 diff --git a/packages/ai/src/auth/studio-strict-files.ts b/packages/ai/src/auth/studio-strict-files.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..153d7537870cdebf03d2e31a11fd7f03283a6198
+index 0000000000000000000000000000000000000000..71503e7179fb1d5ce982fae82aa8feae7012582e
 --- /dev/null
 +++ b/packages/ai/src/auth/studio-strict-files.ts
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,194 @@
 +/** Narrow strict profile file helpers: no URL, database, archive, shell or
 + * document conversion. Ordinary read/write paths are untouched outside opt-in. */
 +import * as fs from "node:fs";
 +import * as path from "node:path";
 +import { createHash, randomUUID } from "node:crypto";
-+import { strictFileProject, strictPromptContainsStoredKey, verifyStrictLive, refuseStrict } from "./studio-strict-profile";
++import { strictFileProject, strictLiteralEditEnabled, strictPromptContainsStoredKey, verifyStrictLive, refuseStrict } from "./studio-strict-profile";
 +
 +import { allowedRelative, resolveStrictTarget, sameIdentity as same, sameTarget, type StrictTarget } from "./studio-strict-path";
 +const MAX = 1024*1024;
++const EDIT_FRAGMENT_MAX=2048,EDIT_REVIEW_MAX=8192;
++export type StrictLiteralEditArgs={path:string;expected_sha256:string;old_text:string;new_text:string};
++function escapedReviewJson(input:StrictLiteralEditArgs):string{
++	return JSON.stringify(input).replace(/[\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
++}
++function canonicalEdit(obj:Record<string,unknown>):StrictLiteralEditArgs{
++	return {path:obj.path as string,expected_sha256:obj.expected_sha256 as string,old_text:obj.old_text as string,new_text:obj.new_text as string};
++}
++function editArgsAllowed(obj:Record<string,unknown>):boolean{
++	if(!strictLiteralEditEnabled()||Object.keys(obj).length!==4||!["path","expected_sha256","old_text","new_text"].every(k=>Object.hasOwn(obj,k)))return false;
++	if(typeof obj.expected_sha256!=="string"||!/^[0-9a-f]{64}$/.test(obj.expected_sha256)||strictPromptContainsStoredKey(obj.expected_sha256))return false;
++	if(typeof obj.old_text!=="string"||typeof obj.new_text!=="string"||obj.old_text.length===0||obj.old_text===obj.new_text)return false;
++	for(const fragment of [obj.old_text,obj.new_text]){
++		if(Buffer.byteLength(fragment,"utf8")>EDIT_FRAGMENT_MAX||Buffer.from(fragment,"utf8").toString("utf8")!==fragment||
++			fragment.includes("\0")||strictPromptContainsStoredKey(fragment))return false;
++	}
++	return Buffer.byteLength(escapedReviewJson(canonicalEdit(obj)),"utf8")<=EDIT_REVIEW_MAX;
++}
++/** Canonical immutable snapshot used for review and digest of the exact edit only. */
++export function strictLiteralEditSnapshot(args:unknown):Readonly<StrictLiteralEditArgs>|undefined{
++	return strictFileArgsAllowed("strict_edit",args)?Object.freeze(canonicalEdit(args as Record<string,unknown>)):undefined;
++}
++export function strictLiteralEditReview(args:unknown):string|undefined{
++	const canonical=strictLiteralEditSnapshot(args);
++	return canonical?"Approve one exact literal edit (JSON, full escaped text):\n"+escapedReviewJson(canonical):undefined;
++}
 +export function strictFileArgsAllowed(name:string,args:unknown):boolean{
 +	try{
 +		if(!strictFileProject()||!args||typeof args!=="object"||Array.isArray(args))return false;
 +		const obj=args as Record<string,unknown>,keys=Object.keys(obj);
 +		if(!allowedRelative(obj.path)||strictPromptContainsStoredKey(obj.path))return false;
 +		if(name==="read")return keys.length===1&&keys[0]==="path";
++		if(name==="strict_edit")return editArgsAllowed(obj);
 +		if(name==="write")return keys.length===2&&keys.includes("path")&&keys.includes("content")&&typeof obj.content==="string"&&
 +			Buffer.byteLength(obj.content,"utf8")<=MAX&&!obj.content.includes("\0")&&!strictPromptContainsStoredKey(obj.content);
 +		return false;
@@ -855,6 +882,7 @@ index 0000000000000000000000000000000000000000..153d7537870cdebf03d2e31a11fd7f03
 +// One call, one explicit user approval. No persistent or session grants.
 +const approvals=new Map<string,{digest:string;expires:number;expected:StrictTarget}>();
 +function digest(name:string,args:unknown):string{
++	if(name==="strict_edit")return createHash("sha256").update(JSON.stringify([name,canonicalEdit(args as Record<string,unknown>)])).digest("hex");
 +	const a=args as {path:string,content?:string};
 +	return createHash("sha256").update(JSON.stringify([name,a.path,a.content??null])).digest("hex");
 +}
@@ -958,6 +986,43 @@ index 0000000000000000000000000000000000000000..153d7537870cdebf03d2e31a11fd7f03
 +		}
 +		stage=undefined;
 +		return {target,bytes:Buffer.byteLength(text,"utf8")};
++	}catch{return refuseStrict();}
++	finally{if(stage&&stageIdentity){try{if(same(stageIdentity,fs.lstatSync(stage)))fs.unlinkSync(stage);}catch{/* owned stage only */}}}
++}
++
++function exactLineStyle(value:string):"lf"|"crlf"|"none"|"mixed"{
++	const crlf=value.includes("\r\n"),rest=value.replace(/\r\n/g,"");
++	return rest.includes("\r")||(crlf&&rest.includes("\n"))?"mixed":crlf?"crlf":rest.includes("\n")?"lf":"none";
++}
++export type StrictLiteralEditResult={format:"studio-strict-literal-edit-v1";path:string;beforeSha256:string;afterSha256:string;beforeBytes:number;afterBytes:number};
++export async function strictLiteralEditFile(id:string,cwd:string,args:unknown,signal?:AbortSignal):Promise<StrictLiteralEditResult>{
++	const approved=consumeStrictFileApproval(id,"strict_edit",args);await verifyStrictLive();signal?.throwIfAborted();
++	let stage:string|undefined,stageIdentity:fs.Stats|undefined;
++	try{
++		const initial=resolveTarget(cwd,"strict_edit",args);
++		if(!initial.stat||!sameTarget(approved,initial))refuseStrict();
++		const {target,parent,stat}=initial,change=canonicalEdit(args as Record<string,unknown>);
++		const original=readPlain(target,stat);
++		if(original.sha256!==change.expected_sha256)refuseStrict();
++		const index=original.text.indexOf(change.old_text);
++		// Include overlapping duplicates, never first-match or fuzzy selection.
++		if(index<0||original.text.indexOf(change.old_text,index+1)!==-1)refuseStrict();
++		const nextText=original.text.slice(0,index)+change.new_text+original.text.slice(index+change.old_text.length);
++		const beforeStyle=exactLineStyle(original.text),afterStyle=exactLineStyle(nextText);
++		if(nextText===original.text||Buffer.byteLength(nextText,"utf8")>MAX||Buffer.from(nextText,"utf8").toString("utf8")!==nextText||
++			nextText.includes("\0")||strictPromptContainsStoredKey(nextText)||original.text.startsWith("\uFEFF")!==nextText.startsWith("\uFEFF")||
++			beforeStyle==="mixed"||afterStyle!==beforeStyle)refuseStrict();
++		const afterSha256=createHash("sha256").update(nextText,"utf8").digest("hex");
++		stage=path.join(parent,".omp-strict-stage-"+randomUUID());
++		const fd=fs.openSync(stage,"wx",stat.mode&0o777);
++		try{stageIdentity=fs.fstatSync(fd);fs.writeFileSync(fd,nextText,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
++		signal?.throwIfAborted();
++		const current=resolveTarget(cwd,"strict_edit",args);
++		if(!current.stat||!sameTarget(initial,current)||!stageIdentity||!same(stageIdentity,fs.lstatSync(stage))||
++			readPlain(stage,stageIdentity).sha256!==afterSha256||readPlain(current.target,current.stat).sha256!==original.sha256)refuseStrict();
++		// Existing file only; same-directory atomic publication, not an OS hostile-race sandbox.
++		fs.renameSync(stage,target);stage=undefined;
++		return {format:"studio-strict-literal-edit-v1",path:change.path,beforeSha256:original.sha256,afterSha256,beforeBytes:Buffer.byteLength(original.text,"utf8"),afterBytes:Buffer.byteLength(nextText,"utf8")};
 +	}catch{return refuseStrict();}
 +	finally{if(stage&&stageIdentity){try{if(same(stageIdentity,fs.lstatSync(stage)))fs.unlinkSync(stage);}catch{/* owned stage only */}}}
 +}
@@ -1116,10 +1181,10 @@ index 0000000000000000000000000000000000000000..71bf871bc5b2dceac925925f77874634
 +}
 diff --git a/packages/ai/src/auth/studio-strict-profile.ts b/packages/ai/src/auth/studio-strict-profile.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f9928e8ebad
+index 0000000000000000000000000000000000000000..6342620f9e1a9a648addbd37e9456b1186626169
 --- /dev/null
 +++ b/packages/ai/src/auth/studio-strict-profile.ts
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,548 @@
 +/**
 + * Experimental explicit Studio strict v2 profile (dedicated OS vault only).
 + * No global master mutation. Scope is process-local and must be activated
@@ -1138,7 +1203,7 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +const message = "Strict Studio profile refused; no plaintext fallback, migration or recovery permitted.";
 +type Mark = { id: string; data: string; salt: string };
 +type Identity = { dev: number; ino: number; birthtimeMs: number };
-+type Scope = { id: string; file: string; identity: Identity; cipher: CredentialCipher; provider?: string; modelId?: string; sessionId?:string; toolProject?:string;toolProjectIdentity?:Identity; baseUrl?:string; completionUrl?:string; modelName?:string };
++type Scope = { id: string; file: string; identity: Identity; cipher: CredentialCipher; provider?: string; modelId?: string; sessionId?:string; toolProject?:string;toolProjectIdentity?:Identity; literalEdit?:true; baseUrl?:string; completionUrl?:string; modelName?:string };
 +let scope: Scope | undefined;
 +let revoked = false;
 +type StrictFetch=(input:string|URL|Request,init?:RequestInit)=>Promise<Response>;
@@ -1293,7 +1358,7 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +}
 +
 +/** Experimental no-tools launch allowlist; arbitrary command flags are unsupported. */
-+export function assertStrictLaunchArgs(argv: readonly string[]): {provider:string;modelId:string;sessionId?:string;toolMode?:true} | undefined {
++export function assertStrictLaunchArgs(argv: readonly string[]): {provider:string;modelId:string;sessionId?:string;toolMode?:true;literalEdit?:true} | undefined {
 +	if (argv.length === 4 && argv[0] === "auth" && argv[1] === "import" && argv[2] === "--require-encryption" && argv[3] === "-") return;
 +	const mandatory = ["--no-extensions","--no-tools","--no-skills","--no-rules","--no-lsp"];
 +	const rpcMandatory = ["--no-ui","--untrusted-project","--no-context-files"];
@@ -1302,6 +1367,7 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +	let modelId: string | undefined;
 +	let sessionId: string | undefined;
 +	let mode: string | undefined;
++	let literalEdit=false;
 +	for (let i=0;i<argv.length;i++) {
 +		const arg=argv[i];
 +		if (mandatory.includes(arg) || rpcMandatory.includes(arg) || arg === "--no-title") {
@@ -1318,8 +1384,8 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +			if (seen.has(arg) || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(argv[++i]??"")) refuseStrict();
 +			sessionId=argv[i];
 +			seen.add(arg);
-+		 } else if (arg === "--tools" && argv[i+1] === "read,write" && !seen.has(arg)) {
-+			seen.add(arg); i++;
++		 } else if (arg === "--tools" && ["read,write","read,write,strict_edit"].includes(argv[i+1]??"") && !seen.has(arg)) {
++			literalEdit=argv[i+1]==="read,write,strict_edit";seen.add(arg); i++;
 +		} else if (arg === "--approval-mode" && argv[i+1] === "always-ask" && !seen.has(arg)) {
 +			seen.add(arg); i++;
 +		} else if (arg === "--thinking" && argv[i+1] === "off" && !seen.has(arg)) {
@@ -1333,7 +1399,7 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +		if(seen.has("--no-ui") || !seen.has("--untrusted-project") || !seen.has("--no-context-files") ||
 +			!seen.has("--session-id") || !seen.has("--thinking") || !seen.has("--no-title") ||
 +			!seen.has("--tools") || !seen.has("--approval-mode")) refuseStrict();
-+		return {provider,modelId,sessionId,toolMode:true};
++		return {provider,modelId,sessionId,toolMode:true,...(literalEdit?{literalEdit:true as const}:{})};
 +	}
 +	if (seen.has("--tools") || seen.has("--approval-mode")) refuseStrict();
 +	return {provider,modelId,sessionId};
@@ -1504,7 +1570,7 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 + const route=strictModelsConfig(agentDir);
 + return !!route&&containsLiteral([route.provider,route.modelId,route.modelName,route.baseUrl,route.completionUrl],key,true);
 +}
-+export function assertStrictStoredProvider(agentDir:string,dbPath:string,provider:string,modelId?:string,sessionId?:string,toolProject?:string):void {
++export function assertStrictStoredProvider(agentDir:string,dbPath:string,provider:string,modelId?:string,sessionId?:string,toolProject?:string,literalEdit=false):void {
 +	assertStrictPath(dbPath);
 +	if (!scope || scope.provider!==undefined) refuseStrict();
 +	try {
@@ -1516,13 +1582,14 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +			const endpoint=selectedExplicitEndpoint(agentDir,provider,modelId);
 +			scope.baseUrl=endpoint.baseUrl;scope.completionUrl=endpoint.completionUrl;scope.modelName=endpoint.modelName;
 +		}
++		if(literalEdit&&toolProject===undefined)refuseStrict();
 +		if(toolProject!==undefined){
 +			const project=path.resolve(toolProject),profile=path.dirname(scope.file),real=fs.realpathSync(project);
 +			if(!fs.lstatSync(project).isDirectory()||comparable(real)!==comparable(project)||
 +				comparable(project)===comparable(profile)||comparable(project).startsWith(comparable(profile)+path.sep)||
 +				comparable(profile).startsWith(comparable(project)+path.sep)) refuseStrict();
 +			const stat=fs.lstatSync(project);
-+			scope.toolProject=project;scope.toolProjectIdentity={dev:stat.dev,ino:stat.ino,birthtimeMs:stat.birthtimeMs};
++			scope.toolProject=project;if(literalEdit)scope.literalEdit=true;scope.toolProjectIdentity={dev:stat.dev,ino:stat.ino,birthtimeMs:stat.birthtimeMs};
 +		}
 +	} catch { refuseStrict(); }
 +}
@@ -1570,8 +1637,11 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +		return scope.toolProject;
 +	}catch{return undefined;}
 +}
++export function strictLiteralEditEnabled():boolean{return !!scope?.literalEdit&&!!strictFileProject();}
 +export function strictToolSurfaceMatches(active:readonly string[]):boolean {
-+	return strictFileProject() ? active.length===2 && active.includes("read") && active.includes("write") : active.length===0;
++	if(!strictFileProject())return active.length===0;
++	const expected=strictLiteralEditEnabled()?["read","write","strict_edit"]:["read","write"];
++	return active.length===expected.length&&expected.every(name=>active.includes(name));
 +}
 +
 +export const STUDIO_STRICT_CAPABILITY_VERSION=2;
@@ -1583,9 +1653,11 @@ index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f99
 +}
 +export function strictReadyAttestation(model:StrictModelBinding|undefined,sessionId:string,active:readonly string[]){
 +	if(!scope||!strictSessionMatches(model,sessionId)||!strictToolSurfaceMatches(active))refuseStrict();
-+	const files=!!strictFileProject();
-+	return {capabilityVersion:STUDIO_STRICT_CAPABILITY_VERSION,profileId:scope.id,mode:files?"approved_file_read_write":"readonly_text",
-+		provider:scope.provider,modelId:scope.modelId,sessionId,activeTools:files?["read","write"]:[],keyStorage:"dedicated_os_vault_verified"};
++	const files=!!strictFileProject(),edit=strictLiteralEditEnabled();
++	// Existing v2 readiness/auth status and the read/write surface stay exact.
++	// This new, separately requested surface has its own v3 ready attestation.
++	return {capabilityVersion:edit?3:STUDIO_STRICT_CAPABILITY_VERSION,profileId:scope.id,mode:edit?"approved_file_read_write_literal_edit":files?"approved_file_read_write":"readonly_text",
++		provider:scope.provider,modelId:scope.modelId,sessionId,activeTools:edit?["read","write","strict_edit"]:files?["read","write"]:[],keyStorage:"dedicated_os_vault_verified"};
 +}
 +
 +/** Exact selected completion POST only. No discovery, query, redirect, custom
@@ -2198,7 +2270,7 @@ index 0000000000000000000000000000000000000000..6a3115a28eda0cc04e439958d4d5359e
 +	}finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 +});
 diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
-index c9a46681bfd64505aca0112fa5affaa3f266712b..13cea4e660723a88020555239fdfd5b99e7b5ebc 100755
+index c9a46681bfd64505aca0112fa5affaa3f266712b..96e638c924729dc6c7596fd6e776bf6ddf8f02c5 100755
 --- a/packages/coding-agent/src/cli.ts
 +++ b/packages/coding-agent/src/cli.ts
 @@ -21,6 +21,8 @@ import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -2259,7 +2331,7 @@ index c9a46681bfd64505aca0112fa5affaa3f266712b..13cea4e660723a88020555239fdfd5b9
 +			await assertRequiredEncryptionLocal(getAgentDir());
 +			assertStrictProfileConfigSafe(getAgentDir());
 +			if (strictSelection) {
-+				assertStrictStoredProvider(getAgentDir(),getAgentDbPath(),strictSelection.provider,strictSelection.modelId,strictSelection.sessionId,strictSelection.toolMode?process.cwd():undefined);
++				assertStrictStoredProvider(getAgentDir(),getAgentDbPath(),strictSelection.provider,strictSelection.modelId,strictSelection.sessionId,strictSelection.toolMode?process.cwd():undefined,strictSelection.literalEdit===true);
 +				installStrictNetworkGuard();
 +			}
 +		}
@@ -2494,7 +2566,7 @@ index d277c9da29fde6e274a6665a267af9797af3499c..87dea4be9c2fd1374b4588499cb375d0
  			mode === "runtime-register"
  				? `Provider ${providerName}: "apiKey" or "oauth" is required when defining models.`
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..48c9ebb95335de45cecc57c1530d9a42684e8aa0 100644
+index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..7550bceabe4d8b77a9e0569084867c9d9264c45f 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -171,7 +171,9 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
@@ -2503,7 +2575,7 @@ index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..48c9ebb95335de45cecc57c1530d9a42
  import { claimTerminal } from "./tools/browser/terminal-owner";
 -import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
 +import { cfgProvidersAnthropicCacheKeepalive, cfgProvidersCacheWarming, cfgProvidersDeltaTunnel, cfgRetryModelFallback } from "./session/settings";
-+import { strictFileProject, strictRequested } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
++import { strictFileProject, strictLiteralEditEnabled, strictRequested } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
 +import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApproval, cfgToolsApprovalMode } from "./tools/settings";
  import {
  	cfgAutocompleteMaxVisible,
@@ -2515,7 +2587,7 @@ index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..48c9ebb95335de45cecc57c1530d9a42
 +		if (strictFileProject()) {
 +			cfgToolsApprovalMode.override(settingsInstance,"always-ask");
 +			const configured=cfgToolsApproval.get(settingsInstance) as Record<string,unknown>;
-+			cfgToolsApproval.override(settingsInstance,{...configured,read:configured.read==="deny"?"deny":"prompt",write:configured.write==="deny"?"deny":"prompt"});
++			cfgToolsApproval.override(settingsInstance,{...configured,read:configured.read==="deny"?"deny":"prompt",write:configured.write==="deny"?"deny":"prompt",...(strictLiteralEditEnabled()?{strict_edit:"prompt" as const}:{})});
 +		}
  		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
  		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
@@ -2537,7 +2609,7 @@ index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..48c9ebb95335de45cecc57c1530d9a42
  		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
  
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb6714b51713 100644
+index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea48517415e2a 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -15,6 +15,8 @@ import * as fs from "node:fs";
@@ -2545,7 +2617,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  import { type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
  import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 +import { strictRequested, strictRpcFrameAllowed, verifyStrictLive, strictSessionMatches, strictPromptContainsStoredKey, strictFileProject, strictToolSurfaceMatches, strictReadyAttestation } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { prepareStrictFileCall, authorizeStrictFileCall, clearStrictFileApprovals, forgetStrictFileApproval } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { prepareStrictFileCall, authorizeStrictFileCall, clearStrictFileApprovals, forgetStrictFileApproval, strictLiteralEditSnapshot, strictLiteralEditReview } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
  import { OAuthError } from "@oh-my-pi/pi-ai/error";
  import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
  import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -2561,7 +2633,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  	const modelPicker = new RpcModelPicker(session);
  	const {
  		setToolUIContext,
-@@ -1812,11 +1819,43 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1812,11 +1819,45 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			supportedProtocolVersions: [1, 2],
  			maxFrameBytes: MAX_RPC_FRAME_BYTES,
  			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
@@ -2576,8 +2648,9 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 +		if(studioFileTools && isRecord(obj)){
 +			if(obj.type==="tool_execution_start" && typeof obj.toolCallId==="string" && typeof obj.toolName==="string" ){
-+				const expected=prepareStrictFileCall(obj.toolName,obj.args);
-+				if(expected)strictPendingCalls.set(obj.toolCallId,{name:obj.toolName,args:obj.args,expected});
++				const args=obj.toolName==="strict_edit"?strictLiteralEditSnapshot(obj.args):obj.args;
++				const expected=prepareStrictFileCall(obj.toolName,args);
++				if(expected)strictPendingCalls.set(obj.toolCallId,{name:obj.toolName,args,expected});
 +			}
 +			if(obj.type==="tool_execution_end" && typeof obj.toolCallId==="string"){
 +				strictPendingCalls.delete(obj.toolCallId);
@@ -2590,10 +2663,11 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
 +				const validCall=strictPendingCalls.get(toolCallId);
 +				const choices=Array.isArray(request.options)?request.options:[];
 +				const approve=choices.includes("Approve Once")?"Approve Once":choices.includes("Approve")?"Approve":"";
-+				if(request.approval===true && request.method==="select" && typeof request.id==="string" && validCall && approve && choices.includes("Deny")){
++				const editReview=validCall?.name==="strict_edit"?strictLiteralEditReview(validCall.args):undefined;
++				if((validCall?.name!=="strict_edit"||editReview!==undefined)&&request.approval===true && request.method==="select" && typeof request.id==="string" && validCall && approve && choices.includes("Deny")){
 +					strictPendingDialogs.set(request.id,{callId:toolCallId,approve});
 +					// Never advertise persistent/session/folder grants.
-+					obj={...request,options:[approve,"Deny"],optionDetails:undefined,initialIndex:1,
++					obj={...request,...(editReview!==undefined?{title:editReview}:{}),options:[approve,"Deny"],optionDetails:undefined,initialIndex:1,
 +						selectionMarker:undefined,checkedIndices:undefined,markableCount:undefined};
 +				}else{
 +					// Unrecognized, non-file, or broad prompt is never
@@ -2606,7 +2680,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  		const delta = streamDeltaOf(obj, encodeFrames);
  		if (delta) outputWriter.writeDelta(delta);
  		else outputWriter.write(frameEncoder.encodeFrames(obj));
-@@ -2227,6 +2266,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2227,6 +2268,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	// other frame is held, in arrival order, for that loop.
  	let heldFrames: unknown[] | undefined = [];
  	const receiveFrame = (parsed: unknown): void => {
@@ -2635,7 +2709,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  		if (!heldFrames) {
  			inputDispatcher.dispatch(parsed);
  		} else if (isRpcExtensionUIResponse(parsed)) {
-@@ -2378,7 +2439,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2378,7 +2441,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
  	const emitAvailableCommandsUpdate = async () => {
@@ -2644,7 +2718,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  	};
  	session.subscribeCommandMetadataChanged(() => {
  		void emitAvailableCommandsUpdate();
-@@ -3256,6 +3317,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3256,6 +3319,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "get_available_models": {
@@ -2652,7 +2726,7 @@ index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb67
  				await session.modelRegistry.awaitBackgroundRefresh();
  				const models = session.getAvailableModels();
  				return success(id, "get_available_models", { models });
-@@ -3701,6 +3763,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3701,6 +3765,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  
  	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
@@ -2904,6 +2978,19 @@ index 5506f6ba28ae48cc035f42fead18ff76c164b174..2420274776d7b8b63baa352333c2574d
  		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
  			this.#acceptTerminalEmptyStopForPrompt = false;
  			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+diff --git a/packages/coding-agent/src/tools/builtin-names.ts b/packages/coding-agent/src/tools/builtin-names.ts
+index cf4035b89e7077e548ab9e05e7627c1d890bca5e..4e1fb9116b0eb8ff360faaa2a489c540815d8a57 100644
+--- a/packages/coding-agent/src/tools/builtin-names.ts
++++ b/packages/coding-agent/src/tools/builtin-names.ts
+@@ -78,7 +78,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
+ 	security_scan: { summary: "Run security scans", defaultState: "off" },
+ };
+ 
+-export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think", "video_read"] as const;
++export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think", "video_read", "strict_edit"] as const;
+ 
+ export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
+ 
 diff --git a/packages/coding-agent/src/tools/read.ts b/packages/coding-agent/src/tools/read.ts
 index fd564ac2fc423b545400428be473c55e5176627c..8c21f6ad1a820d79b36c2154d5054ad5e3a82670 100644
 --- a/packages/coding-agent/src/tools/read.ts
@@ -2936,6 +3023,76 @@ index fd564ac2fc423b545400428be473c55e5176627c..8c21f6ad1a820d79b36c2154d5054ad5
  		const effectivePath = translateReadRangeArguments(
  			params as Record<string, unknown>,
  			params.path,
+diff --git a/packages/coding-agent/src/tools/registry.ts b/packages/coding-agent/src/tools/registry.ts
+index 22a74f9fee7cb889ea34f99511a2a4e85b50c20e..a3eda1d0200697e6e4728b5500197031cb42db20 100644
+--- a/packages/coding-agent/src/tools/registry.ts
++++ b/packages/coding-agent/src/tools/registry.ts
+@@ -83,6 +83,8 @@ import { supportsExternalThinking, ThinkTool } from "./think";
+ import { TodoTool } from "./todo";
+ import { supportsVideoRead, VideoReadTool } from "./video-read";
+ import { WriteTool } from "./write";
++import { StrictLiteralEditTool } from "./strict-literal-edit";
++import { strictLiteralEditEnabled } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
+ import type * as VibeTools from "./vibe";
+ import { WaitTool } from "./wait";
+ import { isMountableAsToolCommand, resolveToolCommand, type ToolCommandState } from "./tool-commands";
+@@ -688,6 +690,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
+ 	yield: s => new YieldTool(s),
+ 	goal: s => new GoalTool(s),
+ 	video_read: s => new VideoReadTool(s),
++	strict_edit: StrictLiteralEditTool.createIf,
+ };
+ 
+ export type ToolName = BuiltinToolName;
+@@ -857,6 +860,7 @@ async function buildBuiltinToolPlan(
+ 	}
+ 	const editDisabled = cfgEditMode.get(session.settings) === "none";
+ 	const isToolAllowed = (name: string) => {
++		if(name==="strict_edit")return strictLiteralEditEnabled()&&restrictToolNames&&requestedTools?.includes("strict_edit")===true&&(session.taskDepth??0)===0;
+ 		// Never in the default set. Explicitly activatable while goal.enabled and
+ 		// no goal record exists yet — /guided-goal enables it so the agent can
+ 		// finish the interview with `goal create`, which turns goal mode on. Once
+diff --git a/packages/coding-agent/src/tools/strict-literal-edit.ts b/packages/coding-agent/src/tools/strict-literal-edit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d268b8e8c9102731ce5d21b0a0c42ff05e5d21a
+--- /dev/null
++++ b/packages/coding-agent/src/tools/strict-literal-edit.ts
+@@ -0,0 +1,35 @@
++/** Candidate-only literal edit. Never delegates to stock edit, URL or LSP tools. */
++import { type } from "@oh-my-pi/omptype";
++import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
++import { strictLiteralEditEnabled } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
++import { strictLiteralEditFile, strictLiteralEditReview } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import type { ToolSession } from "./registry";
++
++const schema=type({
++	path:type("string").describe("One project-relative existing UTF-8 text file"),
++	expected_sha256:type("string").describe("Exact lowercase SHA-256 from an earlier approved read"),
++	old_text:type("string").describe("Nonempty exact literal occurring once, maximum 2048 UTF-8 bytes"),
++	new_text:type("string").describe("Exact literal replacement, maximum 2048 UTF-8 bytes"),
++});
++type Params=typeof schema.infer;
++export class StrictLiteralEditTool implements AgentTool<typeof schema>{
++	readonly name="strict_edit";
++	readonly label="Strict literal edit";
++	readonly description="Replace exactly one unique literal in one existing approved project-relative UTF-8 file. Use expected_sha256 from read, exact old_text and new_text with original BOM/newlines. No regex, fuzzy match, batch, creation, deletion or rename. Each edit requires separate approval.";
++	readonly parameters=schema;
++	readonly strict=true;
++	readonly intent="omit" as const;
++	readonly lenientArgValidation=true;
++	readonly approval="write" as const;
++	readonly effect="write" as const;
++	readonly loadMode="essential" as const;
++	readonly formatApprovalDetails=(args:unknown):string[]=>[strictLiteralEditReview(args)??"Strict literal edit refused."];
++	constructor(private readonly session:ToolSession){}
++	static createIf(session:ToolSession):StrictLiteralEditTool|null{
++		return strictLiteralEditEnabled()&&session.restrictToolNames===true&&(session.taskDepth??0)===0?new StrictLiteralEditTool(session):null;
++	}
++	async execute(id:string,args:Params,signal?:AbortSignal):Promise<AgentToolResult>{
++		const result=await strictLiteralEditFile(id,this.session.cwd,args,signal);
++		return {content:[{type:"text",text:JSON.stringify(result)}],details:result};
++	}
++}
 diff --git a/packages/coding-agent/src/tools/write.ts b/packages/coding-agent/src/tools/write.ts
 index 5ddeda31c20d705474fceed817de3354d668dec8..5ecc58519df2e6b1e3e37fabaaf92e7673aa9216 100644
 --- a/packages/coding-agent/src/tools/write.ts
@@ -3639,10 +3796,10 @@ index 0000000000000000000000000000000000000000..081ad00a6f08e4662fc156e9538b3557
 +},180000);
 diff --git a/packages/coding-agent/test/studio-strict-runtime.test.ts b/packages/coding-agent/test/studio-strict-runtime.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a92797009ddda81
+index 0000000000000000000000000000000000000000..95b44fd78ae5ec53e78f6580a66dcad4a3121bc3
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-runtime.test.ts
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,425 @@
 +/** Opt-in strict lifecycle fixture only: no real credentials or OS vault. */
 +import { Database } from "bun:sqlite";
 +import { afterEach, beforeEach, expect, test, vi } from "bun:test";
@@ -3652,8 +3809,8 @@ index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a927970
 +import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 +import { bootstrapFreshEncryptedDatabase, importApiKeyRequireEncryption } from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
 +import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
-+import { activateStrictProfile, assertStrictLaunchArgs, assertStrictStoredProvider, assertStrictProfileConfigSafe, strictModelMatches, strictStatusJson, strictRequestKey, strictRequestUrlAllowed, installStrictNetworkGuard, strictGuardedFetch, STRICT_ID_ENV, resetStrictProfileForTests } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { strictFileArgsAllowed, authorizeStrictFileCall, prepareStrictFileCall, strictReadFile, strictReadEnvelope, strictWriteFile, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { activateStrictProfile, assertStrictLaunchArgs, assertStrictStoredProvider, assertStrictProfileConfigSafe, strictModelMatches, strictStatusJson, strictLiteralEditEnabled, strictToolSurfaceMatches, strictRequestKey, strictRequestUrlAllowed, installStrictNetworkGuard, strictGuardedFetch, STRICT_ID_ENV, resetStrictProfileForTests } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
++import { strictFileArgsAllowed, authorizeStrictFileCall, prepareStrictFileCall, strictReadFile, strictReadEnvelope, strictWriteFile, strictLiteralEditFile, strictLiteralEditSnapshot, strictLiteralEditReview, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
 +import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 +import { UserSecretStore } from "../src/secrets/store";
 +import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -3767,6 +3924,13 @@ index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a927970
 +	const argv=["--mode","rpc","--no-ui","--session-id","00000000-0000-4000-8000-000000000000","--no-tools","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"];
 +	expect(()=>assertStrictLaunchArgs(["--no-tools","--no-extensions","--no-skills","--no-rules","--no-lsp","--model","studio/test","--print","synthetic"])).toThrow("print refused");
 +	expect(assertStrictLaunchArgs(argv)).toEqual({provider:"studio",modelId:"test",sessionId:"00000000-0000-4000-8000-000000000000"});
++	const files=[...argv.filter(a=>a!=="--no-ui").map(a=>a==="rpc"?"rpc-ui":a),"--tools","read,write","--approval-mode","always-ask"];
++	expect(assertStrictLaunchArgs(files)).toEqual({provider:"studio",modelId:"test",sessionId:"00000000-0000-4000-8000-000000000000",toolMode:true});
++	const exact=files.map(a=>a==="read,write"?"read,write,strict_edit":a);
++	expect(assertStrictLaunchArgs(exact)).toEqual({provider:"studio",modelId:"test",sessionId:"00000000-0000-4000-8000-000000000000",toolMode:true,literalEdit:true});
++	for(const bad of ["read,write,edit","read,strict_edit","read,write,strict_edit,bash","strict_edit,read,write"]){
++		expect(()=>assertStrictLaunchArgs(exact.map(a=>a==="read,write,strict_edit"?bad:a))).toThrow("refused");
++	}
 +	for(const args of [argv.filter(a=>a!=="--no-tools"),argv.map(a=>a==="rpc"?"rpc-ui":a),[...argv,"--api-key","synthetic"],[...argv,"--only-mcp","fake"],[...argv,"--resume","anything"],[...argv,"--model","other/test"],["auth","key"]])
 +		expect(()=>assertStrictLaunchArgs(args)).toThrow("refused");
 +});
@@ -3778,6 +3942,7 @@ index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a927970
 +	fs.writeFileSync(src,"Original.");fs.writeFileSync(other,"Outside.");
 +	assertStrictStoredProvider(agent,file,"fake-a",undefined,undefined,project);
 +	const read={path:"source.txt"};
++	expect(strictFileArgsAllowed("strict_edit",{path:"source.txt",expected_sha256:"a".repeat(64),old_text:"Original.",new_text:"Not in v2."})).toBe(false);
 +	try {
 +		await expect(strictReadFile("no-approval",project,read)).rejects.toThrow("refused");
 +		expect(authorizeFixtureCall("read-a","read",read)).toBe(true);
@@ -3832,6 +3997,72 @@ index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a927970
 +		expect(authorizeFixtureCall("linked","read",{path:"linked/ordinary.txt"})).toBe(false);
 +		await expect(strictReadFile("linked",project,{path:"linked/ordinary.txt"})).rejects.toThrow("refused");
 +		expect(fs.readFileSync(other,"utf8")).toBe("Outside.");
++	}finally{clearStrictFileApprovals();}
++});
++
++test("separate strict literal edit: exact immutable SHA, review, unique occurrence, style and stale guards",async()=>{
++	await prepare();await launch();await importApiKeyRequireEncryption(file,"fake-a",fake);
++	const project=path.join(root,"project");fs.mkdirSync(project);
++	assertStrictStoredProvider(agent,file,"fake-a",undefined,undefined,project,true);
++	expect(strictLiteralEditEnabled()).toBe(true);
++	expect(strictToolSurfaceMatches(["read","write","strict_edit"])).toBe(true);
++	for(const active of [["read","write"],["read","write","edit"],["read","write","strict_edit","bash"]])expect(strictToolSurfaceMatches(active)).toBe(false);
++	const sha=(text:string)=>new Bun.CryptoHasher("sha256").update(Buffer.from(text)).digest("hex");
++	const original="\uFEFFstart\r\nunique literal\r\nend\r\n",changed="\uFEFFstart\r\nupdated literal\r\nend\r\n";
++	const target=path.join(project,"source.txt"),read={path:"source.txt"};
++	fs.writeFileSync(target,original);
++	try{
++		expect(authorizeFixtureCall("exact-read","read",read)).toBe(true);
++		const prior=await strictReadFile("exact-read",project,read);
++		const args={path:"source.txt",expected_sha256:prior.sha256,old_text:"unique literal\r\n",new_text:"updated literal\r\n"};
++		const snapshot=strictLiteralEditSnapshot(args)!;
++		expect(Object.isFrozen(snapshot)).toBe(true);
++		const review=strictLiteralEditReview(snapshot)!;
++		expect(sanitizeText(review)).toBe(review);
++		expect(JSON.parse(review.split("\n")[1])).toEqual(args);
++		await expect(strictLiteralEditFile("unapproved",project,args)).rejects.toThrow("refused");
++		expect(authorizeFixtureCall("mutated","strict_edit",snapshot)).toBe(true);
++		await expect(strictLiteralEditFile("mutated",project,{...args,new_text:"changed after review\r\n"})).rejects.toThrow("refused");
++		expect(fs.readFileSync(target).equals(Buffer.from(original))).toBe(true);
++		expect(authorizeFixtureCall("exact","strict_edit",snapshot)).toBe(true);
++		expect(await strictLiteralEditFile("exact",project,args)).toEqual({format:"studio-strict-literal-edit-v1",path:args.path,beforeSha256:sha(original),afterSha256:sha(changed),beforeBytes:Buffer.byteLength(original),afterBytes:Buffer.byteLength(changed)});
++		expect(fs.readFileSync(target).equals(Buffer.from(changed))).toBe(true);
++		await expect(strictLiteralEditFile("exact",project,args)).rejects.toThrow("refused");
++		const base={path:"source.txt",expected_sha256:sha(changed),old_text:"updated literal\r\n",new_text:"next literal\r\n"};
++		for(const invalid of [{...base,old_text:""},{...base,new_text:base.old_text},{...base,expected_sha256:"A".repeat(64)},{...base,extra:true},{...base,new_text:"x".repeat(2049)},{...base,new_text:"\ud800"},{...base,new_text:fake}]){
++			expect(strictFileArgsAllowed("strict_edit",invalid)).toBe(false);
++			expect(prepareStrictFileCall("strict_edit",invalid)).toBeUndefined();
++		}
++		for(const [n,invalid] of [
++			["stale-sha",{...base,expected_sha256:sha(original)}],
++			["absent",{...base,old_text:"not present"}],
++			["wrong-eol",{...base,new_text:"next literal\n"}],
++			["remove-bom",{...base,old_text:"\uFEFFstart",new_text:"start"}],
++		] as const){
++			expect(authorizeFixtureCall(n,"strict_edit",invalid)).toBe(true);
++			await expect(strictLiteralEditFile(n,project,invalid)).rejects.toThrow("refused");
++			expect(fs.readFileSync(target).equals(Buffer.from(changed))).toBe(true);
++		}
++		fs.writeFileSync(target,"aaa\n");
++		const duplicate={path:"source.txt",expected_sha256:sha("aaa\n"),old_text:"aa",new_text:"b"};
++		expect(authorizeFixtureCall("overlap","strict_edit",duplicate)).toBe(true);
++		await expect(strictLiteralEditFile("overlap",project,duplicate)).rejects.toThrow("refused");
++		expect(fs.readFileSync(target,"utf8")).toBe("aaa\n");
++		fs.writeFileSync(target,changed);
++		const stale=prepareStrictFileCall("strict_edit",base);expect(stale).toBeDefined();
++		fs.writeFileSync(target,changed+"external\r\n");
++		expect(authorizeStrictFileCall("stale-dialog","strict_edit",base,stale)).toBe(false);
++		await expect(strictLiteralEditFile("stale-dialog",project,base)).rejects.toThrow("refused");
++		fs.writeFileSync(target,changed);
++		expect(authorizeFixtureCall("late-change","strict_edit",base)).toBe(true);
++		fs.writeFileSync(target,changed+"external\r\n");
++		await expect(strictLiteralEditFile("late-change",project,base)).rejects.toThrow("refused");
++		expect(fs.readFileSync(target,"utf8")).toBe(changed+"external\r\n");
++		fs.writeFileSync(path.join(project,".gitignore"),"ignored.txt\n");
++		fs.writeFileSync(path.join(project,"ignored.txt"),changed);
++		fs.linkSync(target,path.join(project,"hard.txt"));
++		for(const name of ["ignored.txt","hard.txt","missing.txt","../outside.txt"])expect(prepareStrictFileCall("strict_edit",{...base,path:name})).toBeUndefined();
++		expect(fs.readdirSync(project).some(n=>n.startsWith(".omp-strict-stage-"))).toBe(false);
 +	}finally{clearStrictFileApprovals();}
 +});
 +

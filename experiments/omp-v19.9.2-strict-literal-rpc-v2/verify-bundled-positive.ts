@@ -20,29 +20,37 @@ check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact perm
 const h=createHash("sha256");
 for await(const chunk of Bun.file(exe).stream())h.update(chunk);
 check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
-check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="f16827b895001343f38f8b6fbd3b3afe88296766fc70dd3522163f0126cbbe01"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===25,"Unexpected pinned artifact build evidence");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===26,"Unexpected pinned artifact build evidence");
 const stock={service:"sh.omp.agent",name:"credential-key"};
 const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
-const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");
+const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),id3=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");
 const entry=(x:string)=>({service:"sh.omp.studio.strict",name:"profile-v2:"+x});
-const slot=entry(id),slot2=entry(id2),slotBad=entry(idBad);
-const agent=path.join(root,id,"agent"),agent2=path.join(root,id2,"agent"),badAgent=path.join(root,idBad,"agent"),project=path.join(root,"project"),home=path.join(root,"home");
-for(const name of [path.dirname(agent),path.dirname(agent2),path.dirname(badAgent),project,home,...["config","data","cache","state","tmp","natives"].map(n=>path.join(root,n))])fs.mkdirSync(name,{mode:0o700});
-let master:string|null=null,master2:string|null=null;
+const slot=entry(id),slot2=entry(id2),slot3=entry(id3),slotBad=entry(idBad);
+const agent=path.join(root,id,"agent"),agent2=path.join(root,id2,"agent"),agent3=path.join(root,id3,"agent"),badAgent=path.join(root,idBad,"agent"),project=path.join(root,"project"),home=path.join(root,"home");
+for(const name of [path.dirname(agent),path.dirname(agent2),path.dirname(agent3),path.dirname(badAgent),project,home,...["config","data","cache","state","tmp","natives"].map(n=>path.join(root,n))])fs.mkdirSync(name,{mode:0o700});
+let master:string|null=null,master2:string|null=null,master3:string|null=null;
 const badMaster="malformed-synthetic-"+randomUUID(),fake="synthetic-bundled-api-"+randomUUID();
 const file=path.join(agent,"agent.db");
-let attempted=false,attempted2=false,ownedBad=false,client:Client|undefined;
+let attempted=false,attempted2=false,attempted3=false,ownedBad=false,client:Client|undefined;
 const reqs:string[]=[];const negativeRequests:string[]=[];
 const discoveryProbes=new Set<string>();
 const unexpectedProbes:string[]=[];
 const rpcEvents=new Set<string>();
 let blockedProxyRequests=0;
 const proxyAttempts:Array<{method:string;host:string;targetHost:string;path:string}>=[];
-const secrets=()=>[master,master2,badMaster,fake].filter((x):x is string=>typeof x==="string"&&x.length>0);
+const secrets=()=>[master,master2,master3,badMaster,fake].filter((x):x is string=>typeof x==="string"&&x.length>0);
 const safe=(s:string)=>secrets().reduce((out,k)=>out.split(k).join("[synthetic redacted]"),s);
 const secretFree=(s:string)=>!secrets().some(k=>s.includes(k));
 let redirectTrapHits=0;
-let expectBomResult=false;
+let expectBomResult=false,expectEditRead=false,expectEditSuccess=false,editReadSha:string|undefined;
+const editOriginal="\uFEFFstart\r\nunique literal\r\nend\r\n",editChanged="\uFEFFstart\r\nupdated literal\r\nend\r\n";
+const digestText=(text:string)=>createHash("sha256").update(Buffer.from(text,"utf8")).digest("hex");
+const editFixtures=new Map<string,Record<string,unknown>>();
+function decodeSingleToolEnvelope(raw:unknown):any{
+	if(typeof raw!=="string")return;
+	try{let result=JSON.parse(raw);if(result&&typeof result==="object"&&Object.keys(result).length===1&&typeof result.output==="string")result=JSON.parse(result.output);return result;}catch{return;}
+}
+
 function decodeStrictReadResult(raw:unknown):{text:string;sha256:string}|undefined{
 	try{
 		if(typeof raw!=="string")return;
@@ -80,13 +88,22 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	const msgs=body.messages??[],last=msgs.at(-1),bodyText=JSON.stringify(body);
 	const tools=(body.tools??[]).map((t:any)=>t.function?.name).sort().join(",");
 	if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||!secretFree(bodyText)||bodyText.includes("NATIVE_STRICT_MENTION_IGNORED_SENTINEL")||!body.stream||
-		(tools!==""&&tools!=="read,write")){
+		(tools!==""&&tools!=="read,write"&&tools!=="read,strict_edit,write")){
 		reqs.push("rejected");return Response.json({error:{message:"Synthetic bundled fixture rejected request"}},{status:400});
 	}
 	let reply="Bundled strict reply.",tool:string|undefined,args:any;
 	if(last?.role==="tool"){
 		reqs.push("result");
-		if(expectBomResult){
+		if(expectEditRead){
+			expectEditRead=false;
+			if(exactStrictRead(last.content,editOriginal)){editReadSha=decodeStrictReadResult(last.content)!.sha256;reply="Bundled exact edit read SHA verified.";}
+		}
+		else if(expectEditSuccess){
+			expectEditSuccess=false;
+			const observed=decodeSingleToolEnvelope(last.content),expected={format:"studio-strict-literal-edit-v1",path:"exact.txt",beforeSha256:digestText(editOriginal),afterSha256:digestText(editChanged),beforeBytes:Buffer.byteLength(editOriginal),afterBytes:Buffer.byteLength(editChanged)};
+			if(observed&&Object.keys(observed).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>observed[k]===v))reply="Bundled exact edit before and after SHA verified.";
+		}
+		else if(expectBomResult){
 			expectBomResult=false;
 			const expected="\uFEFFphase15 source\r\n",decoded=decodeStrictReadResult(last.content);
 			console.log("Synthetic BOM transport metadata (booleans only): "+JSON.stringify({escapedReadEnvelope:decoded!==undefined,rawExact:decoded?.text===expected,shaExact:decoded?.sha256===createHash("sha256").update(Buffer.from(expected,"utf8")).digest("hex")}));
@@ -101,6 +118,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 		if(prompt.includes("BUNDLED_REDIRECT_REMOTE")){negativeRequests.push("redirect-remote");return new Response(null,{status:307,headers:{location:redirectTrap.url.origin+"/v1/chat/completions"}});}
 		if(prompt.includes("BUNDLED_ECHO_ERROR")){negativeRequests.push("echo-error");return Response.json({error:{message:fake}},{status:400});}
 		if(prompt.includes("BUNDLED_ECHO_SSE")){negativeRequests.push("echo-sse");const base={id:"chatcmpl-echo",object:"chat.completion.chunk",created:0,model:"test",choices:[{index:0,delta:{role:"assistant",content:fake},finish_reason:null}]};return new Response("data: "+JSON.stringify(base)+"\n\ndata: [DONE]\n\n",{headers:{"content-type":"text/event-stream"}});}
+		if(prompt.includes("PHASE16_FIXTURE_READ")){check(tools==="read,strict_edit,write","Wrong literal-edit tool route");expectEditRead=true;tool="read";args={path:"exact.txt"};}
+		for(const [label,fixtureArgs] of editFixtures)if(prompt.includes(label)){
+			check(tools==="read,strict_edit,write","Wrong literal-edit tool route");tool="strict_edit";args=fixtureArgs;
+			if(label==="PHASE16_CASE_SUCCESS")expectEditSuccess=true;
+		}
 		if(prompt.includes("BUNDLED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"source.txt"};}
 		if(prompt.includes("BUNDLED_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"written.txt",content:"Bundled approved content.\n"};}
 		if(prompt.includes("BUNDLED_POLICY_IGNORED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"ignored-mention.txt"};}
@@ -155,11 +177,11 @@ async function run(args:string[],profile:string,marked:boolean,input="",wantCode
 }
 class Client {
 	child;frames:Record<string,any>[]=[];diag="";closed=false;parseError=false;leaked=false;private seq=0;reader:Promise<void>;errReader:Promise<void>;
-	constructor(readonly mode:"readonly_text"|"approved_file_read_write",readonly sid:string){
-		const fileTools=mode==="approved_file_read_write";
-		const args=["--mode",fileTools?"rpc-ui":"rpc",...(fileTools?["--tools","read,write","--approval-mode","always-ask"]:["--no-ui"]),"--session-id",sid,"--no-tools","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"];
+	constructor(readonly mode:"readonly_text"|"approved_file_read_write"|"approved_file_read_write_literal_edit",readonly sid:string,readonly profile=agent,readonly profileId=id){
+		const fileTools=mode!=="readonly_text",editTools=mode==="approved_file_read_write_literal_edit";
+		const args=["--mode",fileTools?"rpc-ui":"rpc",...(fileTools?["--tools",editTools?"read,write,strict_edit":"read,write","--approval-mode","always-ask"]:["--no-ui"]),"--session-id",sid,"--no-tools","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"];
 		check(args.every(secretFree),"Credential in RPC argv");
-		const child=this.child=Bun.spawn([exe,...args],{cwd:project,env:sterile(agent,true),stdin:"pipe",stdout:"pipe",stderr:"pipe"});
+		const child=this.child=Bun.spawn([exe,...args],{cwd:project,env:sterile(this.profile,true,this.profileId),stdin:"pipe",stdout:"pipe",stderr:"pipe"});
 		this.reader=(async()=>{
 			let pending="";const dec=new TextDecoder();
 			for await(const chunk of child.stdout){
@@ -167,7 +189,7 @@ class Client {
 				if(pending.length>16*1024*1024)throw new Error("RPC frame exceeded bound");
 				for(;;){const i=pending.indexOf("\n");if(i<0)break;const line=pending.slice(0,i).trim();pending=pending.slice(i+1);
 					if(!line)continue;if(!secretFree(line))this.leaked=true;
-					try{const f=JSON.parse(line);if(typeof f.type==="string")rpcEvents.add(f.type);if(f.type==="tool_execution_start"&&(!fileTools||!["read","write"].includes(f.toolName)))throw new Error("Unexpected tool");this.frames.push(f);}
+					try{const f=JSON.parse(line);if(typeof f.type==="string")rpcEvents.add(f.type);if(f.type==="tool_execution_start"&&(!fileTools||!(editTools?["read","write","strict_edit"]:["read","write"]).includes(f.toolName)))throw new Error("Unexpected tool");this.frames.push(f);}
 					catch{this.parseError=true;}
 				}
 			}
@@ -186,13 +208,14 @@ class Client {
 	}
 	async connect(){
 		const f=await this.wait(x=>x.type==="ready","ready"),a=f.studioStrict;
-		check(a?.capabilityVersion===2&&a.profileId===id&&a.mode===this.mode&&a.provider==="studio"&&a.modelId==="test"&&a.sessionId===this.sid&&a.keyStorage==="dedicated_os_vault_verified"&&a.activeTools.join(",")===(this.mode==="readonly_text"?"":"read,write"),"Wrong strict ready attestation");
+		check(a?.capabilityVersion===(this.mode==="approved_file_read_write_literal_edit"?3:2)&&a.profileId===this.profileId&&a.mode===this.mode&&a.provider==="studio"&&a.modelId==="test"&&a.sessionId===this.sid&&a.keyStorage==="dedicated_os_vault_verified"&&a.activeTools.join(",")===(this.mode==="readonly_text"?"":this.mode==="approved_file_read_write_literal_edit"?"read,write,strict_edit":"read,write"),"Wrong strict ready attestation");
 		check((await this.call("negotiate_protocol",{protocolVersion:2})).protocolVersion===2,"Protocol negotiation failed");
 		const state=await this.call("get_state");check(state.sessionId===this.sid&&state.model.provider==="studio"&&state.model.id==="test","Wrong session state");check(typeof state.sessionFile==="string","Missing sessionFile");console.log("Native session journal path state (booleans only): "+JSON.stringify({parentExists:fs.existsSync(path.dirname(state.sessionFile)),journalExists:fs.existsSync(state.sessionFile)}));return state;
 	}
-	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>){
+	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>,approvalResponse?:string|null,expectEditError?:boolean){
 		const rid="bundle-"+(++this.seq);console.log("Synthetic fixture prompt: "+safe(message));this.send({type:"prompt",id:rid,message});
 		check((await this.wait(x=>x.type==="response"&&x.id===rid,"prompt ack")).success===true,"Prompt not admitted");
+		let approvedCallId:string|undefined;
 		if(tool){
 			const dialog=await this.wait(x=>(x.type==="extension_ui_request"&&x.method==="select"&&x.approval===true)||(x.type==="prompt_result"&&x.id===rid),"actual file approval "+safe(message));
 			check(dialog.type==="extension_ui_request","Expected file approval not offered for "+safe(message)+"; prompt status "+String(dialog.status));
@@ -200,11 +223,22 @@ class Client {
 			check(start?.toolName===tool&&Object.keys(start.args??{}).length===Object.keys(args??{}).length&&Object.entries(args??{}).every(([k,v])=>start.args[k]===v),"Wrong approval call");
 			const approve=dialog.options.includes("Approve Once")?"Approve Once":"Approve";
 			check(JSON.stringify(dialog.options)===JSON.stringify([approve,"Deny"]),"Broad approval offered");
+			approvedCallId=dialog.toolCallId;
+			if(tool==="strict_edit"){
+				const prefix="Approve one exact literal edit (JSON, full escaped text):\n";
+				check(typeof dialog.title==="string"&&dialog.title.startsWith(prefix)&&!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(dialog.title),"Exact edit review missing or unsafe");
+				const reviewed=JSON.parse(dialog.title.slice(prefix.length));
+				check(Object.keys(reviewed).length===Object.keys(args??{}).length&&Object.entries(args??{}).every(([k,v])=>reviewed[k]===v),"Exact edit review did not include entire immutable args");
+			}
 			if(beforeApprove)await beforeApprove();
-			this.send({type:"extension_ui_response",id:dialog.id,value:approve});
+			this.send(approvalResponse===null?{type:"extension_ui_response",id:dialog.id,cancelled:true}:{type:"extension_ui_response",id:dialog.id,value:approvalResponse??approve});
 		}
 		const result=await this.wait(x=>x.type==="prompt_result"&&x.id===rid,"prompt result");
 		check(result.agentInvoked===true,"Model not invoked");if(!beforeApprove)check(result.status==="completed"&&!result.error,"Prompt did not complete");
+		if(expectEditError!==undefined){
+			const ended=this.frames.find(f=>f.type==="tool_execution_end"&&f.toolCallId===approvedCallId);
+			check(!!ended&&(ended.isError===true)===expectEditError,"Exact edit result status did not match");
+		}
 		return result;
 	}
 	async promptFailure(message:string){
@@ -242,7 +276,7 @@ try{
 	// runner, Linux uses its isolated private D-Bus Secret Service.
 	
  check(await Bun.secrets.get(stock)===null,"Hosted stock slot not empty; abort without writes");
- for(const s of [slot,slot2,slotBad])check(await Bun.secrets.get(s)===null,"Unexpected occupied synthetic dedicated slot");
+ for(const s of [slot,slot2,slot3,slotBad])check(await Bun.secrets.get(s)===null,"Unexpected occupied synthetic dedicated slot");
  const bootstrap=(agentPath:string,profileId:string,code=0)=>run(["auth","bootstrap","--require-encryption","--studio-strict-id",profileId,"--create-dedicated-vault"],agentPath,false,"",code);
  const canonical=(v:string|null)=>typeof v==="string"&&Buffer.from(v,"base64").length===32&&Buffer.from(v,"base64").toString("base64")===v;
  attempted=true;await bootstrap(agent,id);master=await Bun.secrets.get(slot);
@@ -392,6 +426,65 @@ try{
 	check(fs.readFileSync(path.join(project,"bom.txt")).equals(Buffer.from("\uFEFFphase15 updated\r\n")),"Exact approved BOM/CRLF bytes changed");
 	console.log("Phase15 native path proof: ignored paths denied before approval, stale dialog refuses externally edited file, raw BOM/CRLF read and exact approved write preserved.");
 	await client.stop();client=undefined;check(typeof s.sessionFile==="string"&&fs.readFileSync(s.sessionFile,"utf8").includes("Bundled approved write."),"Transcript not saved");
+	// Third isolated, disposable dedicated vault: new v3 edit surface never widens v2.
+	const phase16Start=reqs.length;
+	attempted3=true;await bootstrap(agent3,id3);master3=await Bun.secrets.get(slot3);
+	check(canonical(master3)&&master3!==master&&master3!==master2,"Independent edit vault not verified");
+	await run(["auth","import","--require-encryption","-"],agent3,true,JSON.stringify({version:1,credentials:[{provider:"studio",credential:{type:"api_key",key:fake}}]}),0,id3);
+	for(const name of ["models.yml","config.yml"])fs.copyFileSync(path.join(agent,name),path.join(agent3,name));
+	const exactPath=path.join(project,"exact.txt");
+	fs.writeFileSync(exactPath,editOriginal);
+	fs.writeFileSync(path.join(project,"overlap.txt"),"aaa\r\n");
+	fs.writeFileSync(path.join(project,"ignored-edit.txt"),editChanged);
+	fs.writeFileSync(path.join(project,".gitignore"),"ignored-mention.txt\nignored-edit.txt\n");
+	fs.writeFileSync(path.join(project,"linked-edit.txt"),editChanged);
+	fs.linkSync(path.join(project,"linked-edit.txt"),path.join(project,"hard-edit.txt"));
+	client=new Client("approved_file_read_write_literal_edit",randomUUID(),agent3,id3);await client.connect();await rejectMentions(client);
+	await client.call("bash",{command:"echo denied > never-shell.txt"},false);await client.call("set_host_tools",{tools:[]},false);
+	await client.prompt("PHASE16_FIXTURE_READ","read",{path:"exact.txt"});
+	check(editReadSha===digestText(editOriginal)&&(await client.call("get_last_assistant_text")).text.includes("Bundled exact edit read SHA verified."),"Edit model did not receive exact original SHA");
+	const good={path:"exact.txt",expected_sha256:editReadSha!,old_text:"unique literal\r\n",new_text:"updated literal\r\n"};
+	editFixtures.set("PHASE16_CASE_SUCCESS",good);
+	await client.prompt("PHASE16_CASE_SUCCESS","strict_edit",good,undefined,undefined,false);
+	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged))&&(await client.call("get_last_assistant_text")).text.includes("Bundled exact edit before and after SHA verified."),"Exact native edit or result SHA not observed");
+	const base={path:"exact.txt",expected_sha256:digestText(editChanged),old_text:"updated literal\r\n",new_text:"next literal\r\n"};
+	const refused=async(label:string,args:Record<string,unknown>,before?:()=>Promise<void>,response?:string|null)=>{
+		editFixtures.set(label,args);const at=reqs.length;
+		await client!.prompt(label,"strict_edit",args,before,response,true);
+		check(JSON.stringify(reqs.slice(at))===JSON.stringify(["strict_edit","result"]),"Exact edit refused fixture did not exercise tool/result");
+	};
+	await refused("PHASE16_CASE_BADSHA",{...base,expected_sha256:digestText(editOriginal)});
+	await refused("PHASE16_CASE_ABSENT",{...base,old_text:"absent literal"});
+	await refused("PHASE16_CASE_OVERLAP",{...base,path:"overlap.txt",expected_sha256:digestText("aaa\r\n"),old_text:"aa",new_text:"b"});
+	await refused("PHASE16_CASE_STYLE",{...base,new_text:"next literal\n"});
+	await refused("PHASE16_CASE_DENY",base,undefined,"Deny");
+	await refused("PHASE16_CASE_BROAD",base,undefined,"Always Approve");
+	await refused("PHASE16_CASE_CANCEL",base,undefined,null);
+	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged))&&fs.readFileSync(path.join(project,"overlap.txt"),"utf8")==="aaa\r\n","Rejected edit changed file");
+	await refused("PHASE16_CASE_STALE_DIALOG",base,async()=>{fs.writeFileSync(exactPath,editChanged+"external\r\n");});
+	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged+"external\r\n")),"Stale exact edit overwrote external change");
+	for(const [label,pathName] of [["PHASE16_CASE_IGNORED","ignored-edit.txt"],["PHASE16_CASE_HARDLINK","hard-edit.txt"],["PHASE16_CASE_MISSING","missing-edit.txt"]]){
+		editFixtures.set(label,{...base,path:pathName});const at=reqs.length;
+		await client.prompt(label);
+		check(JSON.stringify(reqs.slice(at))===JSON.stringify(["strict_edit","result"]),"Denied path did not exercise exact edit tool/result");
+		check(!client.frames.some(f=>f.type==="extension_ui_request"&&f.approval===true),"Denied path unexpectedly offered edit approval");
+	}
+	check(fs.readFileSync(path.join(project,"ignored-edit.txt")).equals(Buffer.from(editChanged))&&fs.readFileSync(path.join(project,"hard-edit.txt")).equals(Buffer.from(editChanged))&&!fs.existsSync(path.join(project,"missing-edit.txt")),"Denied path was modified");
+	const lost={...base,expected_sha256:digestText(editChanged+"external\r\n")};
+	editFixtures.set("PHASE16_CASE_VAULT_LOSS",lost);
+	let phase16LossCount=-1;
+	await client.prompt("PHASE16_CASE_VAULT_LOSS","strict_edit",lost,async()=>{
+		phase16LossCount=reqs.length;check(await Bun.secrets.get(slot3)===master3,"Edit vault changed before deletion");
+		await Bun.secrets.delete(slot3);check(await Bun.secrets.get(slot3)===null,"Edit vault deletion failed");
+	});
+	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged+"external\r\n"))&&phase16LossCount>phase16Start,"Vault loss changed exact file or no request");
+	await client.call("prompt",{message:"no exact edit after vault loss"},false);
+	check(reqs.length===phase16LossCount,"Exact edit HTTP after vault loss");
+	await client.call("abort");await client.stop();client=undefined;
+	const phase16End=reqs.length;
+	check(JSON.stringify(reqs.slice(phase16Start,phase16End))===JSON.stringify(["read","result",...Array.from({length:12},()=>["strict_edit","result"]).flat(),"strict_edit"]),"Unexpected exact edit POST sequence");
+	check(await Bun.secrets.get(slot)===master&&await Bun.secrets.get(slot2)===master2&&await Bun.secrets.get(stock)===null,"Edit vault impacted unrelated slot");
+	console.log("Phase16 native exact edit proof: separate v3 attestation, full immutable review, exact BOM/CRLF bytes and before/after SHA, stale/absent/overlap/style/deny/broad/cancel/ignored/hardlink/missing/vault-loss refused.");
 	client=new Client("approved_file_read_write",session);const resumed=await client.connect();check(resumed.sessionFile===s.sessionFile&&JSON.stringify(await client.call("get_messages")).includes("BUNDLED_WRITE"),"Session history not restored");
 	let lossRequestCount=-1;
 	await client.prompt("BUNDLED_LOSS","write",{path:"lost.txt",content:"Must never write after vault loss."},async()=>{
@@ -405,7 +498,7 @@ try{
 	const unavailable=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true,"",1));
 	check(unavailable.status==="unavailable_vault"&&unavailable.profileId===id,"Missing vault status not refused");
 	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
-	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","read","result","write","result","read","result","write","result","write","result","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
+	check(JSON.stringify(reqs.slice(0,phase16Start).concat(reqs.slice(phase16End)))===JSON.stringify(["text","read","result","read","result","write","result","read","result","write","result","write","result","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
 	check(unexpectedProbes.length===0&&discoveryProbes.size===0,"Unexpected non-chat/discovery request: "+JSON.stringify(unexpectedProbes));
 	check(blockedProxyRequests===0,"Unexpected blocked proxy attempts (sanitized, never forwarded): "+JSON.stringify(proxyAttempts));
 	console.log("Native raw RPC embedded mentions refused in readonly + approved file mode; literal bare atom reached selected endpoint without expansion.");
@@ -418,7 +511,7 @@ try{
 	if(client)await client.stop();
 	server.stop(true);proxy.stop(true);redirectTrap.stop(true);
 	try{
-		for(const [did,s,expected] of [[attempted,slot,master],[attempted2,slot2,master2],[ownedBad,slotBad,badMaster]] as const){
+		for(const [did,s,expected] of [[attempted,slot,master],[attempted2,slot2,master2],[attempted3,slot3,master3],[ownedBad,slotBad,badMaster]] as const){
    if(!did)continue;
    const current=await Bun.secrets.get(s);
    if(current===null)continue;
