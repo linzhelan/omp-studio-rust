@@ -131,6 +131,9 @@ cargo build --release --locked
 - [x] 第九轮：真实新手提示、持久关闭/恢复、直接设置和本地项目入口，未测试模型准确提示。
 - [x] 第九轮：逐服务配置身份与有界 MCP 诊断历史，实际原生本地工具/失败/取消与变更失效。
 - [x] 第九轮：真实终端所选输出本地预览、确认只追加草稿，切屏身份保护、无自动发送。
-- [ ] 第九版 0.1.7 完整最终 Windows/Linux 构建与发布验收；独立严格凭据已在真实 Windows/Linux 打包运行时验证指定模型与受控工具，Rust adapter 和安全 GUI 仍需实际验证。
+- [x] 第九版 0.1.7 完整最终 Windows/Linux 构建、真实安装升级和完整下载发布验收。
+- [ ] 独立严格凭据已在真实 Windows/Linux 打包运行时及 Windows Rust adapter 验证指定模型与受控工具，安全 GUI 仍需实际验证。
 
 - [x] 第九版最终源 191 项常规测试、13 项真实独立 Runtime/合成 fixture 通过；完整发行验收仍待 Windows/Linux 构建。
+
+第九版 0.1.7 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f7ac88eb)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230178125)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230178168)。下一轮继续安全 GUI、文件选区引用、插件安全管理和真实快捷键验收。

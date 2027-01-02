@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第九轮 0.1.7 候选）
+## 当前验收总览（第九版 0.1.7）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -303,6 +303,14 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [终端选区到草稿](TERMINAL-QUOTE.md)：实际 GPUI 本地 sh 输出中 @ 和 U+202E，空选区、显式预览/取消、切换 tab / session / project 作废，确认只追加到对应独立草稿；10 个持久化检查始终 0 条已发送消息。未把输出自动送给模型。
 - [独立严格 Runtime](https://github.com/linzhelan/omp-studio-rust/commit/d76d4f97852bc8235ade911dd1e08ac7236bf938)：实际 Windows/Linux 包装器经系统凭据库真实验收只向选定配置的本地模型发六个预期 POST、无其它代理尝试；批准受限文件读写及故障拒绝。仍需 Rust adapter 实际端到端和显式受控 GUI，当前发布不启用严格密钥录入。
 
-最终 0.1.7 源码格式、全目标检查、Clippy 和 191 项常规测试（0 failed、15 ignored）通过；13 项实际集成测试全部单独通过：旧原生分支/对话/Git AI/MCP 会话/Agent Hub/真实 journal 恢复/模型目录/插件选择性解析/合成崩溃/官方 Runtime 安装与新增逐服务 MCP native diagnostic fixture（8.28 秒）。后者真实两个同名 scope、失败阶段、实际启动后取消、变更定义拒绝未启动、无未选中服务调用。Runtime 安装/诊断 42.20 秒。全部隔离 profile、本地合成模型/服务，无生产模型调用；最终 release 构建及 Windows MSI 验收仍进行中。
+最终 0.1.7 源码格式、全目标检查、Clippy 和 191 项常规测试（0 failed、15 ignored）通过；13 项实际集成测试全部单独通过：旧原生分支/对话/Git AI/MCP 会话/Agent Hub/真实 journal 恢复/模型目录/插件选择性解析/合成崩溃/官方 Runtime 安装与新增逐服务 MCP native diagnostic fixture（8.28 秒）。后者真实两个同名 scope、失败阶段、实际启动后取消、变更定义拒绝未启动、无未选中服务调用。Runtime 安装/诊断 42.20 秒。全部隔离 profile、本地合成模型/服务，无生产模型调用；最终 release 构建及真实 Windows MSI 验收已通过。
 
 最终同一 0.1.7 Rust 源码 Linux `cargo build --release --locked` 本地成功（9m22s，二进制 63,586,952 bytes，SHA256 `a8fa3b4112ccb4edd3119b291b71bd9e5d24446f988c6b931cfd2dc44740ed57`）。新隔离合成 profile，1280×850 原生 GPUI 首次工作台及设置真实启动、官方 Runtime 检测绿状态、首屏新手提示、正常 WM_DELETE_WINDOW 退出 0；无模型或真实账号请求。[真实最终 Linux Release 原生首页](phase9-release-home.png)。
+
+### 0.1.7 实际 Windows/Linux 发布验收（f7ac88eb）
+
+- [Windows CI 53230178125](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230178125)：desktop 164841189324 / publish-preview 164843301954 全部通过。Windows 177 passed / 0 failed / 15 ignored，另官方独立 Runtime 安装诊断 1 passed（27.60 秒）。
+- 真正 per-user MSI 安装，六个 payload 文件、版本、快捷方式验证。实际 hosted Windows 原生 GPUI 窗口 96 DPI / PerMonitorV2 awareness=True，920×685、980×700 响应并正常关闭，卸载；工作区 1024×720 限制，较大尺寸跳过，不代表用户不同物理 DPI。实际旧 0.1.6 → 0.1.7 MSI 升级，验证旧版不存在（1605）、升级及卸载后合成配置保留。
+- [Linux CI 53230178168](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230178168) job 164841189761 成功：191 passed / 0 failed / 15 ignored，最终 release build 1m19s。另完整 Linux 本地 release 构建及真实 VM GPUI 窗口、13 项实际独立集成测试通过。
+- 正式 [预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f7ac88eb) 两份官方文件分别实际完整流式下载并独立 SHA256 验证与发布清单一致：MSI 205205504 bytes，`3b807c09d1a44e4fed6c39e4259d9c52cd9e5f7b7e58a783571ae2d49e61de6e`；ZIP 208887574 bytes，`b2a93018fe666f8ece3627509abb13498628c773cd5e4da95c8a6e326a3c3955`，清单 188 bytes，`e4e79788b134effba458d097d971b9b91a2b00184591faecde0f7801e4b360c0`。
+- 独立真实严格 Windows Rust adapter E2E [CI 53230014323](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230014323) 通过：实际经过验证的打包 PE 与系统凭据库、显式读写审批/拒绝、vault 撤回阻断、零其它外联尝试。GUI、发布 pin、真实用户凭据和能力范围还需单独实际验证，未默认开放。

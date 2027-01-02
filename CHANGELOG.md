@@ -1,12 +1,14 @@
 # 更新记录
 
-## 0.1.7 · 第九版 Windows 预览（候选）
+## 0.1.7 · [第九版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f7ac88eb)
 
 - 首页可选三步新手提示：真实 Runtime 状态、项目选择和模型已选/未测试/失败/本次实测状态；一键进入对应设置，不自动请求模型。持久关闭/恢复，新已有会话用户不强制提示。
 - MCP 独立单服务连接测试诊断历史，与实际项目、scope、Runtime、配置指纹绑定；显示真实阶段、耗时、成功/失败/取消以及旧配置失效，不暴露原始敏感诊断或假冒全时在线。
 - 终端明确选区→本地安全预览→当前会话草稿，仅追加用户确认范围，显式转义 OMP 引用和不可见字符，保护会话、项目、终端身份及原草稿，不启动模型或复制剪贴板。
 - 0.1.6 Windows 真实发布版首页截图和空闲/首个窗口基准已补齐。
 - 独立严格凭据 Runtime 已通过真实 Windows/Linux 打包程序的指定模型、零其他外联尝试、受控文件读写及系统密钥库验证；仍需真实 Rust adapter 端到端和有明确范围的 GUI 验收，本版保持官方普通 Runtime，不自动迁移凭据或启用未验证的密钥录入。
+
+- 正式 Windows/Linux 五项门禁通过，Linux 191、Windows 177 项常规测试；真实安装、0.1.6 → 0.1.7 MSI 升级保留配置，完整发布下载 SHA 校验通过。
 
 ## 0.1.6 · [第八版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9)
 
