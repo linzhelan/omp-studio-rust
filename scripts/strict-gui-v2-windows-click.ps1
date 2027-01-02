@@ -89,7 +89,7 @@ function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
         }
         $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
         if (-not $p) { throw "Studio test exited before state $Stage" }
-        if ($v -and $v.stage -in @('install_failed','install_rejected','install_picker_failed','install_download_error','config_failed','session_failed')) {
+        if ($v -and $v.stage -in @('install_failed','install_rejected','install_picker_failed','install_download_error','config_failed','config_preset_invalid','session_failed')) {
             throw "Unexpected native state: $($v.stage)"
         }
         Start-Sleep -Milliseconds 150
@@ -136,6 +136,17 @@ function Find-Main {
     throw 'Owned visible native Studio window not found'
 }
 
+function Wait-OldStudioWindowClosed([IntPtr]$Old) {
+    $until=(Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $until) {
+        if (-not (Is-StudioWindow $Old)) {
+            $script:lastMain=[IntPtr]::Zero
+            return
+        }
+        Start-Sleep -Milliseconds 120
+    }
+    throw 'Previous native Studio dialog did not close'
+}
 function Place-Main {
     $h=Find-Main
     [StrictGuiNative]::ShowWindow($h,9)|Out-Null
@@ -187,7 +198,14 @@ function Click-Control([string]$Id,[string]$Stage) {
                 continue
             }
             $pt=New-Object StrictGuiNative+POINT;$pt.X=[int]$v.x;$pt.Y=[int]$v.y
-            [StrictGuiNative]::ClientToScreen($h,[ref]$pt)|Out-Null
+            if (-not [StrictGuiNative]::ClientToScreen($h,[ref]$pt)) {throw 'Native control screen coordinates unavailable'}
+            $working=[System.Windows.Forms.Screen]::FromHandle($h).WorkingArea
+            # Never click a point hidden below the working area or owned by another window.
+            if (-not $working.Contains($pt.X,$pt.Y) -or [StrictGuiNative]::GetForegroundWindow() -ne $h) {
+                Place-Main
+                Start-Sleep -Milliseconds 300
+                continue
+            }
             [StrictGuiNative]::SetCursorPos($pt.X,$pt.Y)|Out-Null
             Start-Sleep -Milliseconds 220
             [StrictGuiNative]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
@@ -329,8 +347,10 @@ try {
     }
     Wait-Stage 'install_verified' 120
     Capture '04-install-verified.png'
+    $oldInstallWindow=Find-Main
     Click-Control 'strict-configure-after-install' 'install_verified'
     Wait-Stage 'config_form'
+    Wait-OldStudioWindowClosed $oldInstallWindow
     Place-Main
     Capture '05-route.png'
     Click-Control 'strict-review' 'config_form'
@@ -376,8 +396,10 @@ try {
         if (-not $copied) {throw 'Public profile ID copy mismatch'}
     }
     if ($SessionFlow) {
+        $oldConfigWindow=Find-Main
         Click-Control 'strict-launch-session' 'config_complete'
         Wait-Stage 'session_window_open' 60
+        Wait-OldStudioWindowClosed $oldConfigWindow
         try { Capture '12-actual-native-strict-session.png' } catch {}
         # Exact native session proof performs actual reviewed HWND button
         # interactions and composer Enter, read/deny/write/loss rules; it

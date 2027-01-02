@@ -138,10 +138,11 @@ impl Backend {
         }
         Ok(())
     }
-    fn report_stage(&self, _stage: &Stage) {
+    fn report_stage(&self, _stage: &Stage, _preset_error: bool) {
         #[cfg(all(test, windows))]
         if let Self::WindowsFixture(fixture) = self {
             let (stage, key_len) = match _stage {
+                Stage::Form if _preset_error => ("config_preset_invalid", 0),
                 Stage::Form => ("config_form", 0),
                 Stage::Review(_) => ("config_review", 0),
                 Stage::Bootstrap(..) => ("config_bootstrap", 0),
@@ -852,12 +853,13 @@ impl Render for Dialog {
         let mut body = col()
             .size_full()
             .min_h_0()
+            .overflow_hidden()
             .bg(white())
             .p_5()
             .gap_3()
             .child(title("独立严格配置 · 实验原型"));
         if !self.handoff {
-            self.backend.report_stage(&self.stage);
+            self.backend.report_stage(&self.stage, self.preset_error);
         }
         if self.backend.real_fixture() {
             body = body.child(pill("真实固定 Windows 实验 OMP · hosted 合成凭据测试"));
@@ -867,7 +869,7 @@ impl Render for Dialog {
         if !self.backend.permitted() {
             return body.child(text("尚未启用；不会采集秘密或启动运行时。"));
         }
-        let mut content = col().gap_3().min_w_0();
+        let mut content = col().gap_3().min_w_0().w_full();
         if !matches!(self.stage, Stage::Failed(_, Failure::RouteContainsSecret)) {
             if let Some(route) = self.stage.route() {
                 content = content.child(route_card(route));
@@ -881,19 +883,19 @@ impl Render for Dialog {
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-new","创建新专用配置",!self.existing,|s,_,cx|{s.existing=false;cx.notify();}))
                         .child(action(cx,"strict-existing","打开已有专用配置",self.existing,|s,_,cx|{s.existing=true;cx.notify();})))
-                    .when(self.existing,|d|d.child(hint("必须输入已知 64 位专用配置 ID，且重新审核相同项目、服务商、模型与地址；不使用普通 OMP 的数据库。")).child(Input::new(&self.profile_id)))
+                    .when(self.existing,|d|d.child(hint("必须输入已知 64 位专用配置 ID，且重新审核相同项目、服务商、模型与地址；不使用普通 OMP 的数据库。")).child(Input::new(&self.profile_id).w_full()))
                     .child(hint("兼容接口预设（更换清空模型与限制，不查询、不登录）"))
                     .child(row().flex_wrap().gap_2().children(StrictRoutePreset::ALL.into_iter().map(|preset| {
                         action(cx, preset_control_id(preset), preset_button_label(preset), self.preset == preset, move |s,w,cx| s.choose_preset(preset,w,cx))
                     })))
                     .child(hint(format!("{}：{}", self.preset.label(), self.preset.description())))
                     .when(self.preset_error, |d| d.child(text("服务商 ID 或 Base URL 不符合当前预设。请核对；自定义地址请选择自定义。Ollama 仅允许数字环回 /v1。").text_color(rgb(RED))))
-                    .child(hint("服务商 ID（非密钥）")).child(Input::new(&self.provider))
-                    .child(hint("模型 ID")).child(Input::new(&self.model))
-                    .child(hint("Base URL（无用户名、密码、查询参数或密钥）")).child(Input::new(&self.endpoint))
+                    .child(hint("服务商 ID（非密钥）")).child(Input::new(&self.provider).w_full())
+                    .child(hint("模型 ID")).child(Input::new(&self.model).w_full())
+                    .child(hint("Base URL（无用户名、密码、查询参数或密钥）")).child(Input::new(&self.endpoint).w_full())
                     .child(row().gap_3()
-                        .child(col().flex_1().child(hint("上下文 Token")).child(Input::new(&self.context)))
-                        .child(col().flex_1().child(hint("最大输出 Token")).child(Input::new(&self.output))))
+                        .child(col().flex_1().child(hint("上下文 Token")).child(Input::new(&self.context).w_full()))
+                        .child(col().flex_1().child(hint("最大输出 Token")).child(Input::new(&self.output).w_full())))
                     .child(hint("当前仅支持项目内读写文件、逐次审批。不提供未验证的只读模式。"));
             }
             Stage::Review(_) => {
@@ -985,18 +987,30 @@ impl Render for Dialog {
             div()
                 .id("strict-prototype-scroll")
                 .min_h_0()
+                .min_w_0()
+                .w_full()
                 .flex_1()
                 .overflow_y_scroll()
                 .child(content),
         )
         .when(matches!(self.stage, Stage::Form), |d| {
-            d.child(action(
-                cx,
-                "strict-review",
-                "审核配置",
-                true,
-                |s, _, cx| s.review(cx),
-            ))
+            d.child(
+                row()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(
+                        action(cx, "strict-review", "审核配置", true, |s, _, cx| {
+                            s.review(cx)
+                        })
+                        .flex_1(),
+                    )
+                    .child(
+                        action(cx, "strict-form-cancel", "取消", false, |_, w, _| {
+                            w.remove_window()
+                        })
+                        .flex_shrink_0(),
+                    ),
+            )
         })
     }
 }
@@ -1011,7 +1025,9 @@ fn open_window(backend: Backend, cx: &mut App) -> StrictResult<()> {
     if !backend.permitted() {
         return Err(Failure::Disabled);
     }
-    let bounds = Bounds::centered(None, size(px(780.), px(760.)), cx);
+    // Keep the review footer within common laptop working areas; the route
+    // fields scroll independently on smaller or high-DPI displays.
+    let bounds = Bounds::centered(None, size(px(860.), px(620.)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1073,6 +1089,11 @@ mod tests {
     }
     #[test]
     fn explicit_route_and_masked_key_rules() {
+        assert!(
+            crate::strict_route_presets::StrictRoutePreset::Custom
+                .validate_route("studio", "http://127.0.0.1:53123/v1")
+                .is_ok()
+        );
         let r = Route::validate(
             "studio",
             "test",
