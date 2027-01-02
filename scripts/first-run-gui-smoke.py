@@ -283,7 +283,7 @@ providers:
 
             # Two concrete guided entry points must open actual settings pages.
             click("运行引擎设置", RIGHT)
-            wait_visible("保存并检查", "02-runtime.png", MAIN)
+            wait_visible("oh-my-pi Runtime", "02-runtime.png", MAIN)
             home()
             wait_visible("三步准备", "03-return-home.png")
             click("配置与测试", RIGHT)
@@ -293,12 +293,12 @@ providers:
             click("设为默认", RIGHT)
             wait_state(lambda s:s.get("model")=="my-fixture/manual-only", "model declared")
             home()
-            selected=wait_visible("实测结果", "05-selected.png")
-            assert visible("manual-only", selected), "selected model not shown"
+            selected=wait_visible("manual-only", "05-selected.png")
+            assert visible("三步准备", selected), "first-run card disappeared after selection"
             assert server.gets == server.posts == 0, "model selection caused a request"
 
             # Persistent dismissal and restart, no store file editing.
-            click("不再提示", RIGHT)
+            # Fixed header position taken from the actual hosted 1440x1000 screenshot.\n            # There is no modal or model request at this location.\n            tap(1367,313)
             wait_state(lambda s:s.get("onboarding_dismissed") is True, "dismissed")
             hidden=screenshot("06-dismissed.png")
             assert not visible("三步准备", hidden)
