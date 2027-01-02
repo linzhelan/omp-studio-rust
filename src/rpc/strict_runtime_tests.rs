@@ -511,18 +511,18 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
 /// the initially empty synthetic vault slot; Rust never reads the master key.
 #[cfg(windows)]
 #[test]
-#[ignore = "requires guarded hosted-only bundled artifact/vault fixture"]
-fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
+#[ignore = "requires separately reviewed hosted-only v2 bundled artifact and isolated vault fixture"]
+fn actual_bundled_windows_dedicated_v2_adapter_read_write_and_vault_loss() {
     run_actual_bundled_windows_adapter(false)
 }
 #[cfg(windows)]
 #[test]
-#[ignore = "requires separately reviewed hosted-only v2 bundled artifact and isolated vault fixture"]
-fn actual_bundled_windows_dedicated_v2_adapter_read_write_and_vault_loss() {
+#[ignore = "explicit verified published release, disposable hosted synthetic v2 vault only"]
+fn actual_bundled_windows_dedicated_v2_published_install_and_vault_loss() {
     run_actual_bundled_windows_adapter(true)
 }
 #[cfg(windows)]
-fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
+fn run_actual_bundled_windows_adapter(published_release: bool) {
     use std::net::{SocketAddr, TcpStream};
     assert!(disposable_hosted(), "fresh hosted Windows runner required");
     assert!(
@@ -561,7 +561,57 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
     let install_started = Instant::now();
-    let pin = if dedicated_v2 {
+    let pin = if published_release {
+        let pin = reviewed_pin().expect("exact reviewed published Windows v2");
+        assert_eq!(pin.protocol, VaultProtocol::DedicatedV2);
+        assert!(pin.published_provenance_reviewed && pin.vault_lifecycle_reviewed);
+        assert_eq!((pin.sha256, pin.size), (digest, size));
+        assert_eq!(
+            pin.source_commit,
+            std::env::var("OMP_STRICT_FIXTURE_COMMIT").unwrap()
+        );
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        let stock = studio.join("omp.exe");
+        fs::write(&stock, b"ordinary synthetic marker").unwrap();
+        let legacy = studio.join(ROOT_NAME).join("runtime");
+        fs::create_dir_all(&legacy).unwrap();
+        let legacy_file = legacy.join("omp-windows-x64.exe");
+        fs::write(&legacy_file, b"legacy synthetic marker").unwrap();
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Missing
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("reviewed published install"),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Verified
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected)
+                .expect("idempotent reviewed published install"),
+            RuntimeInstallOutcome::AlreadyVerified
+        );
+        assert_eq!(fs::read(&stock).unwrap(), b"ordinary synthetic marker");
+        assert_eq!(fs::read(&legacy_file).unwrap(), b"legacy synthetic marker");
+        strict_acl::verify_directory(&studio.join(ROOT_NAME_V2), true).unwrap();
+        strict_acl::verify_file(
+            &studio
+                .join(ROOT_NAME_V2)
+                .join("runtime")
+                .join(pin.file_name),
+        )
+        .unwrap();
+        println!(
+            "actual reviewed published v2 Windows release installed, idempotent, v1 and stock untouched"
+        );
+        pin
+    } else {
         let source_commit =
             std::env::var("OMP_STRICT_FIXTURE_COMMIT").expect("exact v2 fixture source identity");
         assert!(source_commit.len() == 40 && source_commit.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -592,32 +642,6 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
             RuntimeInstallState::Verified
         );
         println!("actual v2 fixture PE exact bytes installed, not production pin");
-        pin
-    } else {
-        let pin = reviewed_pin().expect("reviewed Windows release");
-        assert_eq!(pin.sha256, digest);
-        assert_eq!(pin.size, size);
-        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
-            .canonicalize()
-            .unwrap();
-        assert!(selected.starts_with(&temp));
-        assert_eq!(
-            Manager::installed_state(&studio),
-            RuntimeInstallState::Missing
-        );
-        assert_eq!(
-            Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
-            RuntimeInstallOutcome::Installed
-        );
-        assert_eq!(
-            Manager::installed_state(&studio),
-            RuntimeInstallState::Verified
-        );
-        assert_eq!(
-            Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
-            RuntimeInstallOutcome::AlreadyVerified
-        );
-        println!("actual reviewed Windows release verified installed without stock replacement");
         pin
     };
     println!(
@@ -657,26 +681,23 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
             .expect("explicit loopback route"),
         )
         .expect("dedicated profile review");
-    assert_eq!(review.creates_dedicated_vault(), dedicated_v2);
-    if dedicated_v2 {
-        signal(port, "/fixture/expect-profile", review.profile_id());
-    }
+    assert!(review.creates_dedicated_vault());
+    signal(port, "/fixture/expect-profile", review.profile_id());
     let profile = review
         .confirm_bootstrap()
         .expect("bundled encrypted bootstrap and exact status");
-    if dedicated_v2 {
-        signal(port, "/fixture/verify-master", "");
-        println!("actual v2 dedicated master created natively without stock provisioning");
-    }
+    signal(port, "/fixture/verify-master", "");
+    println!("actual v2 dedicated master created natively without stock provisioning");
     println!(
         "actual strict adapter bootstrap/status verified; phase ms={}",
         bootstrap_started.elapsed().as_millis()
     );
     let import_started = Instant::now();
-    let mut entry = profile
+    let reviewed_import = profile
         .review_import()
-        .expect("exact preflight before review")
-        .confirm();
+        .expect("exact preflight before review");
+    assert!(reviewed_import.uses_dedicated_vault());
+    let mut entry = reviewed_import.confirm();
     assert!(entry.push("synthetic-bundled-adapter-key-not-real"));
     let mut profile = entry
         .submit()
@@ -749,7 +770,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         .prompt("ADAPTER_TEXT")
         .expect("literal prompt accepted");
     settle(&mut session, Some("Bundled adapter text."));
-    if dedicated_v2 {
+    {
         session
             .prompt("ADAPTER_EMPTY")
             .expect("explicit empty-response prompt");
@@ -891,6 +912,22 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
             }
         }
     }
+    if published_release {
+        assert_eq!(
+            fs::read(studio.join("omp.exe")).unwrap(),
+            b"ordinary synthetic marker"
+        );
+        assert_eq!(
+            fs::read(
+                studio
+                    .join(ROOT_NAME)
+                    .join("runtime")
+                    .join("omp-windows-x64.exe")
+            )
+            .unwrap(),
+            b"legacy synthetic marker"
+        );
+    }
     assert!(!production_available());
     println!(
         "actual bundled strict adapter verified vault loss refused file write and subsequent inference"
@@ -902,12 +939,28 @@ fn reviewed_release_is_install_only_until_gui_gate() {
     assert!(!production_available());
     if cfg!(all(windows, target_arch = "x86_64")) {
         let release = reviewed_runtime_release().unwrap();
-        assert_eq!(release.tag(), "experimental-omp-v19.9.2-strict-phase11");
+        assert_eq!(release.tag(), "experimental-omp-v19.9.2-strict-phase14");
         assert_eq!(release.file_name(), "omp-windows-x64.exe");
-        assert_eq!(release.size(), 394653184);
+        assert_eq!(
+            release.installed_file_name(),
+            "omp-dedicated-v2-windows-x64.exe"
+        );
+        assert_eq!(
+            release.managed_destination_label(),
+            "strict-managed-v2/runtime/omp-dedicated-v2-windows-x64.exe"
+        );
+        assert_eq!(
+            release.source_commit(),
+            "11a7a7ea65c56281d63f6ec72007992420fcb251"
+        );
+        assert_eq!(
+            release.release_url(),
+            "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase14"
+        );
+        assert_eq!(release.size(), 394700800);
         assert_eq!(
             release.sha256(),
-            "d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42"
+            "8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f"
         );
     } else {
         assert!(reviewed_runtime_release().is_none());
