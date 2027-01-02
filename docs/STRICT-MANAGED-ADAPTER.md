@@ -50,3 +50,12 @@
 - `cargo fmt --check`、`git diff --check` 和 `cargo metadata --locked --offline --no-deps` 通过。
 
 独立源码分支触发 Linux/Windows Studio 测试工作流，仅测试，不打包发布，不批准 production gate。实际 CI 结论以对应运行记录为准。
+
+## Phase11 explicit model endpoint adaptation（仍禁用）
+
+Phase11 实验 runtime 不再允许默默选择内置 provider 默认端点：只接受明确 models 配置中的指定 provider/model、`api: openai-completions`、HTTPS 或明确本机 loopback HTTP；选定 origin 与 `/models` / `/chat/completions` 的 fetch 路由受限。宿主相应改为先审核明确 canonical base URL、provider、model 及 context/max token 限值，再建立新专用 profile（manifest schema 2，不迁移旧实验记录）。
+
+- 拒绝 URL userinfo/query/fragment、非 loopback HTTP、替代 loopback IP 拼写、转义/路径绕行和重复斜杠。明确显示规范化 URL；不会默默选取普通 OMP 默认模型/端点，也不声称 DNS、同 OS 用户进程或系统网络级硬隔离。
+- bootstrap 成功之后、无秘密 status 之前，只生成属于此 managed profile 的确定性 `models.yml` / `config.yml`（OpenAI-completions，一个 provider/model、明确 base URL 和 token 限值，无 key/header/broker/OAuth）。记录精确 SHA-256，任何额外/篡改的模型或配置覆盖均拒绝；reopen 必须传入明确已审核同一 project/provider/model/endpoint/limits 并匹配 manifest 与文件摘要。无 route 修改、silent fallback、普通 profile 迁移入口。不为未知模型捏造定价，严格费用/UI 整合仍未启用。
+- `get_state` 还必须报告同一 normalized base URL 和 `model.api=openai-completions`。实际 hosted bundled E2E 使用该相同 host route writer，仅闭环 refusal proxy 仍是 `cfg(all(test,windows))` 专用测试辅助；不再使用独立模型配置绕过例外。
+- Windows GNU all-targets check、Linux 纯单测 3/3、真实 synthetic subprocess 2/2（含 route/hash 不匹配及 wrong API/endpoint 拒绝）、fmt/diff 通过。Phase11 完整 Windows/Linux bundled positive 尚待最终成功；正式 signed/reviewed artifact pin 继续 None。任何 unsigned 实验 artifact 仅在实际正向验收成功后可作为严格固定测试输入，而非发布签名/正式包。

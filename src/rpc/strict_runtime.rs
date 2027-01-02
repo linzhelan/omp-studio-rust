@@ -279,9 +279,12 @@ impl Runtime {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
+pub(crate) struct Selection {
     provider: String,
     model: String,
+    endpoint: String,
+    context_window: u32,
+    max_tokens: u32,
 }
 fn provider_ok(s: &str) -> bool {
     !s.is_empty()
@@ -296,18 +299,192 @@ fn model_ok(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
+/// Phase11's native origin fence accepts explicit OpenAI-completions routes,
+/// HTTPS (or literal loopback HTTP), no userinfo/query/fragment. Host narrows
+/// path syntax further so reviewed and observed routes cannot differ by URL
+/// traversal, escapes or normalization. This is not a DNS/network sandbox.
+pub(super) fn endpoint(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || !raw.bytes().all(|b| (33..=126).contains(&b))
+        || raw.contains(['@', '?', '#', '%', '\\'])
+    {
+        return Err(Failure::Input);
+    }
+    let (http, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(Failure::Input);
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        return Err(Failure::Input);
+    }
+    if http {
+        // Do not accept alternate IP spellings that become loopback only
+        // after URL parsing. The explicit review displays the normalized URL.
+        let explicit = ["127.0.0.1", "localhost", "[::1]"].into_iter().any(|host| {
+            authority == host
+                || authority
+                    .strip_prefix(host)
+                    .is_some_and(|tail| tail.starts_with(':'))
+        });
+        if !explicit {
+            return Err(Failure::Input);
+        }
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if !path.is_empty()
+        && path.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+        })
+    {
+        return Err(Failure::Input);
+    }
+    // A path of "/" after stripping the first slash would be a double
+    // slash in the raw URL. Reject this ambiguous route too.
+    if rest.contains("//") {
+        return Err(Failure::Input);
+    }
+    let url = url::Url::parse(raw).map_err(|_| Failure::Input)?;
+    let host = url.host_str().ok_or(Failure::Input)?;
+    if url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (http && !matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Err(Failure::Input);
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
 impl Selection {
-    fn new(provider: &str, model: &str) -> Result<Self> {
-        if !provider_ok(provider) || !model_ok(model) {
+    pub(crate) fn new(
+        provider: &str,
+        model: &str,
+        base_url: &str,
+        context_window: u32,
+        max_tokens: u32,
+    ) -> Result<Self> {
+        if !provider_ok(provider)
+            || !model_ok(model)
+            || !(1024..=4_000_000).contains(&context_window)
+            || max_tokens == 0
+            || max_tokens > context_window
+            || max_tokens > 131_072
+        {
             return Err(Failure::Input);
         }
         Ok(Self {
             provider: provider.into(),
             model: model.into(),
+            endpoint: endpoint(base_url)?,
+            context_window,
+            max_tokens,
         })
     }
     fn wire(&self) -> String {
         format!("{}/{}", self.provider, self.model)
+    }
+    pub(crate) fn base_url(&self) -> &str {
+        &self.endpoint
+    }
+    pub(crate) fn model_limits(&self) -> (u32, u32) {
+        (self.context_window, self.max_tokens)
+    }
+    fn validate(&self) -> Result<()> {
+        if Self::new(
+            &self.provider,
+            &self.model,
+            &self.endpoint,
+            self.context_window,
+            self.max_tokens,
+        )? != *self
+        {
+            return Err(Failure::Profile);
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteFingerprint {
+    models: [u8; 32],
+    config: [u8; 32],
+}
+struct RouteFiles {
+    models: Vec<u8>,
+    config: Vec<u8>,
+    fingerprint: RouteFingerprint,
+}
+impl RouteFiles {
+    fn new(selection: &Selection) -> Result<Self> {
+        selection.validate()?;
+        // Only the explicitly reviewed provider/model/endpoint. No headers,
+        // credential literals, env references, broker, OAuth or discovery.
+        let models = serde_json::to_vec(&serde_json::json!({
+            "providers": { (selection.provider.clone()): {
+                "baseUrl": selection.endpoint, "api": "openai-completions", "auth": "apiKey",
+                "models": [{"id": selection.model, "name": selection.model, "reasoning": false,
+                    "input": ["text"], "contextWindow": selection.context_window,
+                    "maxTokens": selection.max_tokens}]
+            }}
+        }))
+        .map_err(|_| Failure::Profile)?;
+        // No cost invented by the host: the strict adapter has no usage/billing
+        // integration. Native --approval-mode always-ask remains mandatory.
+        let config = serde_json::to_vec(&serde_json::json!({
+            "modelRoles": {"default":selection.wire()},
+            "retry":{"enabled":false},"compaction":{"enabled":false},
+            "marketplace":{"autoUpdate":"off"}
+        }))
+        .map_err(|_| Failure::Profile)?;
+        if models.len() > 8192 || config.len() > 8192 {
+            return Err(Failure::Profile);
+        }
+        let fingerprint = RouteFingerprint {
+            models: Sha256::digest(&models).into(),
+            config: Sha256::digest(&config).into(),
+        };
+        Ok(Self {
+            models,
+            config,
+            fingerprint,
+        })
+    }
+    fn create(&self, dir: &Path) -> Result<()> {
+        for (name, bytes) in [("models.yml", &self.models), ("config.yml", &self.config)] {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))
+                .map_err(|_| Failure::Profile)?;
+            out.write_all(bytes).map_err(|_| Failure::Profile)?;
+            out.sync_all().map_err(|_| Failure::Profile)?;
+        }
+        self.fingerprint.verify(dir)
+    }
+}
+impl RouteFingerprint {
+    fn verify(&self, dir: &Path) -> Result<()> {
+        for (name, expected) in [("models.yml", self.models), ("config.yml", self.config)] {
+            let path = dir.join(name);
+            let meta = plain(&path, false)?;
+            if meta.len() > 8192 {
+                return Err(Failure::Profile);
+            }
+            let mut file = File::open(path).map_err(|_| Failure::Profile)?;
+            if hash_file(&mut file, meta.len())? != expected {
+                return Err(Failure::Profile);
+            }
+        }
+        Ok(())
     }
 }
 fn valid_id(id: &str) -> bool {
@@ -332,6 +509,7 @@ struct Manifest {
     source_commit: String,
     digest: [u8; 32],
     selection: Selection,
+    route: RouteFingerprint,
     project: PathBuf,
 }
 struct Layout {
@@ -344,8 +522,9 @@ struct Layout {
     tmp: PathBuf,
     natives: PathBuf,
     sterile: PathBuf,
+    route: Option<RouteFingerprint>,
     #[cfg(all(test, windows))]
-    fixture_route: Option<BundledFixtureRoute>,
+    fixture_proxy_port: Option<u16>,
 }
 impl Layout {
     fn at(root: PathBuf) -> Self {
@@ -358,12 +537,13 @@ impl Layout {
             tmp: root.join("tmp"),
             natives: root.join("natives"),
             sterile: root.join("sterile"),
+            route: None,
             #[cfg(all(test, windows))]
-            fixture_route: None,
+            fixture_proxy_port: None,
             root,
         }
     }
-    fn verify(&self) -> Result<()> {
+    fn verify_dirs(&self) -> Result<()> {
         for path in [
             &self.root,
             &self.agent,
@@ -377,13 +557,17 @@ impl Layout {
         ] {
             private_existing(path)?;
         }
-        // No agent-dir dotenv, external model URLs, brokers, custom settings
-        // or extension overlays until their complete route is separately reviewed.
+        Ok(())
+    }
+    fn verify(&self) -> Result<()> {
+        self.verify_dirs()?;
+        // Only the deterministic model/config files for the explicitly
+        // reviewed route are allowed. No dotenv, alternate model definitions,
+        // brokers, arbitrary settings or extension overlays.
         for path in [&self.agent, &self.home, &self.config, &self.sterile] {
-            #[cfg(all(test, windows))]
             if path == &self.agent {
-                if let Some(fixture) = &self.fixture_route {
-                    fixture.verify(path)?;
+                if let Some(route) = &self.route {
+                    route.verify(path)?;
                     no_overlay_with(path, true, |_, name| {
                         Ok(matches!(name, "models.yml" | "config.yml"))
                     })?;
@@ -428,7 +612,7 @@ fn no_overlay(path: &Path, managed: bool) -> Result<()> {
 fn no_overlay_with(
     path: &Path,
     managed: bool,
-    allow_fixture: impl Fn(&Path, &str) -> Result<bool>,
+    allow_managed_route: impl Fn(&Path, &str) -> Result<bool>,
 ) -> Result<()> {
     // Inspect names only, never user .env contents. Conservative denial of
     // project/profile config sources known to influence OMP at launch.
@@ -462,7 +646,7 @@ fn no_overlay_with(
                         | "skills"
                 ))
         {
-            if !allow_fixture(path, name)? {
+            if !allow_managed_route(path, name)? {
                 return Err(Failure::Profile);
             }
         }
@@ -525,34 +709,43 @@ impl Manager {
     pub(crate) fn plan_fresh(
         self,
         project: &Path,
-        provider: &str,
-        model: &str,
+        selection: Selection,
     ) -> Result<BootstrapReview> {
         let p = check_project(project, &self.studio)?;
-        let selection = Selection::new(provider, model)?;
+        let route = RouteFiles::new(&selection)?.fingerprint;
         let id = fresh_id();
         Ok(BootstrapReview {
             manager: self,
             manifest: Manifest {
-                schema: 1,
+                schema: 2,
                 id,
                 release: String::new(),
                 source_commit: String::new(),
                 digest: [0; 32],
                 selection,
+                route,
                 project: p,
             },
         })
     }
-    /// Only a dedicated, previously bootstrapped ID; no arbitrary profile path.
-    pub(crate) fn open_existing(self, id: &str) -> Result<Profile> {
+    /// Only a dedicated previously bootstrapped ID, explicitly reviewed
+    /// current project and endpoint/model selection. Never silently reinterpret
+    /// a changed manifest as consent to a different credential destination.
+    pub(crate) fn open_existing(
+        self,
+        id: &str,
+        project: &Path,
+        reviewed: &Selection,
+    ) -> Result<Profile> {
         if !valid_id(id) {
             return Err(Failure::Profile);
         }
+        reviewed.validate()?;
+        let project = check_project(project, &self.studio)?;
         let profiles = self.base.join("profiles");
         private_existing(&profiles)?;
-        let layout = Layout::at(profiles.join(id));
-        layout.verify()?;
+        let mut layout = Layout::at(profiles.join(id));
+        layout.verify_dirs()?;
         let lock = acquire_lock(&layout.root)?;
         let path = layout.root.join("manifest.json");
         plain(&path, false)?;
@@ -566,17 +759,19 @@ impl Manager {
             return Err(Failure::Profile);
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Failure::Profile)?;
-        if manifest.schema != 1
+        if manifest.schema != 2
             || manifest.id != id
             || manifest.release != self.runtime.pin.release
             || manifest.source_commit != self.runtime.pin.source_commit
             || manifest.digest != self.runtime.pin.sha256
-            || Selection::new(&manifest.selection.provider, &manifest.selection.model)?
-                != manifest.selection
-            || check_project(&manifest.project, &self.studio)? != manifest.project
+            || manifest.selection != *reviewed
+            || manifest.project != project
+            || RouteFiles::new(&manifest.selection)?.fingerprint != manifest.route
         {
             return Err(Failure::Profile);
         }
+        layout.route = Some(manifest.route.clone());
+        layout.verify()?;
         let mut profile = Profile {
             manager: self,
             layout,
@@ -600,6 +795,12 @@ impl BootstrapReview {
     }
     pub(crate) fn model(&self) -> String {
         self.manifest.selection.wire()
+    }
+    pub(crate) fn endpoint(&self) -> &str {
+        self.manifest.selection.base_url()
+    }
+    pub(crate) fn model_limits(&self) -> (u32, u32) {
+        self.manifest.selection.model_limits()
     }
     /// Explicit confirmation. Fresh private directories only, never migrate or
     /// overwrite an existing profile. Ambiguous failures retain the directory.
@@ -628,6 +829,12 @@ impl BootstrapReview {
         if !result.success || !result.stdout.is_empty() || strip_line(&result.stderr) != BOOT_OK {
             return Err(Failure::Unconfirmed);
         }
+        let route = RouteFiles::new(&profile.manifest.selection)?;
+        if route.fingerprint != profile.manifest.route {
+            return Err(Failure::Profile);
+        }
+        route.create(&profile.layout.agent)?;
+        profile.layout.route = Some(route.fingerprint);
         profile.verify_status()?;
         profile.manifest.release = profile.manager.runtime.pin.release.into();
         profile.manifest.source_commit = profile.manager.runtime.pin.source_commit.into();
@@ -659,7 +866,8 @@ impl Profile {
         Ok(())
     }
     fn verify_status(&mut self) -> Result<()> {
-        // Future contract; current strict experimental OMP has no such command.
+        // Native strict status contract. Positive artifact provenance and the
+        // reviewed production pin remain an independent gate.
         let args = [
             "auth".into(),
             "studio-strict-status".into(),
@@ -722,8 +930,8 @@ impl Profile {
         }
         #[cfg(all(test, windows))]
         if rpc {
-            if let Some(fixture) = &self.layout.fixture_route {
-                let proxy = format!("http://127.0.0.1:{}", fixture.proxy_port);
+            if let Some(port) = self.layout.fixture_proxy_port {
+                let proxy = format!("http://127.0.0.1:{port}");
                 for key in [
                     "HTTP_PROXY",
                     "HTTPS_PROXY",
@@ -769,32 +977,9 @@ impl Profile {
         Ok(cmd)
     }
 }
-// Explicit hosted test-only route. Production does not compile this field,
-// writer, exception, or proxy injection. Never accept config bytes from a
-// real profile; the fixture writes exact generated non-secret loopback files.
-#[cfg(all(test, windows))]
-struct BundledFixtureRoute {
-    models: [u8; 32],
-    config: [u8; 32],
-    proxy_port: u16,
-}
-#[cfg(all(test, windows))]
-impl BundledFixtureRoute {
-    fn verify(&self, dir: &Path) -> Result<()> {
-        for (name, hash) in [("models.yml", self.models), ("config.yml", self.config)] {
-            let path = dir.join(name);
-            let meta = plain(&path, false)?;
-            if meta.len() > 8192 {
-                return Err(Failure::Profile);
-            }
-            let mut file = File::open(path).map_err(|_| Failure::Profile)?;
-            if hash_file(&mut file, meta.len())? != hash {
-                return Err(Failure::Profile);
-            }
-        }
-        Ok(())
-    }
-}
+// Hosted-only proxy for the actual bundled E2E. Model route files now
+// come from the real explicitly selected managed route writer, not a special
+// fixture overlay exception. No production code inherits these proxy values.
 #[cfg(all(test, windows))]
 fn disposable_hosted() -> bool {
     std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
@@ -804,39 +989,25 @@ fn disposable_hosted() -> bool {
 }
 #[cfg(all(test, windows))]
 impl Profile {
-    fn install_bundled_fixture_route(&mut self, port: u16, proxy_port: u16) -> Result<()> {
+    fn install_bundled_fixture_proxy(&mut self, port: u16, proxy_port: u16) -> Result<()> {
         if !disposable_hosted()
             || port == 0
             || proxy_port == 0
             || port == proxy_port
-            || self.manifest.selection != Selection::new("studio", "test")?
+            || self.manifest.selection
+                != Selection::new(
+                    "studio",
+                    "test",
+                    &format!("http://127.0.0.1:{port}/v1"),
+                    131072,
+                    1024,
+                )?
         {
             return Err(Failure::Disabled);
         }
         self.layout.verify()?;
-        let models = serde_json::to_vec(&serde_json::json!({"providers":{"studio":{
-            "baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions","auth":"apiKey",
-            "models":[{"id":"test","name":"Local synthetic","reasoning":false,"input":["text"],
-                "contextWindow":131072,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]
-        }}})).map_err(|_| Failure::Profile)?;
-        let config = serde_json::to_vec(&serde_json::json!({"modelRoles":{"default":"studio/test"},
-            "retry":{"enabled":false},"compaction":{"enabled":false},"marketplace":{"autoUpdate":"off"},
-            "tools":{"approval":{"read":"allow","write":"allow"}}})).map_err(|_| Failure::Profile)?;
-        for (name, bytes) in [("models.yml", &models), ("config.yml", &config)] {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.layout.agent.join(name))
-                .map_err(|_| Failure::Profile)?;
-            file.write_all(bytes).map_err(|_| Failure::Profile)?;
-            file.sync_all().map_err(|_| Failure::Profile)?;
-        }
-        self.layout.fixture_route = Some(BundledFixtureRoute {
-            models: Sha256::digest(&models).into(),
-            config: Sha256::digest(&config).into(),
-            proxy_port,
-        });
-        self.layout.verify()
+        self.layout.fixture_proxy_port = Some(proxy_port);
+        Ok(())
     }
 }
 
@@ -891,6 +1062,18 @@ pub(crate) struct ImportReview {
 impl ImportReview {
     pub(crate) fn provider(&self) -> &str {
         &self.profile.manifest.selection.provider
+    }
+    pub(crate) fn endpoint(&self) -> &str {
+        self.profile.manifest.selection.base_url()
+    }
+    pub(crate) fn model(&self) -> String {
+        self.profile.manifest.selection.wire()
+    }
+    pub(crate) fn profile_id(&self) -> &str {
+        &self.profile.manifest.id
+    }
+    pub(crate) fn project(&self) -> &Path {
+        &self.profile.manifest.project
     }
     /// Only allocated after explicit review of dedicated profile and provider.
     /// This is not an ordinary GPUI InputState, no clipboard/undo/Debug.

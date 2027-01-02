@@ -26,3 +26,15 @@ bun --no-env-file scripts/strict-adapter-bundled-hosted.ts <exact-experimental-P
 ```
 
 测试 artifact 的 hash 仅是本次测试用可信来源绑定，仍非已签名/认可的正式 package pin。正式 GUI、现有普通配置/CLI、用户凭据迁移、严格会话恢复的发布门禁仍关闭。
+
+## Phase11 显式 endpoint 与自动验收门禁
+
+已将宿主改为 Phase11 runtime 所需的明确 OpenAI-completions base URL/model（见 [专用 adapter](STRICT-MANAGED-ADAPTER.md)），严格检查实际 state API 与精确规范化 URL。host-owned route 文件由实际 managed 代码生成，测试 fixture 不再额外放宽模型/配置 overlay。production pin 永远保持 None，未接 GUI。
+
+`strict-bundled-adapter-e2e.yml` 已准备：仅独立 `phase11-strict-adapter-e2e` 分支的测试 pin 文件变更或手动触发。缺少 pin 直接失败，不访问 fixture vault。正式测试 pin 必须在实际同 run Windows-positive 与 Linux-positive 均成功后才填入，并严格验证 CI run 完整绿色、commit/branch、双方 positive job ID 和 artifact ID/name/ZIP digest/未过期，随后精确下载并校验实际 PE fingerprint、manifest 及 patch/upstream provenance。pin 的 12 字段：`sha,size,workflow,commit,patch,upstream,positiveJob,linuxPositiveJob,artifactId,artifactDigest,artifactName,branch`；仅是本次测试使用的未签名实验 artifact 来源，不是正式签名发布 pin。
+
+Actual Windows Studio 测试目标通过 cargo `--locked` 构建，先验证 3 个常规 gate/endpoint tests，再执行真实 hosted vault 子进程。没有真实用户凭据访问或发布动作。
+
+### Phase11 实际 native packaged 正向通过，开始宿主测试
+
+已独立核验 [run 53229361748](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748)，源码提交 `798ec2505c4da92381bef82c838e3a9551330c8e`，Windows [positive job](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748/job/164839645258)、Linux [positive job](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748/job/164839228542) 及完整 run 均成功。真实 Windows PE 和 Linux ELF 测试报告六次显式 localhost POST、零其它 proxy 尝试/模型目录发现请求、精确 status/CLI markers、原生单次文件审批、history 与 vault 失效；新会话 journal parent 已存在、文件自身尚未创建。Windows 测试 PE 394653184 字节 SHA-256 `d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42`，实验 artifact ID 18437862014。已在 `experiments/strict-adapter/verified-test-artifact.json` 固定**本次仅测试**来源（含 exact archive SHA 与两侧正向 job），触发宿主端到端独立运行。此 unsigned experimental CI artifact 不声称已签名，也未更改生产 pin。是否通过 Rust 实际 bundled adapter 须以新 workflow 结果为准。

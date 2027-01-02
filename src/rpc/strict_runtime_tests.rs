@@ -38,6 +38,79 @@ fn exact_status_marker_requires_identity_schema_and_os_vault() {
     assert!(verify_status(encode(&extra).as_bytes(), &id).is_err());
 }
 
+fn fixture_selection() -> Selection {
+    Selection::new(
+        "studio",
+        "test",
+        "https://fixture.example.invalid/v1",
+        131072,
+        1024,
+    )
+    .unwrap()
+}
+#[test]
+fn explicit_endpoint_contract_and_nonsecret_route() {
+    assert_eq!(
+        endpoint("https://API.EXAMPLE.invalid:443/v1/").unwrap(),
+        "https://api.example.invalid/v1"
+    );
+    assert_eq!(
+        endpoint("http://127.0.0.1:9090/v1").unwrap(),
+        "http://127.0.0.1:9090/v1"
+    );
+    assert!(endpoint("http://localhost:8080/v1").is_ok());
+    assert!(endpoint("http://[::1]:8080/v1").is_ok());
+    for raw in [
+        "",
+        "http://api.example.invalid/v1",
+        "http://localhost.evil.invalid",
+        "http://2130706433/v1",
+        "https://user@api.example.invalid/v1",
+        "https://api.example.invalid/v1?key=secret",
+        "https://api.example.invalid/v1#x",
+        "https://api.example.invalid/a/../v1",
+        "https://api.example.invalid/%2e%2e/v1",
+        "https://api.example.invalid//v1",
+        "https://api.example.invalid/v1\\path",
+    ] {
+        assert!(endpoint(raw).is_err(), "invalid endpoint accepted");
+    }
+    assert!(
+        Selection::new(
+            "studio",
+            "test",
+            "https://api.example.invalid/v1",
+            1024,
+            2048
+        )
+        .is_err()
+    );
+    assert!(
+        Selection::new(
+            "studio",
+            "test",
+            "https://api.example.invalid/v1",
+            131072,
+            0
+        )
+        .is_err()
+    );
+    let chosen = fixture_selection();
+    let route = RouteFiles::new(&chosen).unwrap();
+    let models: serde_json::Value = serde_json::from_slice(&route.models).unwrap();
+    let provider = &models["providers"]["studio"];
+    assert_eq!(provider["baseUrl"], chosen.base_url());
+    assert_eq!(provider["api"], "openai-completions");
+    assert_eq!(provider["auth"], "apiKey");
+    assert_eq!(provider["models"][0]["id"], "test");
+    assert_eq!(provider["models"][0]["contextWindow"], 131072);
+    assert_eq!(provider["models"][0]["maxTokens"], 1024);
+    assert!(provider.get("apiKey").is_none() && provider.get("headers").is_none());
+    assert_eq!(
+        RouteFiles::new(&chosen).unwrap().fingerprint,
+        route.fingerprint
+    );
+}
 #[cfg(unix)]
 const FAKE: &str = r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -76,6 +149,11 @@ assert a[:3]==["--mode","rpc-ui","--session-id"]
 session=a[3]
 assert a[4:]==["--no-tools","--tools","read,write","--approval-mode","always-ask","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"]
 assert db.read_text()==profile+" imported"
+configured=json.loads((agent/"models.yml").read_text())
+assert list(configured["providers"])==["studio"]
+provider=configured["providers"]["studio"]
+assert provider["api"]=="openai-completions" and provider["auth"]=="apiKey"
+assert len(provider["models"])==1 and provider["models"][0]["id"]=="test"
 sessions=agent/"sessions"
 sessions.mkdir(exist_ok=True)
 ready={"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,
@@ -95,7 +173,8 @@ for line in sys.stdin:
         assert q=={"type":kind,"id":rid,"protocolVersion":2};response({"protocolVersion":2})
     elif kind=="get_state":
         response({"sessionId":session,"sessionFile":str(sessions/(session+".jsonl")),
-            "model":{"provider":"studio","id":"test"},"isStreaming":False,"isCompacting":False,
+            "model":{"provider":"studio","id":"test","api":"openai-responses" if scenario=="wrong-api" else "openai-completions",
+            "baseUrl":provider["baseUrl"]+"/unreviewed" if scenario=="wrong-endpoint" else provider["baseUrl"]},"isStreaming":False,"isCompacting":False,
             "hasPendingAsyncWork":False,"isSettled":True,"queuedMessageCount":0,
             "dumpTools":[{"name":"read"},{"name":"write"}]})
     elif kind=="prompt":
@@ -156,7 +235,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
 fn new_profile(studio: &Path, project: &Path, pin: ReleasePin) -> Profile {
     let review = Manager::at(studio, pin)
         .unwrap()
-        .plan_fresh(project, "studio", "test")
+        .plan_fresh(project, fixture_selection())
         .unwrap();
     assert!(
         !studio
@@ -203,7 +282,7 @@ fn actual_managed_strict_contract_rejects_fallback_and_forged_approvals() {
     assert!(
         Manager::at(&studio, pin)
             .unwrap()
-            .open_existing(&id)
+            .open_existing(&id, &project, &fixture_selection())
             .is_err()
     ); // exclusive lease
     let path = profile.layout.agent.clone();
@@ -218,10 +297,34 @@ fn actual_managed_strict_contract_rejects_fallback_and_forged_approvals() {
             .contains("imported")
     );
     fs::remove_file(path.join("fixture-scenario")).unwrap();
+    let original_model = fs::read(path.join("models.yml")).unwrap();
+    let other = Selection::new(
+        "studio",
+        "test",
+        "https://other.example.invalid/v1",
+        131072,
+        1024,
+    )
+    .unwrap();
+    assert!(matches!(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &other),
+        Err(Failure::Profile)
+    ));
+    let changed = RouteFiles::new(&other).unwrap();
+    fs::write(path.join("models.yml"), &changed.models).unwrap();
+    assert!(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection())
+            .is_err()
+    );
+    fs::write(path.join("models.yml"), original_model).unwrap();
     let profile = import(
         Manager::at(&studio, pin)
             .unwrap()
-            .open_existing(&id)
+            .open_existing(&id, &project, &fixture_selection())
             .unwrap(),
     );
     fn inspect_synthetic(path: &Path) {
@@ -268,22 +371,22 @@ fn actual_managed_strict_contract_rejects_fallback_and_forged_approvals() {
         "synthetic edited"
     );
     session.close().unwrap();
-    for mode in ["stock-ready", "wrong-ready"] {
+    for mode in ["stock-ready", "wrong-ready", "wrong-endpoint", "wrong-api"] {
         fs::write(path.join("fixture-scenario"), mode).unwrap();
         assert!(matches!(
             Manager::at(&studio, pin)
                 .unwrap()
-                .open_existing(&id)
+                .open_existing(&id, &project, &fixture_selection())
                 .unwrap()
                 .start_new_session(),
-            Err(Failure::Capability)
+            Err(Failure::Capability | Failure::Protocol)
         ));
     }
     for mode in ["forged-dialog", "broad-dialog"] {
         fs::write(path.join("fixture-scenario"), mode).unwrap();
         let mut session = Manager::at(&studio, pin)
             .unwrap()
-            .open_existing(&id)
+            .open_existing(&id, &project, &fixture_selection())
             .unwrap()
             .start_new_session()
             .unwrap();
@@ -309,13 +412,13 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
     assert!(
         Manager::at(&studio, pin)
             .unwrap()
-            .plan_fresh(&project, "studio", "test")
+            .plan_fresh(&project, fixture_selection())
             .is_err()
     );
     fs::remove_file(project.join(".env")).unwrap();
     let review = Manager::at(&studio, pin)
         .unwrap()
-        .plan_fresh(&project, "studio", "test")
+        .plan_fresh(&project, fixture_selection())
         .unwrap();
     let executable = studio.join(ROOT_NAME).join("runtime").join(pin.file_name);
     fs::write(&executable, format!("{FAKE}\n# modified")).unwrap();
@@ -330,7 +433,9 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
     let id = "d".repeat(64);
     std::os::unix::fs::symlink(&external, profiles.join(&id)).unwrap();
     assert!(matches!(
-        Manager::at(&studio, pin).unwrap().open_existing(&id),
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection()),
         Err(Failure::Profile)
     ));
     assert_eq!(
@@ -395,7 +500,17 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
     };
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
-        .plan_fresh(&project, "studio", "test")
+        .plan_fresh(
+            &project,
+            Selection::new(
+                "studio",
+                "test",
+                &format!("http://127.0.0.1:{port}/v1"),
+                131072,
+                1024,
+            )
+            .expect("explicit loopback route"),
+        )
         .expect("dedicated profile review");
     let profile = review
         .confirm_bootstrap()
@@ -411,8 +526,8 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
         .expect("actual strict stdin encrypted import");
     println!("actual strict adapter import verified");
     profile
-        .install_bundled_fixture_route(port, proxy_port)
-        .expect("exact loopback models/config bytes");
+        .install_bundled_fixture_proxy(port, proxy_port)
+        .expect("hosted-only closed-loopback proxy");
     let mut session = profile
         .start_new_session()
         .expect("actual strict ready attestation and native state through adapter");

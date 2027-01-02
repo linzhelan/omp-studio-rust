@@ -105,6 +105,12 @@ fn state(frame: &V, profile: &Profile, session: &str) -> Result<()> {
         || d["sessionId"] != session
         || d["model"]["provider"] != profile.manifest.selection.provider
         || d["model"]["id"] != profile.manifest.selection.model
+        || d["model"]["api"] != "openai-completions"
+        || d["model"]["baseUrl"]
+            .as_str()
+            .and_then(|url| super::endpoint(url).ok())
+            .as_deref()
+            != Some(profile.manifest.selection.base_url())
         || d["isStreaming"] != false
         || d["isSettled"] != true
         || d["isCompacting"] != false

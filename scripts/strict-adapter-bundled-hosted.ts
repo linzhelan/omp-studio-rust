@@ -21,16 +21,20 @@ check(within(temp,exe)&&within(temp,evidencePath)&&within(workspace,test)&&withi
 // These values are a provenance-pinned, verified experimental artifact test
 // input, not a production pin or signature decision. No moving/latest tag.
 const expected=JSON.parse(fs.readFileSync(pinPath,"utf8"));
-check(Object.keys(expected).length===7&&expected.upstream==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&
+check(Object.keys(expected).length===12&&expected.upstream==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&
   /^[a-f0-9]{64}$/.test(expected.sha)&&/^[a-f0-9]{64}$/.test(expected.patch)&&
   /^[a-f0-9]{40}$/.test(expected.commit)&&/^[0-9]+$/.test(expected.workflow)&&
-  /^[0-9]+$/.test(expected.positiveJob)&&Number.isSafeInteger(expected.size)&&expected.size>1024*1024,
+  /^[0-9]+$/.test(expected.positiveJob)&&/^[0-9]+$/.test(expected.linuxPositiveJob)&&
+  /^[0-9]+$/.test(expected.artifactId)&&/^sha256:[a-f0-9]{64}$/.test(expected.artifactDigest)&&
+  /^experimental-strict-[a-z0-9-]+-omp-windows-x64-no-release$/.test(expected.artifactName)&&
+  /^phase[0-9]+-[a-z0-9-]+$/.test(expected.branch)&&
+  Number.isSafeInteger(expected.size)&&expected.size>1024*1024,
   "Expected committed positively verified experimental artifact pin");
 const evidence=JSON.parse(fs.readFileSync(evidencePath,"utf8"));
 check(evidence.workflowCommit===expected.commit&&String(evidence.workflowRun)===expected.workflow&&
       evidence.upstreamSha===expected.upstream&&evidence.patchSha256===expected.patch&&
       evidence.exeSha256===expected.sha&&evidence.exeBytes===expected.size&&
-      evidence.target==="win32-x64"&&evidence.patchMarkers===15&&evidence.bunVersion==="1.5.0",
+      evidence.target==="win32-x64"&&evidence.patchMarkers===16&&evidence.bunVersion==="1.5.0",
       "Unexpected artifact build evidence");
 async function digest(file:string){const h=createHash("sha256");for await(const chunk of Bun.file(file).stream())h.update(chunk);return h.digest("hex");}
 check(fs.statSync(exe).size===expected.size&&await digest(exe)===expected.sha,"Artifact fingerprint mismatch");

@@ -1,0 +1,108 @@
+name: Experimental bundled strict adapter E2E
+on:
+  push:
+    branches: [phase11-strict-adapter-e2e]
+    paths: ["experiments/strict-adapter/verified-test-artifact.json"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bundled-strict-adapter-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase11-strict-adapter-e2e'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact successfully tested experimental artifact provenance
+        id: proof
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $pinPath='experiments/strict-adapter/verified-test-artifact.json'
+          if (-not (Test-Path -LiteralPath $pinPath)) { throw 'No committed positive test pin; refusing hosted vault fixture' }
+          $p=Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
+          if ($p.sha -notmatch '^[a-f0-9]{64}$' -or $p.commit -notmatch '^[a-f0-9]{40}$' -or
+              $p.patch -notmatch '^[a-f0-9]{64}$' -or $p.workflow -notmatch '^[0-9]+$' -or
+              $p.positiveJob -notmatch '^[0-9]+$' -or $p.linuxPositiveJob -notmatch '^[0-9]+$' -or
+              $p.artifactId -notmatch '^[0-9]+$' -or $p.artifactDigest -notmatch '^sha256:[a-f0-9]{64}$' -or
+              $p.branch -notmatch '^phase[0-9]+-[a-z0-9-]+$' -or
+              $p.artifactName -notmatch '^experimental-strict-[a-z0-9-]+-omp-windows-x64-no-release$' -or
+              $p.upstream -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Invalid reviewed fixture pin' }
+          $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($p.workflow)" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or
+              $run.head_sha -ne $p.commit -or $run.head_branch -ne $p.branch) { throw 'Experimental runtime proof run is not green or mismatched' }
+          foreach ($j in @(@{ id=$p.positiveJob; name='windows-positive' }, @{ id=$p.linuxPositiveJob; name='linux-positive' })) {
+            $job=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/$($j.id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne "$($p.workflow)" -or
+                $job.name -ne $j.name -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') {
+              throw "Required actual packaged positive job not verified: $($j.name)"
+            }
+          }
+          $artifact=gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($p.artifactId)" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne $p.artifactName -or
+              "$($artifact.workflow_run.id)" -ne "$($p.workflow)" -or
+              $artifact.workflow_run.head_sha -ne $p.commit -or $artifact.digest -ne $p.artifactDigest) {
+            throw 'Exact reviewed experimental artifact missing, expired or mismatched'
+          }
+          "run_id=$($p.workflow)" >> $env:GITHUB_OUTPUT
+          "artifact_name=$($p.artifactName)" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.proof.outputs.artifact_name }}
+          run-id: ${{ steps.proof.outputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: ${{ runner.temp }}/strict-bundled-fixture
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Compile actual Studio tests and keep production gate disabled
+        shell: pwsh
+        run: |
+          cargo +stable test --locked --no-run --message-format=json > bundled-adapter-build.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates=@(Get-Content bundled-adapter-build.jsonl | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'omp-studio' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { $_.executable } | Select-Object -Unique)
+          if ($candidates.Count -ne 1) { throw 'Actual Studio test target not uniquely identified' }
+          "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
+          & "$($candidates[0])" rpc::strict_runtime::tests --nocapture | Tee-Object bundled-adapter-gates.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path bundled-adapter-gates.log -SimpleMatch '3 passed; 0 failed')) { exit 1 }
+      - name: Actual bundled Windows PE and dedicated managed Rust adapter, synthetic vault only
+        shell: pwsh
+        env:
+          STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'strict-bundled-fixture'
+          bun --no-env-file scripts/strict-adapter-bundled-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" experiments/strict-adapter/verified-test-artifact.json | Tee-Object bundled-adapter-positive.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path bundled-adapter-positive.log -SimpleMatch 'BUNDLED ADAPTER E2E VERIFIED')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bundled-adapter-test-logs
+          path: |
+            bundled-adapter-build.jsonl
+            bundled-adapter-gates.log
+            bundled-adapter-positive.log
+          retention-days: 7
