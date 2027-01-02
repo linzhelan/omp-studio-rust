@@ -1,6 +1,6 @@
 # 更新记录
 
-## 0.1.6 · 第八版 Windows 预览（候选）
+## 0.1.6 · [第八版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9)
 
 - 原生会话 journal 的真实身份绑定、防止同 UUID 误连空历史；断线区分未写入和结果未知，拒绝缺失/错误日志，不自动重放任务或审批。
 - 模型目录展示官方报告上下文、输出、推理档位、声明媒体与价格状态；未知不是免费。精确单模型编辑/删除，保护默认、活动或未知身份会话，保留其它定义与认证配置。
@@ -8,6 +8,8 @@
 - AI 修改审查统一/左右 Diff 新侧行号精确跳转，真实自动可见，拒绝旧盘内容、草稿或忽略范围变化，保留普通打开。
 - 主/独立输入框组合状态拒绝误发，保留正常发送/换行/补全；同一会话复用独立窗口，关闭重开并保持不同草稿。Windows 原生合成 Win32 与实际 Studio 测试、Linux 原生 GUI 均通过；不冒充物理输入法或多 DPI 设备。
 - 严格凭据与受控原生文件读写在独立 Linux/Windows 真实实验已通过，实际发行二进制/安全界面仍需完整验证，本版不替换官方 Runtime 或启用未经验证的密钥保存。
+
+- Windows/Linux 五项门禁通过；真实 Windows 166、Linux 179 项常规测试通过；真实 0.1.5 → 0.1.6 MSI 升级保留合成配置，原生窗口关闭、完整发布下载 SHA 校验通过。
 
 ## 0.1.5 · [第七版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)
 
