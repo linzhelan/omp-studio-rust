@@ -16,3 +16,6 @@ experiments/omp-v19.9.2-strict-bundled/** text eol=lf
 
 experiments/omp-v19.9.2-strict-egress/** text eol=lf
 .github/workflows/experimental-strict-egress.yml text eol=lf
+
+experiments/omp-v19.9.2-strict-dedicated-v2/** text eol=lf
+.github/workflows/experimental-strict-dedicated-v2.yml text eol=lf
