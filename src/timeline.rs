@@ -1085,7 +1085,15 @@ impl Studio {
                 } else {
                     "请先暂停此项目的 AI 与外部程序修改。恢复会逐个核对磁盘与任务结束快照，先创建可追溯备份，再执行写入；冲突不会覆盖。"
                 }))
-                .children(paths.iter().take(12).map(|p| hint(p.display().to_string())))
+                .children(paths.iter().take(12).map(|p| {
+                    let operation = review.changes.iter().find(|c| &c.path == p).map(|c| {
+                        let (current, target) = if reapply {(&c.before, &c.after)} else {(&c.after, &c.before)};
+                        if matches!(target, State::Missing) {"将删除"}
+                        else if matches!(current, State::Missing) {"将创建"}
+                        else {"将替换"}
+                    }).unwrap_or("路径");
+                    hint(format!("{operation} · {}", p.display()))
+                }))
                 .when(paths.len() > 12, |d| d.child(hint(format!("另有 {} 项", paths.len() - 12))))
                 .child(row().child(cancel).child(confirm)));
         }

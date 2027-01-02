@@ -1215,6 +1215,25 @@ fn recovery_state(project: &Path, path: &Path, plain_folder: bool) -> Result<Sta
         read_state(project, path)
     }
 }
+// A damaged local snapshot must not turn an otherwise safe text recovery
+// into an oversized/binary write, or apply an invalid mode and fail only
+// after overwriting the current file.
+fn validate_revision_state(state: &State) -> Result<()> {
+    match state {
+        State::Missing => Ok(()),
+        State::Text { contents, mode } => {
+            ensure!(contents.len() as u64 <= MAX_TEXT && !contents.contains('\0'),
+                "快照文本无效、含二进制内容或超出 2 MB");
+            #[cfg(unix)]
+            ensure!(mode.unix.is_some_and(|bits| bits <= 0o777 && (bits & 0o222 == 0) == mode.readonly),
+                "快照文件权限记录无效");
+            #[cfg(not(unix))]
+            ensure!(mode.unix.is_none(), "快照文件权限记录不适用于当前平台");
+            Ok(())
+        }
+        State::Unknown { .. } => bail!("快照没有完整文本或不存在状态"),
+    }
+}
 // Exact expected state includes both file bytes and recorded mode (or proven
 // absence). Both directions use the same checked target, no-clobber creation,
 // repeated on-disk comparison, and post-write verification.
@@ -1335,7 +1354,9 @@ fn change_version(
             "快照内容已变更，请重新打开差异：{}",
             path.display()
         );
-        let (expected, _) = direction.states(change);
+        let (expected, target) = direction.states(change);
+        validate_revision_state(expected)?;
+        validate_revision_state(target)?;
         ensure!(
             if let Some(current) = &current_plain {
                 &current.state(path) == expected
@@ -1877,6 +1898,37 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "my preexisting edit\n");
             assert!(!root.join("added").exists());
         }
+    }
+
+    #[test]
+    fn reapply_refuses_corrupt_snapshot_target_before_backup_or_write() {
+        let (temp, root, store) = ordinary();
+        let file = root.join("modified");
+        fs::write(&file, "original").unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        fs::write(&file, "recorded task result").unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        let paths = [PathBuf::from("modified")];
+        let backup = temp.path().join("backup");
+        recover(&review, &paths, &backup).unwrap();
+        let authority = store.join(&id);
+        let original = fs::read(&authority).unwrap();
+        let mut corrupted: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        corrupted["after"]["entries"]["modified"]["contents"] =
+            serde_json::Value::String("not valid\0text".into());
+        fs::write(&authority, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        let damaged = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(reapply(&damaged, &paths, &backup).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
+        let mut corrupt_mode: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        corrupt_mode["after"]["entries"]["modified"]["mode"]["unix"] = serde_json::json!(0o4755);
+        fs::write(&authority, serde_json::to_vec(&corrupt_mode).unwrap()).unwrap();
+        let damaged = ReviewData::load(&root, &store, &id).unwrap();
+        assert!(reapply(&damaged, &paths, &backup).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
