@@ -50,7 +50,9 @@ jq -e --argjson linux "$vendor_linux_job" --argjson win "$vendor_windows_job" '.
 vendorLog="$(mktemp)"
 trap 'rm -f -- "$vendorLog"' EXIT
 for job in "$vendor_linux_job" "$vendor_windows_job"; do
- gh api "repos/$repo/actions/jobs/$job/logs" > "$vendorLog"
+ # GitHub runner gh rejects ANSI-containing logs by default, even redirected.
+ # This exact read goes only into a private temporary file and is never shown.
+ gh api --allow-escape-sequences "repos/$repo/actions/jobs/$job/logs" > "$vendorLog"
  if [[ "$job" == "$vendor_linux_job" ]];then vdig=e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c;else vdig=303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d;fi
  grep -Fq "SHA256 digest of downloaded artifact is $vdig" "$vendorLog"
  test "$(grep -Fc 'PASS vendor-compatible ' "$vendorLog")" = 3
