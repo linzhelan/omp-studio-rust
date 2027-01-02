@@ -1,7 +1,7 @@
 //! Future dedicated managed strict runtime. No stock Agent fallback, no UI
-//! capture, and no production runtime pin. All methods doing I/O are worker
-//! operations, not GUI-render callbacks. The status/ready extension is a
-//! proposed contract, NOT emitted by the existing experimental OMP binaries.
+//! capture before GUI approval. The reviewed unsigned experimental Windows
+//! artifact supports no-execution verified installation; the launch/key gate
+//! remains false. All I/O methods are worker operations.
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,9 +47,7 @@ pub(crate) enum Failure {
 impl Failure {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Disabled => {
-                "严格运行时尚无已批准的签名发布、固定指纹和凭据生命周期，未启用密钥录入。"
-            }
+            Self::Disabled => "此平台或 GUI 尚未通过严格运行时门禁，未启用密钥录入或运行。",
             Self::Identity => "严格运行时文件身份或固定指纹不一致；未使用其他运行时。",
             Self::Profile => "专用配置目录、项目或身份未通过核验；没有迁移或回退。",
             Self::Input => "输入不符合严格字面密钥或模型标识限制。",
@@ -70,30 +68,96 @@ struct ReleasePin {
     file_name: &'static str,
     size: u64,
     sha256: [u8; 32],
-    signed_artifact_reviewed: bool,
+    published_provenance_reviewed: bool,
     vault_lifecycle_reviewed: bool,
 }
-// A source patch, CI artifact, self-reported version or unsigned PE is NOT
-// sufficient. Only a deliberately reviewed signed release and exact byte pin
-// may be placed here; no config/env/debug switch can supply it.
-const APPROVED_WINDOWS_X64: Option<ReleasePin> = None;
-fn approved_release() -> Result<ReleasePin> {
+// Deliberately reviewed experimental, UNSIGNED prerelease; only these exact
+// bytes are eligible. Build run 53229361748, adapter run 53230014323,
+// promotion run 53231126822. No config/env/debug/latest release override.
+// Linux native runtime proof exists, but full host adapter proof is absent.
+const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
+    release: "experimental-omp-v19.9.2-strict-phase11",
+    source_commit: "798ec2505c4da92381bef82c838e3a9551330c8e",
+    file_name: "omp-windows-x64.exe",
+    size: 394653184,
+    sha256: [
+        0xd6, 0x07, 0xda, 0xef, 0x7e, 0x1e, 0xcc, 0x34, 0x32, 0x2c, 0x16, 0x02, 0xf0, 0xf1, 0x50,
+        0x58, 0x57, 0x18, 0xa6, 0xb5, 0x88, 0x73, 0xd2, 0x31, 0x0a, 0x4f, 0x7e, 0x47, 0x49, 0x57,
+        0xbf, 0x42,
+    ],
+    published_provenance_reviewed: true,
+    vault_lifecycle_reviewed: true,
+});
+// Keep secret entry/runtime launch unavailable until the integrated GUI
+// lifecycle and approvals have been independently tested and reviewed.
+const GUI_ENABLE: bool = false;
+fn reviewed_pin() -> Result<ReleasePin> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Failure::Disabled);
     }
     APPROVED_WINDOWS_X64
-        .filter(|r| r.signed_artifact_reviewed && r.vault_lifecycle_reviewed)
+        .filter(|r| r.published_provenance_reviewed && r.vault_lifecycle_reviewed)
         .ok_or(Failure::Disabled)
+}
+fn approved_release() -> Result<ReleasePin> {
+    if !GUI_ENABLE {
+        return Err(Failure::Disabled);
+    }
+    reviewed_pin()
+}
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeRelease(ReleasePin);
+impl RuntimeRelease {
+    pub(crate) fn tag(self) -> &'static str {
+        self.0.release
+    }
+    pub(crate) fn file_name(self) -> &'static str {
+        self.0.file_name
+    }
+    pub(crate) fn size(self) -> u64 {
+        self.0.size
+    }
+    pub(crate) fn sha256(self) -> String {
+        self.0
+            .sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+    pub(crate) fn source_commit(self) -> &'static str {
+        self.0.source_commit
+    }
+    pub(crate) fn release_url(self) -> &'static str {
+        "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase11"
+    }
+}
+pub(crate) fn reviewed_runtime_release() -> Option<RuntimeRelease> {
+    reviewed_pin().ok().map(RuntimeRelease)
 }
 pub(crate) fn production_available() -> bool {
     approved_release().is_ok()
 }
 pub(crate) fn availability_text() -> &'static str {
     if production_available() {
-        "专用严格运行时已通过发布门禁；本版本仍未连接图形密钥录入。"
+        "Windows 专用实验严格运行时与 GUI 门禁已获准；每次仍须核验已安装固定指纹和 OS vault。"
+    } else if reviewed_runtime_release().is_some() {
+        "Windows 专用实验运行时已有审核过的固定指纹（未签名），可验证安装；密钥录入及运行仍未启用。"
     } else {
-        "专用严格运行时尚未获准发布：没有已审核签名产物、固定指纹与完整协议/凭据生命周期；当前不会采集密钥或改用普通 OMP。"
+        "此平台未获准使用专用严格运行时；不会采集密钥或改用普通 OMP。"
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeInstallState {
+    Missing,
+    Verified,
+    Rejected,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeInstallOutcome {
+    Installed,
+    AlreadyVerified,
 }
 
 fn plain(path: &Path, directory: bool) -> Result<fs::Metadata> {
@@ -277,6 +341,95 @@ impl Runtime {
         Ok(())
     }
 }
+// Read-only install status; no profile access, no subprocess or vault access.
+fn installed_with_pin(studio_home: &Path, pin: ReleasePin) -> RuntimeInstallState {
+    let result = (|| -> Result<RuntimeInstallState> {
+        let studio = canonical_dir(studio_home)?;
+        let base = studio.join(ROOT_NAME);
+        let dir = base.join("runtime");
+        for p in [&base, &dir] {
+            match fs::symlink_metadata(p) {
+                Ok(_) => private_existing(p)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(RuntimeInstallState::Missing);
+                }
+                Err(_) => return Err(Failure::Identity),
+            }
+        }
+        match fs::symlink_metadata(dir.join(pin.file_name)) {
+            Ok(_) => Runtime::verify(&base, pin).map(|_| RuntimeInstallState::Verified),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RuntimeInstallState::Missing),
+            Err(_) => Err(Failure::Identity),
+        }
+    })();
+    result.unwrap_or(RuntimeInstallState::Rejected)
+}
+
+// A locally selected PE is data here, never run. Fail before creating any
+// directory unless the exact bytes match; re-hash the copied temp file and
+// publish without overwrite (even if another process installs concurrently).
+fn install_with_pin(
+    studio_home: &Path,
+    source: &Path,
+    pin: ReleasePin,
+) -> Result<RuntimeInstallOutcome> {
+    let studio = canonical_dir(studio_home)?;
+    let parent = source.parent().ok_or(Failure::Identity)?;
+    canonical_dir(parent).map_err(|_| Failure::Identity)?;
+    let mut input = scoped_file(source)?;
+    if hash_file(&mut input, pin.size)? != pin.sha256 {
+        return Err(Failure::Identity);
+    }
+    match installed_with_pin(&studio, pin) {
+        RuntimeInstallState::Verified => return Ok(RuntimeInstallOutcome::AlreadyVerified),
+        RuntimeInstallState::Rejected => return Err(Failure::Identity),
+        RuntimeInstallState::Missing => {}
+    }
+    let base = studio.join(ROOT_NAME);
+    private_dir(&base)?;
+    let dir = base.join("runtime");
+    private_dir(&dir)?;
+    let target = dir.join(pin.file_name);
+    input
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| Failure::Identity)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".verified-install-")
+        .tempfile_in(&dir)
+        .map_err(|_| Failure::Identity)?;
+    let copied = std::io::copy(
+        &mut (&mut input).take(pin.size.saturating_add(1)),
+        temporary.as_file_mut(),
+    )
+    .map_err(|_| Failure::Identity)?;
+    if copied != pin.size || hash_file(temporary.as_file_mut(), pin.size)? != pin.sha256 {
+        return Err(Failure::Identity);
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|_| Failure::Identity)?;
+    private_existing(&base)?;
+    private_existing(&dir)?;
+    let outcome = match temporary.persist_noclobber(&target) {
+        Ok(file) => {
+            drop(file);
+            RuntimeInstallOutcome::Installed
+        }
+        Err(error) => {
+            drop(error);
+            if installed_with_pin(&studio, pin) == RuntimeInstallState::Verified {
+                return Ok(RuntimeInstallOutcome::AlreadyVerified);
+            }
+            return Err(Failure::Identity);
+        }
+    };
+    // Installed bytes are always checked again through the same production
+    // reader, including its regular-file and reparse-point checks.
+    Runtime::verify(&base, pin)?;
+    Ok(outcome)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
@@ -689,6 +842,20 @@ pub(crate) struct Manager {
     runtime: Runtime,
 }
 impl Manager {
+    /// Independent install-only gate. No credential or process execution.
+    pub(crate) fn installed_state(studio_home: &Path) -> RuntimeInstallState {
+        reviewed_pin()
+            .map(|pin| installed_with_pin(studio_home, pin))
+            .unwrap_or(RuntimeInstallState::Rejected)
+    }
+    /// Copy an explicitly chosen, already downloaded release file into the
+    /// dedicated runtime directory. Never changes the ordinary OMP binary.
+    pub(crate) fn install_verified(
+        studio_home: &Path,
+        source_exe: &Path,
+    ) -> Result<RuntimeInstallOutcome> {
+        install_with_pin(studio_home, source_exe, reviewed_pin()?)
+    }
     /// The user-facing runtime option stays unavailable until an approved pin
     /// exists. No path/profile side effects or subprocess before this gate.
     pub(crate) fn production(studio_home: &Path) -> Result<Self> {
