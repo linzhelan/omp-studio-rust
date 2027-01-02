@@ -1,0 +1,49 @@
+name: Experimental retained ELF strict egress diagnostic
+on:
+  push:
+    branches: [phase10-egress-audit]
+    paths: ['.github/workflows/experimental-strict-egress-audit.yml','experiments/omp-v19.9.2-strict-bundled/verify-bundled-positive.ts']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linux-egress:
+    if: github.ref == 'refs/heads/phase10-egress-audit'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-bundled-omp-linux-x64-no-release
+          path: ${{ runner.temp }}/omp-linux-bundle
+          run-id: 53227795663
+          github-token: ${{ github.token }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Verify retained exact fingerprint and private vault prerequisites
+        shell: bash
+        run: |
+          echo 'd1c41e48d6aaef701085c5df041a567772f54c6ef30efb93597452939b30968c  omp-linux-x64' | (cd "$RUNNER_TEMP/omp-linux-bundle" && sha256sum -c -)
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-1-0
+      - name: Diagnose blocked non-loopback attempts; retain all security assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          vault="$(mktemp -d "$RUNNER_TEMP/omp-private-vault.XXXXXXXX")"
+          trap 'rm -rf -- "$vault"' EXIT
+          mkdir -m 700 "$vault"/{home,config,data,cache,runtime}
+          export HOME="$vault/home" XDG_CONFIG_HOME="$vault/config" XDG_DATA_HOME="$vault/data" XDG_CACHE_HOME="$vault/cache" XDG_RUNTIME_DIR="$vault/runtime"
+          export STUDIO_DISPOSABLE_HOSTED_PROBE=1 STUDIO_PRIVATE_DBUS_VAULT=1
+          unset NODE_ENV BUN_ENV
+          chmod +x "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64"
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            printf "%s" "ephemeral-synthetic-keyring-passphrase" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            gdbus introspect --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets >/dev/null
+            bun --no-env-file "$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled/verify-bundled-positive.ts" "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64" "$RUNNER_TEMP/omp-linux-bundle/linux-bundle-evidence.json"
+          '

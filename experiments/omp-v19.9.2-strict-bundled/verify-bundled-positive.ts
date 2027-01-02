@@ -33,6 +33,7 @@ const discoveryProbes=new Set<string>();
 const unexpectedProbes:string[]=[];
 const rpcEvents=new Set<string>();
 let blockedProxyRequests=0;
+const proxyAttempts:Array<{method:string;host:string;targetHost:string;path:string}>=[];
 const safe=(s:string)=>s.split(master).join("[synthetic redacted]").split(fake).join("[synthetic redacted]");
 const secretFree=(s:string)=>!s.includes(master)&&!s.includes(fake);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
@@ -79,7 +80,13 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	const payload=chunks.map(x=>"data: "+JSON.stringify(x)+"\n\n").join("")+"data: [DONE]\n\n";
 	return new Response(payload,{headers:{"content-type":"text/event-stream","content-length":String(Buffer.byteLength(payload)),"connection":"close"}});
 }});
-const proxy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>{blockedProxyRequests++;return new Response("Non-loopback proxy refused",{status:403});}});
+const proxy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:req=>{
+	blockedProxyRequests++;
+	const url=new URL(req.url);
+	const sanitize=(v:string)=>secretFree(v)?v.replace(/[^a-zA-Z0-9:._/\[\]-]/g,"?").slice(0,120):"[redacted]";
+	proxyAttempts.push({method:sanitize(req.method),host:sanitize(req.headers.get("host")??""),targetHost:sanitize(url.host),path:sanitize(url.pathname)});
+	return new Response("Non-loopback proxy refused",{status:403});
+}});
 function sterile(profile:string,marked:boolean):Record<string,string|undefined>{
 	const e={PATH:env.PATH,SystemRoot:env.SystemRoot,WINDIR:env.WINDIR,ComSpec:env.ComSpec,PATHEXT:env.PATHEXT,
 	HOME:home,USERPROFILE:home,APPDATA:path.join(root,"config"),LOCALAPPDATA:path.join(root,"data"),XDG_CONFIG_HOME:path.join(root,"config"),
@@ -213,7 +220,7 @@ try{
 	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
 	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
 	check(unexpectedProbes.length===0,"Unexpected non-chat request: "+JSON.stringify(unexpectedProbes));
-	check(blockedProxyRequests===0,"Unexpected attempt at external HTTP proxy");
+	check(blockedProxyRequests===0,"Unexpected blocked proxy attempts (sanitized, never forwarded): "+JSON.stringify(proxyAttempts));
 	console.log("Observed strict native event types (names only): "+JSON.stringify([...rpcEvents].sort()));
 	console.log("Expected discovery GET/HEAD local probes: "+JSON.stringify([...discoveryProbes].sort()));
 	scanFixture();
