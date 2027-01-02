@@ -101,6 +101,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     else if(msg.includes("ADAPTER_WRITE")){requests.push("write");kind="write";args={path:"written.txt",content:"Bundled adapter write.\n"};}
     else if(msg.includes("ADAPTER_LOSS")){requests.push("loss");kind="write";args={path:"lost.txt",content:"Never write after vault loss."};}
     else if(msg.includes("ADAPTER_TEXT")){requests.push("text");}
+    else if(msg.includes("ADAPTER_EMPTY")){
+      requests.push("empty");
+      const base={id:"chatcmpl-"+randomUUID(),object:"chat.completion.chunk",created:0,model:"test"};
+      const chunks=[{...base,choices:[{index:0,delta:{role:"assistant"},finish_reason:null}]},
+        {...base,choices:[{index:0,delta:{},finish_reason:"stop"}]},
+        {...base,choices:[],usage:{prompt_tokens:10,completion_tokens:0,total_tokens:10}}];
+      const payload=chunks.map(x=>"data: "+JSON.stringify(x)+"\n\n").join("")+"data: [DONE]\n\n";
+      return new Response(payload,{headers:{"content-type":"text/event-stream","content-length":String(Buffer.byteLength(payload)),"connection":"close"}});
+    }
     else {requests.push("rejected");return new Response("Unexpected prompt",{status:400});}
   }
   const base={id:"chatcmpl-"+randomUUID(),object:"chat.completion.chunk",created:0,model:"test"};
@@ -157,11 +166,11 @@ try{
   }finally{clearTimeout(timer);}
   check(registered&&verified&&revoked&&!requests.includes("rejected")&&await Bun.secrets.get(stockSlot)===null,"Vault-loss or stock-slot boundary failed");
   check(blockedProxyRequests===0,"Blocked external HTTP proxy attempt; test must remain failed");
-  for(const label of ["text","read","deny","write","loss"])check(requests.filter(x=>x===label).length===1,"Explicit synthetic task missing or replayed");
+  for(const label of ["text","empty","read","deny","write","loss"])check(requests.filter(x=>x===label).length===1,"Explicit synthetic task missing or replayed");
   check(requests.filter(x=>x==="result").length>=2,"Expected file results not delivered");
   check(!fs.existsSync(path.join(project,"lost.txt"))&&!fs.existsSync(path.join(project,"denied.txt")),"Unapproved fixture file changed");
   scan();
-  console.log("DEDICATED V2 ADAPTER E2E VERIFIED: actual Windows PE, native dedicated master bootstrap, zero stock provisioning, SSE, file approvals and vault loss.");
+  console.log("DEDICATED V2 ADAPTER E2E VERIFIED: actual Windows PE, native dedicated master bootstrap, zero stock provisioning, SSE, one empty POST without replay, file approvals and vault loss.");
 }finally{
   try{
     if(attempted&&slot&&master){

@@ -311,6 +311,8 @@ struct PendingApproval {
 pub(crate) enum Event {
     /// Exact positive response for the currently issued prompt, not settlement.
     PromptAccepted,
+    /// Exact native strict empty-output warning, no raw provider diagnostics.
+    EmptyOutput,
     Approval(Approval),
     // Actual native message frames; never route raw diagnostics into logs.
     Message(V),
@@ -328,6 +330,7 @@ pub(crate) struct StrictSession {
     next: u64,
     busy: Option<String>,
     prompt_accepted: bool,
+    empty_output: bool,
     abort_request: Option<String>,
     pending_settle: bool,
     failed: bool,
@@ -404,6 +407,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
         next: 0,
         busy: None,
         prompt_accepted: false,
+        empty_output: false,
         abort_request: None,
         pending_settle: false,
         failed: false,
@@ -443,6 +447,7 @@ impl StrictSession {
     fn stop(&mut self) {
         self.failed = true;
         self.prompt_accepted = false;
+        self.empty_output = false;
         self.approvals.clear();
         self.calls.clear();
         self.authorized.clear();
@@ -544,6 +549,7 @@ impl StrictSession {
         self.write(json!({"type":"prompt","id":id,"message":text}))?;
         self.busy = Some(id);
         self.prompt_accepted = false;
+        self.empty_output = false;
         Ok(())
     }
     pub(crate) fn abort(&mut self) -> Result<()> {
@@ -708,6 +714,7 @@ impl StrictSession {
                 if v["status"] == "aborted" {
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     self.pending_settle = false;
                     return Ok(Some(Event::Aborted));
                 }
@@ -717,6 +724,7 @@ impl StrictSession {
                 if v["sessionSettled"] == true {
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     Ok(Some(Event::Settled))
                 } else {
                     self.pending_settle = true;
@@ -730,6 +738,7 @@ impl StrictSession {
                     }
                     self.busy = None;
                     self.prompt_accepted = false;
+                    self.empty_output = false;
                     self.pending_settle = false;
                     Ok(Some(Event::Settled))
                 } else {
@@ -747,6 +756,18 @@ impl StrictSession {
                 | "tool_execution_update"
                 | "tool_stream_update",
             ) => Ok(None),
+            Some("notice")
+                if v["level"] == "warning"
+                    && v["source"] == "strict"
+                    && v["message"]
+                        == "Configured model returned no assistant output; strict automatic retry disabled." =>
+            {
+                if self.busy.is_none() || self.empty_output {
+                    return Err(Failure::Protocol);
+                }
+                self.empty_output = true;
+                Ok(Some(Event::EmptyOutput))
+            }
             Some("notice") if v["level"] != "error" => Ok(Some(Event::Notice)),
             _ if self.passive(&v) => Ok(None),
             _ => Err(Failure::Protocol),
