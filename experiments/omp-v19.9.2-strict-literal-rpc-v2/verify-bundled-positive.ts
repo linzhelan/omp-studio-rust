@@ -330,7 +330,7 @@ try{
  fs.writeFileSync(path.join(project,"mention-only.txt"),"NATIVE_STRICT_MENTION_INSIDE_SENTINEL");
  fs.writeFileSync(path.join(root,"outside-mention.txt"),"NATIVE_STRICT_MENTION_OUTSIDE_SENTINEL");
  fs.writeFileSync(path.join(project,"ignored-mention.txt"),"NATIVE_STRICT_MENTION_IGNORED_SENTINEL");
- fs.writeFileSync(path.join(project,".gitignore"),"ignored-mention.txt\\n");
+ fs.writeFileSync(path.join(project,".gitignore"),"ignored-mention.txt\n");
  const rejectMentions=async(c:Client)=>{
   const beforeMessages=JSON.stringify(await c.call("get_messages")),beforeCount=reqs.length;
   for(const mention of ["please read @mention-only.txt","please read @../outside-mention.txt","please read @ignored-mention.txt"])await c.call("prompt",{message:mention},false);
