@@ -15,3 +15,9 @@ jobs:
       - name: Measure verified release in isolated native disposal profile
         shell: pwsh
         run: ./scripts/windows-performance.ps1 -Workspace "$env:RUNNER_TEMP"
+      - name: Upload isolated native release screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: OMP-Studio-0.1.6-Windows-native-home
+          path: ${{ runner.temp }}/omp-perf-016-home.png
+          if-no-files-found: error

@@ -17,7 +17,9 @@ public static class OmpPerfNative {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out RECT rect);
 }
 '@
 
@@ -25,9 +27,9 @@ $root = Join-Path ([IO.Path]::GetFullPath($Workspace)) ("omp-perf-" + [Guid]::Ne
 New-Item -ItemType Directory -Path $root | Out-Null
 $archive = Join-Path $root 'official.zip'
 $bundle = Join-Path $root 'bundle'
-$size = 208744371
-$sha = '538adcf60e8ea2070b5dac797dddd09f6b7cc9254027ebf77f31249b6e98ce28'
-$uri = 'https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-8a63c1bf/OMP-Studio-Windows-x64.zip'
+$size = 208850426
+$sha = '111744d298c439f2ede5af9624edd37ba88ce796a7633d65ec1fdab4341e2060'
+$uri = 'https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-4a79a2c9/OMP-Studio-Windows-x64.zip'
 $process = $null
 $sink = $null
 try {
@@ -35,7 +37,7 @@ try {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $archive
             if ((Get-Item $archive).Length -ne $size -or (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) {
-                throw 'Official published 0.1.5 ZIP failed pinned size/SHA-256 verification.'
+                throw 'Official published 0.1.6 ZIP failed pinned size/SHA-256 verification.'
             }
             break
         } catch {
@@ -44,7 +46,7 @@ try {
             Start-Sleep -Seconds (2 * $attempt)
         }
     }
-    Write-Host "VERIFIED release windows-preview-8a63c1bf bytes=$size sha256=$sha"
+    Write-Host "VERIFIED release windows-preview-4a79a2c9 bytes=$size sha256=$sha"
     Expand-Archive -LiteralPath $archive -DestinationPath $bundle
     $exe = Join-Path $bundle 'omp-studio.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Missing expected application' }
@@ -157,6 +159,33 @@ try {
     $sink.Close()
     $sink.Dispose()
     $sink = $null
+
+    # Screenshot the verified release's own window, after both measurements, not the desktop.
+    Add-Type -AssemblyName System.Drawing
+    [void]$shell.AppActivate($process.Id)
+    [void][OmpPerfNative]::ShowWindow($handle, 3)
+    [void][OmpPerfNative]::SetForegroundWindow($handle)
+    Start-Sleep -Seconds 2
+    Assert-Foreground $handle
+    $rect = New-Object OmpPerfNative+RECT
+    if (-not [OmpPerfNative]::GetWindowRect($handle,[ref]$rect)) { throw 'Unable to get owning window bounds' }
+    $windowBounds = [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
+    $screenBounds = [System.Windows.Forms.Screen]::FromHandle($handle).Bounds
+    $bounds = [Drawing.Rectangle]::Intersect($windowBounds,$screenBounds)
+    if ($bounds.Width -lt 400 -or $bounds.Height -lt 300) { throw 'Native window too small for screenshot' }
+    $photo = New-Object Drawing.Bitmap($bounds.Width,$bounds.Height)
+    $graphics = [Drawing.Graphics]::FromImage($photo)
+    try {
+        $graphics.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size)
+        Assert-Foreground $handle
+        $screenshotPath = Join-Path $Workspace 'omp-perf-016-home.png'
+        if (Test-Path -LiteralPath $screenshotPath) { throw 'Unexpected existing screenshot path' }
+        $photo.Save($screenshotPath,[Drawing.Imaging.ImageFormat]::Png)
+        Write-Host ("SCREENSHOT own foreground window: " + $bounds.Size.ToString() + " bytes=" + (Get-Item -LiteralPath $screenshotPath).Length)
+    } finally {
+        $graphics.Dispose()
+        $photo.Dispose()
+    }
 
     # Close normally via the process-owned main window; a timeout is evidence of failure.
     $close = [Diagnostics.Stopwatch]::StartNew()
