@@ -120,6 +120,9 @@ cargo build --release --locked
 - [x] 第八轮：真实 Linux GPUI 插件目录、显式确认/取消、作用域/覆盖与状态刷新，保留官方管理入口，不宣称 live load。
 - [x] 第八轮：实际 Windows 合成原生按键 / Studio 独立窗口生命周期、实际 Linux GPUI，同 UUID 唯一窗口、草稿保持、组合状态不发送；物理 IME 仍待用户设备。
 - [x] 第八轮：真实 Linux GPUI 修改审查精确当前新侧行定位、自动可见，外部变动/草稿/新忽略规则拒绝，不写盘。
-- [ ] 第八版 0.1.6 最终 Linux release 与 Windows 安装、升级和下载验证；严格安全凭据发行二进制、受限工具范围与独立 profile 的 GUI 集成仍待完成。
+- [x] 第八版 0.1.6 最终 Linux release 与 Windows 安装、升级和下载验证通过。
+- [ ] 严格安全凭据发行二进制、受限工具范围与独立 profile 的 GUI 集成仍待完成.
 
 - [x] Windows 0.1.5 已发布实际二进制的 [hosted 空闲与首个可见窗口基线](WINDOWS-PERFORMANCE.md)；启动完整渲染、复杂模型和用户设备仍待独立评估。
+
+第八版 0.1.6 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9)；[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833345)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833529) 完整门禁和真实安装升级通过。第九轮继续首启提示、MCP 精确诊断、终端选区引用与安全凭据体系。

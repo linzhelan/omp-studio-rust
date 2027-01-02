@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第八轮 0.1.6 候选）
+## 当前验收总览（第八版 0.1.6）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -285,6 +285,13 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [模型目录](MODEL-CATALOG.md) 与 [修改审查导航](REVIEW-NAVIGATION.md)：以实际隔离 GPUI、官方 Runtime、本地数据和精确配置/项目边界验证。
 - [独立严格凭据 / 文件工具实验](https://github.com/linzhelan/omp-studio-rust/tree/phase9-strict-file-rpc)：实际 Linux 和 Windows 各 45 项测试通过，已存系统密钥库的合成 Key 完成真实回环流式回复和每次审批的受限文件读写，缺 vault 或越界失败；Shell/MCP 未获准启动，未声称同用户 OS 隔离。实际 packaged Windows PE 的无 vault 拒绝已验证，但正向完整发行二进制、可信 pin 和安全 GUI 仍待验证，不能将实验当作当前发布功能。
 
-0.1.6 最终源码的 Linux 检查、Clippy、格式化、179 项常规测试（0 failed、14 ignored）通过；另外运行 12 个实际集成测试，均通过：原生完整/节点/编辑分支、只读对话、Git AI、MCP、Agent Hub、崩溃 journal 恢复、模型目录精确测试、真实插件 fixture parser、合成崩溃及独立 Runtime 安装/诊断。精确恢复仅 2 次明确 localhost 请求，模型 2 GET/1 POST/0 invalid，原生插件项目覆盖/禁用报告正确且未改变全局 lock。未向商业模型发请求。最终 release build 及 Windows 软件包验收进行中。
+0.1.6 最终源码的 Linux 检查、Clippy、格式化、179 项常规测试（0 failed、14 ignored）通过；另外运行 12 个实际集成测试，均通过：原生完整/节点/编辑分支、只读对话、Git AI、MCP、Agent Hub、崩溃 journal 恢复、模型目录精确测试、真实插件 fixture parser、合成崩溃及独立 Runtime 安装/诊断。精确恢复仅 2 次明确 localhost 请求，模型 2 GET/1 POST/0 invalid，原生插件项目覆盖/禁用报告正确且未改变全局 lock。未向商业模型发请求。最终 Windows/Linux release build 和真实 Windows 软件包验收已由以下托管 CI 通过。
 
 [实际 Windows 0.1.5 发布版性能](WINDOWS-PERFORMANCE.md)：经完整校验的发布 ZIP 在 hosted Windows Server 2025（4 vCPU/16 GiB）的一次实际测试，首个可见 HWND 216.9 ms（不等于完整渲染完成），前台/后台约 15 秒空闲样本，分别 0.615%/0.31% 单核、0.154%/0.077% 主机四核容量，约 52 MiB 工作集、12.8 MiB 私有工作集，正常退出 33.2 ms。仅代表该环境的空闲原生应用，不含模型或用户设备。
+
+### 0.1.6 实际 Windows/Linux 发布验收（4a79a2c9）
+
+- [Windows CI 53227833345](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833345)，desktop 164833573046、publish-preview 164835855413 成功。166 passed / 0 failed / 14 ignored，另官方独立 Runtime 安装诊断 1 passed（37.24 秒），官方 OMP 19.9.2。
+- 真正 per-user MSI 安装、六个 payload 文件及快捷方式/版本核验、原生窗口实际启动。Hosted 96 DPI（仅一个设置）PerMonitorV2 awareness=True，920×685、980×700 两尺寸原生响应，通过正常关闭和卸载；更大尺寸因 1024×720 工作区跳过，不代表用户设备多 DPI。真实 0.1.5 → 0.1.6 升级，旧 MSI 被替换（1605），合成本地配置在升级与卸载后保留。
+- [Linux CI 53227833529](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833529)，desktop 164833573836，五项门禁成功；179 passed / 0 failed / 14 ignored，release build 成功（1m31s）。本地最终 release 构建期间云执行器重置，未将未知本地 release 结果当成成功；真实 Linux GPUI 各功能截图与上述真实 Windows 安装版和 Linux CI 分别验收。
+- 正式 [预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9) 的两份官方文件实际全量流式下载并独立 SHA256 计算，与发布清单一致：MSI 205168640 bytes，`eb3b7746751c99962de29cc4564f4e667f86e81627c6297b2a811eb2821f37ce`；ZIP 208850426 bytes，`111744d298c439f2ede5af9624edd37ba88ce796a7633d65ec1fdab4341e2060`；清单 188 bytes，`b2c7e23334eb46740d4aafaf784f2ecc20e8d768bcf3306d858055cefc55accc`。
