@@ -56,8 +56,8 @@ impl Spec {
             "专用 Runtime 发行标识无效"
         );
         ensure!(
-            self.name == "omp-windows-x64.exe",
-            "专用 Runtime 平台资产名称未获准"
+            self.name.ends_with(".exe"),
+            "当前专用 Runtime 审核资产必须为 Windows 原生二进制"
         );
         ensure!(
             hex(&self.source, 40) && hex(&self.digest, 64),
@@ -458,9 +458,15 @@ fn validate_response(
     {
         return Err(FetchError::Rejected("不支持发行资产内容编码"));
     }
+    let ranges = response.headers().get_all("content-range");
+    let range_count = ranges.iter().count();
+    if range_count > 1 || response.headers().get_all("content-length").iter().count() > 1 {
+        return Err(FetchError::Rejected("发行服务器返回重复的大小或范围声明"));
+    }
     let start = match response.status().as_u16() {
-        200 if response.headers().get("content-range").is_none() => 0,
+        200 if range_count == 0 => 0,
         206 if offset > 0
+            && range_count == 1
             && response
                 .headers()
                 .get("content-range")
@@ -571,7 +577,9 @@ fn stream_with(
                 retry_delay(attempt, cancel, started)?;
                 continue;
             }
-            Err(FetchError::Transport) => anyhow::bail!("发行下载网络错误；临时部分已取消保留"),
+            Err(FetchError::Transport) => {
+                anyhow::bail!("发行下载网络错误；本次部分文件不会用于后续续传")
+            }
         };
         bounded(cancel, started)?;
         ensure!(
@@ -618,7 +626,7 @@ fn stream_with(
         // partial across failure/cancel/restart. A response missing final EOF
         // after the exact byte count is not usable.
         if total >= spec.size || attempt + 1 >= ATTEMPTS {
-            anyhow::bail!("下载不完整；已停止并清理本次临时文件");
+            anyhow::bail!("下载不完整；已停止，不会保留可继续下载的部分");
         }
         retry_delay(attempt, cancel, started)?;
     }
@@ -722,6 +730,12 @@ mod tests {
         assert!(!expected_range("bytes 2-7/8", 3, 8));
         assert!(!expected_range("bytes 3-7/9", 3, 8));
         assert!(!expected_range("bytes 8-7/8", 8, 8));
+        let mut future = s.clone();
+        future.name = "omp-studio-reviewed-v2-x64.exe".into();
+        assert!(future.exact_url().is_ok());
+        assert!(future.still_reviewed().is_err());
+        future.name = "unsafe.zip".into();
+        assert!(future.exact_url().is_err());
         // An ordinary synthetic spec cannot become a production download.
         assert!(s.still_reviewed().is_err());
     }
@@ -946,6 +960,45 @@ mod tests {
                 && fs::read_dir(&root).unwrap().next().is_none()
         );
         let release = strict::reviewed_runtime_release().expect("currently reviewed release");
+        // Actual HTTPS cancellation after bytes have arrived. Do not retain
+        // partial data, auto-publish, or cross the user's install boundary.
+        let canceled = std::sync::Arc::new(AtomicBool::new(false));
+        let canceled_progress = std::sync::Arc::new(AtomicU64::new(0));
+        let flag = canceled.clone();
+        let count = canceled_progress.clone();
+        let monitor = thread::spawn(move || {
+            let start = Instant::now();
+            while count.load(Ordering::Acquire) < 1024 * 1024
+                && start.elapsed() < Duration::from_secs(60)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(true, Ordering::Release);
+            Instant::now()
+        });
+        let result = download(&root, release, &canceled, &canceled_progress);
+        let signaled = monitor.join().expect("cancel monitor");
+        assert!(
+            result.is_err(),
+            "actual canceled transfer produced verified artifact"
+        );
+        assert!(
+            canceled_progress.load(Ordering::Acquire) >= 1024 * 1024,
+            "actual transfer did not reach active cancellation"
+        );
+        assert!(
+            fs::read_dir(&root).unwrap().next().is_none(),
+            "canceled transfer left private stage"
+        );
+        assert_eq!(
+            Manager::installed_state(&root),
+            strict::RuntimeInstallState::Missing
+        );
+        println!(
+            "Actual HTTPS canceled after {} bytes; owned stage cleaned, no install; cancel-to-return {} ms",
+            canceled_progress.load(Ordering::Acquire),
+            signaled.elapsed().as_millis()
+        );
         let cancel = AtomicBool::new(false);
         let progress = AtomicU64::new(0);
         let staged = download(&root, release, &cancel, &progress)
