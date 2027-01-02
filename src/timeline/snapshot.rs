@@ -1162,10 +1162,34 @@ impl ReviewData {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionDirection {
+    Restore,
+    Reapply,
+}
+impl RevisionDirection {
+    pub fn eligible(self, current: Current) -> bool {
+        matches!((self, current), (Self::Restore, Current::Ready) | (Self::Reapply, Current::Restored))
+    }
+    fn states(self, change: &Change) -> (&State, &State) {
+        match self {
+            Self::Restore => (&change.after, &change.before),
+            Self::Reapply => (&change.before, &change.after),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Restore => "恢复",
+            Self::Reapply => "重新应用",
+        }
+    }
+}
 #[derive(Serialize)]
 struct Backup<'a> {
     project: &'a Path,
     snapshot: &'a str,
+    direction: RevisionDirection,
     // Both the current state and the target state are retained, including
     // absent files, so the user can reconstruct the state before recovery.
     files: Vec<(&'a Path, &'a State, &'a State)>,
@@ -1191,51 +1215,73 @@ fn recovery_state(project: &Path, path: &Path, plain_folder: bool) -> Result<Sta
         read_state(project, path)
     }
 }
-fn apply_one(project: &Path, change: &Change, plain_folder: bool) -> Result<()> {
-    let full = checked_target(project, &change.path)?;
+// Exact expected state includes both file bytes and recorded mode (or proven
+// absence). Both directions use the same checked target, no-clobber creation,
+// repeated on-disk comparison, and post-write verification.
+fn apply_one(
+    project: &Path,
+    path: &Path,
+    expected: &State,
+    target: &State,
+    plain_folder: bool,
+) -> Result<()> {
+    let full = checked_target(project, path)?;
     ensure!(
-        recovery_state(project, &change.path, plain_folder)? == change.after,
-        "文件在恢复前已改变：{}",
-        change.path.display()
+        &recovery_state(project, path, plain_folder)? == expected,
+        "文件在应用快照版本前已改变：{}",
+        path.display()
     );
-    match &change.before {
+    match target {
         State::Missing => {
-            // Only a proven newly created, unchanged regular file can be removed.
-            checked_target(project, &change.path)?;
+            checked_target(project, path)?;
             ensure!(
-                recovery_state(project, &change.path, plain_folder)? == change.after,
+                &recovery_state(project, path, plain_folder)? == expected,
                 "文件已改变"
             );
             fs::remove_file(&full)?;
         }
         State::Text { contents, mode } => {
-            create_parents(project, &change.path)?;
-            checked_target(project, &change.path)?;
+            create_parents(project, path)?;
+            checked_target(project, path)?;
             let mut temp = tempfile::NamedTempFile::new_in(full.parent().context("无父目录")?)?;
             temp.write_all(contents.as_bytes())?;
             mode.apply(temp.as_file())?;
             temp.as_file().sync_all()?;
             ensure!(
-                checked_target(project, &change.path)? == full
-                    && recovery_state(project, &change.path, plain_folder)? == change.after,
-                "文件在恢复前已改变"
+                checked_target(project, path)? == full
+                    && &recovery_state(project, path, plain_folder)? == expected,
+                "文件在应用快照版本前已改变"
             );
-            if matches!(change.after, State::Missing) {
+            if matches!(expected, State::Missing) {
                 temp.persist_noclobber(&full)?;
             } else {
                 temp.persist(&full)?;
             }
         }
-        State::Unknown { .. } => bail!("任务前内容未记录"),
+        State::Unknown { .. } => bail!("目标内容未记录"),
     }
     ensure!(
-        recovery_state(project, &change.path, plain_folder)? == change.before,
-        "恢复写入后校验失败：{}",
-        change.path.display()
+        &recovery_state(project, path, plain_folder)? == target,
+        "快照版本写入后校验失败：{}",
+        path.display()
     );
     Ok(())
 }
 pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Result<PathBuf> {
+    change_version(data, paths, backup_dir, RevisionDirection::Restore)
+}
+/// Explicitly reapply only the reviewed recorded end-of-turn state. It is not
+/// a command rerun and never uses an arbitrary backup file as write authority.
+pub fn reapply(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Result<PathBuf> {
+    ensure!(paths.len() == 1, "每次仅可重新应用一个已审查文件");
+    change_version(data, paths, backup_dir, RevisionDirection::Reapply)
+}
+fn change_version(
+    data: &ReviewData,
+    paths: &[PathBuf],
+    backup_dir: &Path,
+    direction: RevisionDirection,
+) -> Result<PathBuf> {
     ensure!(data.completed, "只有完整任务快照可以恢复");
     ensure!(
         !paths.is_empty() && paths.len() <= MAX_ENTRIES,
@@ -1261,6 +1307,10 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
         );
         Some(plain::manifest(&data.project, &[&authority.before, post])?)
     } else {
+        ensure!(
+            plain::kind(&data.project)? == plain::Kind::Git,
+            "项目不再是 Git 工作树，不能应用快照版本"
+        );
         None
     };
     let mut seen = BTreeSet::new();
@@ -1276,7 +1326,7 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
             .find(|c| &c.path == path)
             .context("未记录的文件")?;
         ensure!(
-            change.before.restorable() && change.after.restorable(),
+            change.before.restorable() && change.after.restorable() && change.before != change.after,
             "文件没有完整快照：{}",
             path.display()
         );
@@ -1285,13 +1335,14 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
             "快照内容已变更，请重新打开差异：{}",
             path.display()
         );
+        let (expected, _) = direction.states(change);
         ensure!(
             if let Some(current) = &current_plain {
-                current.state(path) == change.after
+                &current.state(path) == expected
             } else {
-                read_state(&data.project, path)? == change.after
+                &read_state(&data.project, path)? == expected
             },
-            "文件已被其他任务或程序修改，未恢复任何文件：{}",
+            "文件已被其他任务或程序修改，未写入任何文件：{}",
             path.display()
         );
         changes.push(change);
@@ -1314,9 +1365,13 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
     let backup = Backup {
         project: &data.project,
         snapshot: &data.id,
+        direction,
         files: changes
             .iter()
-            .map(|c| (c.path.as_path(), &c.after, &c.before))
+            .map(|c| {
+                let (expected, target) = direction.states(c);
+                (c.path.as_path(), expected, target)
+            })
             .collect(),
     };
     let bytes = serde_json::to_vec(&backup)?;
@@ -1329,11 +1384,13 @@ pub fn recover(data: &ReviewData, paths: &[PathBuf], backup_dir: &Path) -> Resul
                 read_invalidation(&data.snapshot_dir, &data.id)?.is_none(),
                 "此任务快照已失效"
             );
-            apply_one(&data.project, change, plain_folder)
+            let (expected, target) = direction.states(change);
+            apply_one(&data.project, &change.path, expected, target, plain_folder)
         })();
         if let Err(e) = result {
             bail!(
-                "恢复在第 {} 项停止（前 {} 项已处理）。为避免覆盖外部修改，不继续写入。\n备份：{}\n{e:#}",
+                "{}在第 {} 项停止（前 {} 项已处理）。为避免覆盖外部修改，不继续写入。\n备份：{}\n{e:#}",
+                direction.label(),
                 n + 1,
                 n,
                 backup_path.display()
@@ -1745,6 +1802,110 @@ mod tests {
         );
         assert!(recover(&review, &paths, &temp.path().join("backup")).is_err());
     }
+    #[test]
+    fn reapply_exact_task_versions_in_git_and_ordinary_projects() {
+        for ordinary_project in [false, true] {
+            let (temp, root, store) = if ordinary_project { ordinary() } else { repo() };
+            fs::write(root.join("modified"), "my preexisting edit\n").unwrap();
+            fs::write(root.join("deleted"), "my original file\n").unwrap();
+            fs::write(root.join("untouched"), "unrelated user content\n").unwrap();
+            if !ordinary_project {
+                crate::workspace::git(&root, &["add", "."]).unwrap();
+            }
+            let id = Snapshot::capture(&root, &store).unwrap();
+            fs::write(root.join("modified"), "recorded task end\n").unwrap();
+            fs::remove_file(root.join("deleted")).unwrap();
+            fs::write(root.join("added"), "recorded added text\n").unwrap();
+            Snapshot::finish(&root, &store, &id).unwrap();
+            let review = ReviewData::load(&root, &store, &id).unwrap();
+            let paths = review.changes.iter().map(|c| c.path.clone()).collect::<Vec<_>>();
+            assert_eq!(paths.len(), 3);
+            let backup = temp.path().join("backup");
+            let prior = recover(&review, &paths, &backup).unwrap();
+            assert!(prior.is_file());
+            let restored = ReviewData::load(&root, &store, &id).unwrap();
+            assert!(restored.changes.iter().all(|c| c.current == Current::Restored));
+            assert!(restored.changes.iter().all(|c| RevisionDirection::Reapply.eligible(c.current)));
+
+            // Reapply is one file at a time even if a caller bypasses the UI.
+            assert!(reapply(&restored, &paths, &backup).is_err());
+            // An external edit after the review was opened blocks the write.
+            fs::write(root.join("modified"), "later user edit").unwrap();
+            assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
+            assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
+            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "later user edit");
+            assert!(!root.join("added").exists());
+            assert_eq!(fs::read_to_string(root.join("deleted")).unwrap(), "my original file\n");
+            fs::write(root.join("modified"), "my preexisting edit\n").unwrap();
+            // A newly created directory is not a proven missing file.
+            fs::create_dir(root.join("added")).unwrap();
+            assert!(reapply(&restored, &[PathBuf::from("added")], &backup).is_err());
+            assert!(root.join("added").is_dir());
+            fs::remove_dir(root.join("added")).unwrap();
+            assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
+
+            for path in &paths {
+                let applied = reapply(&restored, std::slice::from_ref(path), &backup).unwrap();
+                assert!(applied.is_file() && applied != prior);
+                let recorded: serde_json::Value = serde_json::from_slice(&fs::read(&applied).unwrap()).unwrap();
+                assert_eq!(recorded["direction"], "reapply");
+                let files = recorded["files"].as_array().unwrap();
+                assert_eq!(files.len(), 1);
+                if path == Path::new("modified") {
+                    let entry = &files[0];
+                    assert_eq!(entry[0], "modified");
+                    assert_eq!(entry[1]["contents"], "my preexisting edit\n");
+                    assert_eq!(entry[2]["contents"], "recorded task end\n");
+                }
+            }
+            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "recorded task end\n");
+            assert_eq!(fs::read_to_string(root.join("added")).unwrap(), "recorded added text\n");
+            assert!(!root.join("deleted").exists());
+            assert_eq!(fs::read_to_string(root.join("untouched")).unwrap(), "unrelated user content\n");
+            let applied_review = ReviewData::load(&root, &store, &id).unwrap();
+            assert!(applied_review.changes.iter().all(|c| c.current == Current::Ready));
+            assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
+            assert_eq!(fs::read_dir(&backup).unwrap().count(), 4);
+
+            // Recovery remains reversible, but an invalidated authority can
+            // never be re-applied from a stale open review.
+            recover(&applied_review, &paths, &backup).unwrap();
+            let restored = ReviewData::load(&root, &store, &id).unwrap();
+            Snapshot::invalidate(&root, &store, &id, "fixture overlap").unwrap();
+            assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
+            assert_eq!(fs::read_dir(&backup).unwrap().count(), 5);
+            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "my preexisting edit\n");
+            assert!(!root.join("added").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reapply_refuses_later_mode_change_and_reapplies_recorded_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, root, store) = ordinary();
+        let file = root.join("script");
+        fs::write(&file, "original").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let id = Snapshot::capture(&root, &store).unwrap();
+        fs::write(&file, "recorded").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        Snapshot::finish(&root, &store, &id).unwrap();
+        let review = ReviewData::load(&root, &store, &id).unwrap();
+        let paths = [PathBuf::from("script")];
+        let backup = temp.path().join("backup");
+        recover(&review, &paths, &backup).unwrap();
+        let restored = ReviewData::load(&root, &store, &id).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(reapply(&restored, &paths, &backup).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        reapply(&restored, &paths, &backup).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "recorded");
+    }
+
     #[test]
     fn conflicts_preflight_and_pending_invalidation() {
         let (temp, root, store) = repo();
