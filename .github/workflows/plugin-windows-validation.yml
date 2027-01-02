@@ -1,0 +1,55 @@
+name: Windows scoped plugin verification
+on:
+  push:
+    branches: [phase12-plugin-windows-validation]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Exact-source check and test build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD
+          cargo +stable clean -p omp-studio
+          if ($LASTEXITCODE -ne 0) { throw 'Clean failed' }
+          cargo +stable fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'Format failed' }
+          cargo +stable check --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Check failed' }
+          cargo +stable test --locked settings::native::plugin_catalog::tests
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin catalog tests failed' }
+      - name: Actual pinned Windows OMP scoped CLI and Studio adapter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = Join-Path $env:RUNNER_TEMP 'omp-plugin-fixture.exe'
+          curl.exe --fail --location --retry 3 --retry-delay 3 'https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-windows-x64.exe' --output $runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Official runtime download failed' }
+          if ((Get-Item $runtime).Length -ne 394484480) { throw 'Wrong runtime size' }
+          $sha = (Get-FileHash $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne '0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04') { throw 'Runtime checksum mismatch' }
+          Write-Host "Official Windows runtime size and SHA256 verified: $sha"
+          $build = Join-Path $env:RUNNER_TEMP 'plugin-build.jsonl'
+          cargo +stable test --locked --no-run --message-format=json | Set-Content -Encoding utf8NoBOM $build
+          if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
+          $bin = python -c 'import json,sys; a=[x["executable"] for x in map(json.loads,open(sys.argv[1],encoding="utf-8")) if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="omp-studio" and x.get("profile",{}).get("test") and x.get("executable")];assert len(a)==1,a;print(a[0])' $build
+          if ($LASTEXITCODE -ne 0 -or -not $bin) { throw 'Test executable missing' }
+          python scripts/plugin-catalog-smoke.py $runtime --sha256 $sha --adapter-test-bin $bin
+          if ($LASTEXITCODE -ne 0) { throw 'Actual Windows scoped plugin fixture failed' }
