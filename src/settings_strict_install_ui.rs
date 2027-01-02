@@ -435,6 +435,31 @@ mod tests {
         );
     }
 
+    #[cfg(all(test, windows))]
+    #[test]
+    #[ignore = "actual reviewed released Windows bundle and synthetic hosted vault: native combined install+key+strict session UI"]
+    fn native_windows_strict_install_import_session_fixture() {
+        let fixture = std::sync::Arc::new(strict::WindowsGuiFixture::new_for_session());
+        let verify = fixture.clone();
+        Application::new().with_assets(StudioAssets).run(move |cx| {
+            gpui_component::init(cx);
+            crate::composer_keys::bind(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            open_install_fixture(fixture, cx).unwrap();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+        assert!(
+            verify.import_and_session_verified(),
+            "actual installed synthetic import and restricted session proof missing"
+        );
+    }
+
     use super::{RuntimeInstallOutcome, RuntimeInstallState, Stage};
     #[test]
     fn install_selection_only_for_missing_and_never_rejected_or_verified() {

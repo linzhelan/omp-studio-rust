@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][string]$FixtureRoot,
     [Parameter(Mandatory=$true)][string]$ReleaseFile,
     [Parameter(Mandatory=$true)][int]$FixturePort,
-    [Parameter(Mandatory=$true)][string]$ProofDir
+    [Parameter(Mandatory=$true)][string]$ProofDir,
+    [switch]$SessionFlow
 )
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -68,14 +69,14 @@ function Read-Json([string]$File) {
 function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
     $until=(Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $until) {
-        $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
-        if (-not $p) { throw "Studio test exited before state $Stage" }
         $v=Read-Json $statePath
         if ($v -and $v.stage -eq $Stage -and ($Length -lt 0 -or $v.key_len -eq $Length)) {
             Write-Host "Observed native state: $Stage"
             return
         }
-        if ($v -and $v.stage -in @('install_failed','install_rejected','install_picker_failed','config_failed')) {
+        $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
+        if (-not $p) { throw "Studio test exited before state $Stage" }
+        if ($v -and $v.stage -in @('install_failed','install_rejected','install_picker_failed','config_failed','session_failed')) {
             throw "Unexpected native state: $($v.stage)"
         }
         Start-Sleep -Milliseconds 150
@@ -339,6 +340,17 @@ try {
     Click-Control 'strict-submit' 'config_key_entry'
     Wait-Stage 'config_complete' 120
     Capture '11-actual-encrypted-import.png'
+    if ($SessionFlow) {
+        Click-Control 'strict-launch-session' 'config_complete'
+        Wait-Stage 'session_window_open' 60
+        try { Capture '12-actual-native-strict-session.png' } catch {}
+        # Exact native session proof performs actual reviewed HWND button
+        # interactions and composer Enter, read/deny/write/loss rules; it
+        # records result then normally closes its independent session window.
+        Wait-Stage 'session_verified' 380
+        Write-Host 'ACTUAL WINDOWS GUI SESSION FLOW VERIFIED'
+        return
+    }
     Click-Control 'strict-reopen' 'config_complete'
     Wait-Stage 'config_form'
     Capture '12-explicit-existing-profile.png'

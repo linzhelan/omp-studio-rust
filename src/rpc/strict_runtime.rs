@@ -1692,10 +1692,18 @@ pub(crate) struct WindowsGuiFixture {
     last: std::sync::Mutex<Option<String>>,
     imported: std::sync::atomic::AtomicBool,
     denied: std::sync::atomic::AtomicBool,
+    session_flow: bool,
+    session_verified: std::sync::atomic::AtomicBool,
 }
 #[cfg(all(test, windows))]
 impl WindowsGuiFixture {
     pub(crate) fn new() -> Self {
+        Self::new_inner(false)
+    }
+    pub(crate) fn new_for_session() -> Self {
+        Self::new_inner(true)
+    }
+    fn new_inner(session_flow: bool) -> Self {
         assert!(
             disposable_hosted(),
             "disposable hosted Windows runner required"
@@ -1768,6 +1776,8 @@ impl WindowsGuiFixture {
             last: std::sync::Mutex::new(None),
             imported: std::sync::atomic::AtomicBool::new(false),
             denied: std::sync::atomic::AtomicBool::new(false),
+            session_flow,
+            session_verified: std::sync::atomic::AtomicBool::new(false),
         }
     }
     pub(crate) fn project(&self) -> &Path {
@@ -1816,6 +1826,50 @@ impl WindowsGuiFixture {
             self.denied
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+    pub(crate) fn session_flow(&self) -> bool {
+        self.session_flow
+    }
+    pub(crate) fn revoke_fixture_vault(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(disposable_hosted() && self.session_flow);
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "POST /fixture/revoke HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        anyhow::ensure!(
+            response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"),
+            "synthetic hosted revoke failed"
+        );
+        Ok(())
+    }
+    pub(crate) fn mark_session_verified(&self) {
+        self.session_verified
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.record("session_verified", 0);
+    }
+    pub(crate) fn import_and_session_verified(&self) -> bool {
+        self.imported.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .session_verified
+                .load(std::sync::atomic::Ordering::Acquire)
+            && Manager::installed_state(&self.studio) == RuntimeInstallState::Verified
+            && fs::read(self.studio.join("omp.exe")).ok().as_deref()
+                == Some(b"synthetic ordinary runtime untouched")
+            && !self.project.join("lost.txt").exists()
+            && !self.project.join("denied.txt").exists()
+            && fs::read_to_string(self.project.join("written.txt"))
+                .ok()
+                .as_deref()
+                == Some("Bundled adapter write.\n")
+            && fs::read_to_string(self.project.join("source.txt"))
+                .ok()
+                .as_deref()
+                == Some("Bundled fixture source.")
     }
     pub(crate) fn import_and_denial_verified(&self) -> bool {
         self.imported.load(std::sync::atomic::Ordering::Acquire)

@@ -343,6 +343,7 @@ struct Dialog {
     backend: Backend,
     stage: Stage,
     existing: bool,
+    handoff: bool,
     provider: Field,
     model: Field,
     endpoint: Field,
@@ -373,6 +374,7 @@ impl Dialog {
             backend,
             stage: Stage::Form,
             existing: false,
+            handoff: false,
             provider: input(
                 w,
                 cx,
@@ -508,6 +510,117 @@ impl Dialog {
         cx.stop_propagation();
         cx.notify();
     }
+    fn can_launch_session(&self) -> bool {
+        let route_ready = self
+            .stage
+            .route()
+            .is_some_and(|r| r.profile.as_deref().is_some_and(profile_id_valid));
+        let reviewed = matches!(self.stage, Stage::Complete(_))
+            || (self.existing && matches!(self.stage, Stage::Import(..)));
+        if !route_ready || !reviewed || !self.backend.permitted() {
+            return false;
+        }
+        match &self.backend {
+            Backend::Production { .. } => {
+                release_available() && crate::strict_session_ui::available()
+            }
+            #[cfg(all(test, unix))]
+            Backend::Fixture(_) => false,
+            #[cfg(all(test, windows))]
+            Backend::WindowsFixture(f) => f.session_flow(),
+        }
+    }
+
+    fn launch_session(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_launch_session() {
+            return;
+        }
+        let Some(route) = self.stage.route().cloned() else {
+            return;
+        };
+        let Some(id) = route.profile.clone() else {
+            return;
+        };
+        // Drop an unused ImportReview lease before the session worker opens
+        // the same exact profile. No key buffer or current Profile is passed.
+        self.stage = Stage::Cancelled(Some(route.clone()));
+        match &self.backend {
+            Backend::Production { studio, .. } => {
+                if !release_available() || !crate::strict_session_ui::available() {
+                    self.stage = Stage::Failed(Some(route), Failure::Disabled);
+                    cx.notify();
+                    return;
+                }
+                if crate::strict_session_ui::open(
+                    studio.clone(),
+                    route.project.clone(),
+                    id,
+                    route.selection.clone(),
+                    cx,
+                )
+                .is_ok()
+                {
+                    w.remove_window();
+                } else {
+                    self.stage = Stage::Failed(Some(route), Failure::Launch);
+                    cx.notify();
+                }
+            }
+            #[cfg(all(test, unix))]
+            Backend::Fixture(_) => {
+                self.stage = Stage::Failed(Some(route), Failure::Disabled);
+                cx.notify();
+            }
+            #[cfg(all(test, windows))]
+            Backend::WindowsFixture(fixture) => {
+                let fixture = fixture.clone();
+                let factory = fixture.clone();
+                let reviewed = route.clone();
+                let factory_id = id.clone();
+                let handle = crate::strict_session_ui::open_test(
+                    fixture.studio().to_path_buf(),
+                    route.project.clone(),
+                    id,
+                    route.selection.clone(),
+                    move || {
+                        factory.start_session(&factory_id, &reviewed.project, &reviewed.selection)
+                    },
+                    cx,
+                );
+                match handle {
+                    Ok(handle) => {
+                        let project = route.project.clone();
+                        let revoke = fixture.clone();
+                        self.handoff = true;
+                        fixture.record("session_window_open", 0);
+                        cx.spawn(async move |_, cx| {
+                            let result = crate::strict_session_ui::verify_hosted_session_window(
+                                handle,
+                                cx,
+                                project,
+                                move || revoke.revoke_fixture_vault(),
+                            )
+                            .await;
+                            if let Err(e) = result {
+                                fixture.record("session_failed", 0);
+                                eprintln!("Hosted synthetic strict session verifier failed: {e:#}");
+                            } else {
+                                fixture.mark_session_verified();
+                            }
+                            let _ = handle.update(cx, |_, w, _| w.remove_window());
+                        })
+                        .detach();
+                        w.remove_window();
+                    }
+                    Err(_) => {
+                        self.stage = Stage::Failed(Some(route), Failure::Launch);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
     fn clear_key(&mut self, cx: &mut Context<Self>) {
         if let Stage::Entry(_, entry) = &mut self.stage {
             entry.clear();
@@ -634,7 +747,9 @@ impl Render for Dialog {
             .p_5()
             .gap_3()
             .child(title("独立严格配置 · 实验原型"));
-        self.backend.report_stage(&self.stage);
+        if !self.handoff {
+            self.backend.report_stage(&self.stage);
+        }
         if self.backend.real_fixture() {
             body = body.child(pill("真实固定 Windows 实验 OMP · hosted 合成凭据测试"));
         } else if self.backend.synthetic() {
@@ -684,7 +799,10 @@ impl Render for Dialog {
                     .child(hint("不会读取或显示既有密钥，不迁移普通凭据库，不回退到普通导入。"))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-entry-consent","确认一次目标，继续隔离录入",true,|s,w,cx|s.confirm_import(w,cx)))
-                        .child(action(cx,"strict-cancel-import","取消",false,|s,_,cx|s.cancel(cx))));
+                        .child(action(cx,"strict-cancel-import","取消",false,|s,_,cx|s.cancel(cx))))
+                    .when(self.existing && self.can_launch_session(),|d|d
+                        .child(hint("已审核已有专用配置。也可不改动凭据，打开独立严格对话并单独确认会话启动；凭据若不可用将拒绝，不回退。"))
+                        .child(action(cx,"strict-launch-existing-session","不改密钥，打开独立严格对话",false,|s,w,cx|s.launch_session(w,cx))));
             }
             Stage::Entry(_, entry) => {
                 let mask = if entry.len() == 0 {
@@ -712,7 +830,10 @@ impl Render for Dialog {
                     .child(hint("这不是模型连接测试或永久安全证明。专用配置尚未接入普通会话；本原型不会自动启动模型。"))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-reopen","重新审核并打开此专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Reopen,w,cx)))
-                        .child(action(cx,"strict-other","选择另一个专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Other,w,cx))));
+                        .child(action(cx,"strict-other","选择另一个专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Other,w,cx))))
+                    .when(self.can_launch_session(),|d|d
+                        .child(hint("独立严格对话使用上述精确专用配置，不读取或注入明文，不切换普通会话。进入后仍须逐次审批文件操作。"))
+                        .child(action(cx,"strict-launch-session","打开独立严格对话（须确认启动）",true,|s,w,cx|s.launch_session(w,cx))));
             }
             Stage::Failed(_, failure) => {
                 content=content.child(text(failure.label()).text_color(rgb(RED)))

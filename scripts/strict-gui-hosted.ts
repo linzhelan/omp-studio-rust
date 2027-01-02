@@ -12,7 +12,9 @@ const env=process.env;
 check(process.platform==="win32"&&env.RUNNER_OS==="Windows"&&env.GITHUB_ACTIONS==="true"&&
   env.RUNNER_ENVIRONMENT==="github-hosted"&&env.STUDIO_DISPOSABLE_HOSTED_PROBE==="1",
   "Explicit disposable hosted Windows runner required");
-const [assetArg,evidenceArg,testArg,pinArg]=process.argv.slice(2);
+const [assetArg,evidenceArg,testArg,pinArg,mode]=process.argv.slice(2);
+check(mode===undefined||mode==='session-ui',"Unsupported exact hosted test mode");
+const sessionFlow=mode==='session-ui';
 check(assetArg&&evidenceArg&&testArg&&pinArg,"Missing verified artifact, committed test pin, or Studio executable");
 const temp=fs.realpathSync(env.RUNNER_TEMP!), workspace=fs.realpathSync(env.GITHUB_WORKSPACE!);
 const exe=fs.realpathSync(assetArg!), evidencePath=fs.realpathSync(evidenceArg!), test=fs.realpathSync(testArg!), pinPath=fs.realpathSync(pinArg!);
@@ -141,13 +143,14 @@ try{
   const script=fs.realpathSync(path.join(workspace,"scripts","strict-gui-windows-click.ps1"));
   check(within(workspace,script),"GUI click script must be tracked workspace file");
   check(!fs.existsSync(proof),"Expected a fresh GUI proof output directory");
-  const child=Bun.spawn([test,"--ignored","--exact","settings::strict_install_ui::tests::native_windows_strict_install_and_import_fixture","--nocapture","--test-threads=1"],
+  const actualTest=sessionFlow?"settings::strict_install_ui::tests::native_windows_strict_install_import_session_fixture":"settings::strict_install_ui::tests::native_windows_strict_install_and_import_fixture";
+  const child=Bun.spawn([test,"--ignored","--exact",actualTest,"--nocapture","--test-threads=1"],
     {cwd:project,env:childEnv,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
   const automation=Bun.spawn(["pwsh.exe","-NoProfile","-NonInteractive","-Sta","-File",script,
     "-StudioPid",String(child.pid),"-FixtureRoot",root,"-ReleaseFile",exe,
-    "-FixturePort",String(server.port),"-ProofDir",proof],
+    "-FixturePort",String(server.port),"-ProofDir",proof,...(sessionFlow?["-SessionFlow"]:[])],
     {cwd:workspace,env:childEnv,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
-  const timer=setTimeout(()=>{automation.kill();child.kill();},600000);
+  const timer=setTimeout(()=>{automation.kill();child.kill();},sessionFlow?960000:600000);
   const childOutput=Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   try{
     const [automationCode,automationOut,automationErr]=await Promise.all([automation.exited,new Response(automation.stdout).text(),new Response(automation.stderr).text()]);
@@ -157,17 +160,23 @@ try{
     const [code,out,err]=await childOutput;
     check(out.length+err.length<1024*1024&&secretFree(out)&&secretFree(err),"Native GUI test output unsafe; withheld");
     console.log(out);if(err)console.error(err);
-    check(automationCode===0&&automationOut.includes("ACTUAL WINDOWS GUI CLICK FLOW VERIFIED")&&code===0&&out.includes("1 passed; 0 failed"),"Actual native Windows GUI test did not pass");
+    check(automationCode===0&&automationOut.includes(sessionFlow?"ACTUAL WINDOWS GUI SESSION FLOW VERIFIED":"ACTUAL WINDOWS GUI CLICK FLOW VERIFIED")&&code===0&&out.includes("1 passed; 0 failed"),"Actual native Windows GUI test did not pass");
   }finally{clearTimeout(timer);if(automation.exitCode===null)automation.kill();if(child.exitCode===null)child.kill();}
   check(revoked&&!requests.includes("rejected"),"Synthetic vault loss/refusal missing");
-  check(blockedProxyRequests===0&&modelDirectoryRequests===0&&requests.length===0,"Unexpected model/network request during strict GUI setup");
+  check(blockedProxyRequests===0&&modelDirectoryRequests===0,"Unexpected model directory/egress request");
+  if(sessionFlow){
+    for(const label of ["text","read","deny","write","loss"])check(requests.filter(x=>x===label).length===1,"Explicit synthetic session task missing or replayed");
+    check(requests.filter(x=>x==="result").length>=2,"Expected file results missing");
+    check(!fs.existsSync(path.join(project,"lost.txt"))&&!fs.existsSync(path.join(project,"denied.txt")),"Unapproved file changed");
+    check(fs.readFileSync(path.join(project,"written.txt"),"utf8")==="Bundled adapter write.\n","Approved file data mismatch");
+  }else check(requests.length===0,"Model request during strict setup");
   scan();
   fs.writeFileSync(path.join(proof,"summary.json"),JSON.stringify({
     releasedWindowsSha256:expected.sha,
     actualNativeGui:true,actualReviewedInstall:true,actualStrictImport:true,
     vaultLossRefused:true, noStockReplacement:true, modelRequests:requests.length,
     modelDirectoryRequests, blockedProxyRequests, syntheticCredentialScan:"no persisted fake/master",
-    realUserCredentials:false, productionGate:false
+    realUserCredentials:false, productionGate:false, restrictedSession:sessionFlow
   },null,2));
   console.log("BUNDLED STRICT GUI E2E VERIFIED: actual reviewed Windows PE, native install and masked import, synthetic OS vault only, refusal and no persisted credential.");
 }finally{
