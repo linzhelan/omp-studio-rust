@@ -2,6 +2,8 @@
 //! for sign-in / OAuth / MCP diagnostics; the GUI does not invent desktop RPC extensions.
 #[path = "settings_login.rs"]
 mod login;
+#[path = "settings_mcp_trace.rs"]
+mod mcp_trace;
 #[path = "settings_native.rs"]
 mod native;
 #[path = "settings_probe.rs"]
@@ -181,9 +183,11 @@ pub struct Panel {
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
     confirm_mcp: Option<(Scope, String)>,
-    mcp_test_pending: Option<McpRow>,
+    mcp_test_pending: Option<PendingMcpTest>,
     active_mcp: Option<ActiveProbe>,
-    mcp_result: Option<(String, String, Vec<String>, bool)>,
+    mcp_history: mcp_trace::History,
+    mcp_history_selection: Option<mcp_trace::Identity>,
+    mcp_active_identity: Option<mcp_trace::Identity>,
     mcp_transfer: Option<(bool, Scope, String)>,
     mcp_restart_pending: Option<(usize, String)>,
     mcp_restart: Option<McpRestart>,
@@ -223,6 +227,10 @@ struct PluginReport {
     agent: PathBuf,
     at: String,
     rows: Vec<PluginRow>,
+}
+struct PendingMcpTest {
+    row: McpRow,
+    identity: mcp_trace::Identity,
 }
 struct McpRestart {
     index: usize,
@@ -838,6 +846,8 @@ impl Studio {
         self.settings_panel.scope = scope;
         self.settings_panel.editing_mcp = None;
         self.settings_panel.confirm_mcp = None;
+        self.settings_panel.mcp_test_pending = None;
+        self.settings_panel.mcp_history_selection = None;
         self.clear_skill_context();
         Ok(())
     }
@@ -2055,7 +2065,9 @@ impl Studio {
         self.settings_panel.probe_result = None;
         self.settings_panel.probe_pending = None;
         self.settings_panel.confirm_logout = None;
-        self.settings_panel.mcp_result = None;
+        self.settings_panel.mcp_history.clear();
+        self.settings_panel.mcp_history_selection = None;
+        self.settings_panel.mcp_active_identity = None;
         self.settings_panel.mcp_test_pending = None;
         self.settings_panel.mcp_restart_pending = None;
         self.settings_panel.mcp_transfer = None;
@@ -2562,61 +2574,180 @@ impl Studio {
         }
         col().gap_4().child(catalog).child(form).child(providers)
     }
+    fn mcp_identity(&self, row: &McpRow) -> Option<mcp_trace::Identity> {
+        let inv = self.settings_panel.inventory.as_ref()?;
+        if inv.project != self.project
+            || inv.runtime != self.store.runtime
+            || !inv.mcps.iter().any(|r| {
+                r.scope == row.scope
+                    && r.name == row.name
+                    && r.diagnostic_stamp() == row.diagnostic_stamp()
+            })
+        {
+            return None;
+        }
+        Some(mcp_trace::Identity::for_row(
+            &inv.project,
+            &inv.agent,
+            &inv.runtime,
+            &self.runtime_path,
+            &self.version,
+            row,
+        ))
+    }
+
     fn start_mcp_test(&mut self) -> Result<()> {
         ensure!(
-            !self.settings_panel.busy && self.settings_panel.active_mcp.is_none(),
-            "请等待当前 MCP 操作"
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none()
+                && self.settings_panel.active_probe.is_none()
+                && !self.settings_panel.account_busy,
+            "请等待当前 MCP 或其他配置操作"
         );
-        let target = self
+        ensure!(!self.project_io_busy(&self.project), "请等待项目后台操作");
+        let pending = self
             .settings_panel
             .mcp_test_pending
             .take()
             .context("请选择服务")?;
+        let target = pending.row;
+        let identity = pending.identity;
+        ensure!(
+            self.mcp_identity(&target).as_ref() == Some(&identity)
+                && target.scope == self.settings_panel.scope
+                && target.enabled,
+            "配置、项目或运行时已改变，请刷新后重新确认"
+        );
         let inv = self
             .settings_panel
             .inventory
             .as_ref()
             .context("请先刷新原生配置")?;
-        ensure!(
-            inv.runtime == self.store.runtime
-                && inv.project == self.project
-                && target.scope == self.settings_panel.scope,
-            "配置范围或运行时已改变，请刷新"
-        );
+        let expected_runtime = PathBuf::from(&self.runtime_path);
+        ensure!(expected_runtime.is_absolute(), "请先确认 OMP 运行时已就绪");
         let agent = inv.agent.clone();
         let project = self.project.clone();
         let runtime = self.store.runtime.clone();
-        let expected_project = project.clone();
-        let expected_runtime = runtime.clone();
         let key = format!("{} · {}", target.scope.label(), target.name);
-        let display_key = key.clone();
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let cancel = Arc::new(AtomicBool::new(false));
         self.settings_panel.active_mcp = Some(ActiveProbe {
             key,
             cancel: cancel.clone(),
         });
-        self.settings_panel.mcp_result = None;
-        self.job(move || {
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
-                ensure!(native::agent_dir(&project)?==agent,"OMP 配置目录已改变，请刷新");
-                native::verify_mcp_test(&agent,&project,&target)?;
-                probe::test_mcp(&runtime,&agent,&project,&target,&cancel)
-            })).unwrap_or_else(|_|Err(anyhow::anyhow!("MCP 诊断异常终止")));
-            Ok((result,cancel.load(Ordering::Acquire)))
-        },move |s,(result,cancelled)|{
-            let cancelled=cancelled||s.settings_panel.active_mcp.as_ref().is_some_and(|p|p.cancel.load(Ordering::Acquire));
-            s.settings_panel.active_mcp=None;
-            if s.project!=expected_project||s.store.runtime!=expected_runtime{return;}
-            let (message,tools,ok)=if cancelled {
-                ("诊断已取消。外部服务可能已经接收到连接请求。".into(),vec![],false)
-            }else{match result {
-                Ok(r)=>(format!("OMP 实际连接成功 · {} 个工具 · {} 毫秒。临时诊断连接已结束，不代表其他会话仍在线。",r.count,r.elapsed_ms),r.tools,true),
-                Err(e)=>(format!("未验证连接：{e}"),vec![],false),
-            }};
-            s.settings_panel.mcp_result=Some((display_key,message,tools,ok));
-        });
+        self.settings_panel.mcp_active_identity = Some(identity.clone());
+        self.settings_panel.mcp_history_selection = Some(identity.clone());
+        let done_target = target.clone();
+        self.job(
+            move || {
+                Ok(probe::test_mcp(
+                    &runtime,
+                    &expected_runtime,
+                    &agent,
+                    &project,
+                    &target,
+                    &cancel,
+                ))
+            },
+            move |s, mut diagnostic| {
+                if s.settings_panel
+                    .active_mcp
+                    .as_ref()
+                    .is_some_and(|p| p.cancel.load(Ordering::Acquire))
+                {
+                    diagnostic.cancel();
+                }
+                s.settings_panel.active_mcp = None;
+                s.settings_panel.mcp_active_identity = None;
+                s.settings_panel.mcp_history.record(mcp_trace::Attempt {
+                    identity: identity.clone(),
+                    at,
+                    diagnostic,
+                });
+                if s.mcp_identity(&done_target).as_ref() == Some(&identity)
+                    && s.settings_panel.scope == identity.scope()
+                {
+                    s.settings_panel.mcp_history_selection = Some(identity);
+                }
+            },
+        );
         Ok(())
     }
+    fn mcp_history_details(&self, cx: &C) -> Option<Div> {
+        let state = &self.settings_panel;
+        let selected = state.mcp_history_selection.as_ref()?;
+        let inv = state.inventory.as_ref()?;
+        let row = inv
+            .mcps
+            .iter()
+            .find(|r| r.scope == state.scope && self.mcp_identity(r).as_ref() == Some(selected))?;
+        let reports = state.mcp_history.recent(selected).collect::<Vec<_>>();
+        if reports.is_empty() {
+            return None;
+        }
+        let mut d = card()
+            .child(settings_row().child(title(format!("{} · {} · 最近独立诊断", row.scope.label(), row.name)))
+                .child(spacer()).child(action(cx, "mcp-hide-history", "收起记录", |s, _, _| {
+                    s.settings_panel.mcp_history_selection = None;
+                    Ok(())
+                })))
+            .child(hint("同一原生配置指纹的最近 3 次结果，仅保存在本次 Studio 运行内。记录只含安全阶段、时间、结果和工具名；不保存原始 RPC、服务 stderr、地址、参数或认证值。共享 daemon 与其他会话是否在线仍未知。"));
+        for (i, attempt) in reports.iter().enumerate() {
+            let diagnostic = &attempt.diagnostic;
+            let color = match diagnostic.outcome {
+                mcp_trace::Outcome::Verified => GREEN,
+                mcp_trace::Outcome::Cancelled => DIM,
+                _ => RED,
+            };
+            let mut entry = col()
+                .gap_1()
+                .p_2()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    text(format!(
+                        "{} · {} · {} 毫秒",
+                        attempt.at,
+                        diagnostic.outcome.label(),
+                        diagnostic.elapsed_ms
+                    ))
+                    .text_color(rgb(color)),
+                );
+            for step in &diagnostic.passed {
+                entry = entry.child(hint(format!(
+                    "+{} ms · 已通过：{}",
+                    step.elapsed_ms,
+                    step.stage.label()
+                )));
+            }
+            if diagnostic.outcome != mcp_trace::Outcome::Verified {
+                entry = entry.child(hint(format!("结束阶段：{}", diagnostic.last.label())));
+                if diagnostic.outcome == mcp_trace::Outcome::Cancelled {
+                    entry = entry.child(hint("测试已取消；目标可能已经收到连接请求。"));
+                } else {
+                    entry =
+                        entry.child(hint("不代表服务离线；需要详细原因请显式打开官方终端诊断。"));
+                }
+            }
+            if let Some(count) = diagnostic.count {
+                entry = entry.child(hint(format!(
+                    "本次 OMP 确认工具数：{count}；不是当前连接状态。"
+                )));
+            }
+            if i == 0 && diagnostic.outcome == mcp_trace::Outcome::Verified {
+                for tool in &diagnostic.tools {
+                    entry = entry.child(hint(format!("• {tool}")));
+                }
+                entry = entry.child(hint(
+                    "仅显示最近一次成功结果中前 200 个安全格式工具名，不执行这些工具。",
+                ));
+            }
+            d = d.child(entry);
+        }
+        Some(d)
+    }
+
     fn mcp_official_terminal(
         &mut self,
         target: &McpRow,
@@ -2972,16 +3103,28 @@ impl Studio {
             .child(settings_row().child(btn(cx,"官方 MCP 说明",I::ExternalLink,|_,_,cx|{
                 cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/mcp-config.md");Ok(())
             })).child(btn(cx,"刷新配置",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
-            .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。"));
-        if let Some(pending) = &state.mcp_test_pending {
-            let fallback = pending.clone();
-            let lifecycle = pending.clone();
+            .when(!state.mcp_history.is_empty() && state.active_mcp.is_none(), |d| {
+                d.child(action(cx, "mcp-history-clear", "清空本次所有诊断记录", |s, _, _| {
+                    s.settings_panel.mcp_history.clear();
+                    s.settings_panel.mcp_history_selection = None;
+                    Ok(())
+                }))
+            })
+            .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与原始日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。测试记录对应上次读取的定义和覆盖项；外部修改请刷新配置，不核验环境凭据或实时状态。"));
+        if let Some(pending) = state.mcp_test_pending.as_ref().filter(|p| {
+            p.row.scope == state.scope && self.mcp_identity(&p.row).as_ref() == Some(&p.identity)
+        }) {
+            let fallback = pending.row.clone();
+            let lifecycle = pending.row.clone();
+            let fallback_identity = pending.identity.clone();
+            let lifecycle_identity = pending.identity.clone();
+            let pending = &pending.row;
             servers=servers.child(card().child(text(format!("确认连接 {} · {}？",pending.scope.label(),pending.name)))
                 .child(hint(format!("目标：{}。诊断可能运行此服务外部程序或联系远端，并启动 OMP（其模型目录初始化可能联系其他提供商或解析配置中的凭据命令）。请确认信任服务和运行时配置。",pending.target)))
                 .child(settings_row().child(action(cx,"mcp-test-cancel-pending","取消",|s,_,_|{s.settings_panel.mcp_test_pending=None;Ok(())}))
                     .child(action(cx,"mcp-test-confirm","确认连接与列出工具",|s,_,_|s.start_mcp_test()))
-                    .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,false,w,cx)}))
-                    .child(action(cx,"mcp-tui-lifecycle","确认打开独立 TUI 服务管理",move |s,w,cx|{s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&lifecycle,true,w,cx)})))
+                    .child(action(cx,"mcp-test-terminal","官方终端诊断",move |s,w,cx|{ensure!(s.mcp_identity(&fallback).as_ref()==Some(&fallback_identity),"配置已变化，请重新确认");s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&fallback,false,w,cx)}))
+                    .child(action(cx,"mcp-tui-lifecycle","确认打开独立 TUI 服务管理",move |s,w,cx|{ensure!(s.mcp_identity(&lifecycle).as_ref()==Some(&lifecycle_identity),"配置已变化，请重新确认");s.settings_panel.mcp_test_pending=None;s.mcp_official_terminal(&lifecycle,true,w,cx)})))
                 .child(hint("独立 TUI 服务管理可能在启动时连接所选服务；可手动使用 /mcp list、/mcp reconnect、/mcp reload。它不是当前 RPC 会话，共享 daemon 可能影响其他会话。")));
         }
         if let Some(active) = &state.active_mcp {
@@ -2997,17 +3140,8 @@ impl Studio {
                     })),
             );
         }
-        if let Some((key, result, tools, ok)) = &state.mcp_result {
-            let mut status = card()
-                .child(text(key.clone()))
-                .child(text(result.clone()).text_color(rgb(if *ok { 0x16A34A } else { RED })));
-            for tool in tools {
-                status = status.child(hint(format!("• {tool}")));
-            }
-            if *ok {
-                status = status.child(hint("仅显示安全格式的前 200 个工具名。"));
-            }
-            servers = servers.child(status);
+        if let Some(history) = self.mcp_history_details(cx) {
+            servers = servers.child(history);
         }
         if let Some(inv) = state.inventory.as_ref() {
             let mut count = 0;
@@ -3020,31 +3154,79 @@ impl Studio {
                 let scope = m.scope;
                 let enabled = m.enabled;
                 let confirm = state.confirm_mcp.as_ref() == Some(&(scope, n.clone()));
+                let identity = self.mcp_identity(m);
+                let latest = identity
+                    .as_ref()
+                    .and_then(|id| state.mcp_history.latest(id));
+                let stale = identity
+                    .as_ref()
+                    .is_some_and(|id| state.mcp_history.stale(id));
+                let active = identity
+                    .as_ref()
+                    .is_some_and(|id| state.mcp_active_identity.as_ref() == Some(id));
+                let summary = if active {
+                    ("正在进行独立测试".into(), DIM)
+                } else if let Some(attempt) = latest {
+                    let color = match attempt.diagnostic.outcome {
+                        mcp_trace::Outcome::Verified => GREEN,
+                        mcp_trace::Outcome::Cancelled => DIM,
+                        _ => RED,
+                    };
+                    (
+                        format!(
+                            "{} · {} · {} ms；非实时在线状态",
+                            attempt.at,
+                            attempt.diagnostic.outcome.label(),
+                            attempt.diagnostic.elapsed_ms
+                        ),
+                        color,
+                    )
+                } else if stale {
+                    ("配置已改变；旧测试不适用，请重新测试".into(), RED)
+                } else {
+                    ("此配置尚无独立测试记录".into(), DIM)
+                };
                 servers = servers.child(
                     settings_row()
                         .border_b_1()
                         .border_color(rgb(LINE))
                         .py_2()
                         .child(
-                            col().flex_1().min_w(px(185.)).child(text(&m.name)).child(
-                                hint(format!(
-                                    "{} · {} · {}{}",
-                                    m.transport.value(),
-                                    scope.label(),
-                                    if enabled {
-                                        "配置开启"
-                                    } else {
-                                        "配置关闭"
-                                    },
-                                    if m.note.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" · {}", m.note)
-                                    }
-                                ))
-                                .truncate(),
-                            ),
+                            col()
+                                .flex_1()
+                                .min_w(px(185.))
+                                .child(text(&m.name))
+                                .child(
+                                    hint(format!(
+                                        "{} · {} · {}{}",
+                                        m.transport.value(),
+                                        scope.label(),
+                                        if enabled {
+                                            "配置开启"
+                                        } else {
+                                            "配置关闭"
+                                        },
+                                        if m.note.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {}", m.note)
+                                        }
+                                    ))
+                                    .truncate(),
+                                )
+                                .child(hint(summary.0).text_color(rgb(summary.1))),
                         )
+                        .when_some(identity.clone().filter(|_| latest.is_some()), |d, key| {
+                            d.child(action(
+                                cx,
+                                format!("mcp-history-{}-{n}", scope.label()),
+                                "测试记录",
+                                move |s, _, _| {
+                                    s.settings_panel.mcp_history_selection = Some(key.clone());
+                                    Ok(())
+                                },
+                            ))
+                        })
                         .when(enabled && state.active_mcp.is_none(), |d| {
                             d.child(action(
                                 cx,
@@ -3056,7 +3238,12 @@ impl Studio {
                                             && s.settings_panel.active_mcp.is_none(),
                                         "请等待 MCP 操作"
                                     );
-                                    s.settings_panel.mcp_test_pending = Some(test.clone());
+                                    let identity =
+                                        s.mcp_identity(&test).context("服务配置已改变，请刷新")?;
+                                    s.settings_panel.mcp_test_pending = Some(PendingMcpTest {
+                                        row: test.clone(),
+                                        identity,
+                                    });
                                     Ok(())
                                 },
                             ))
