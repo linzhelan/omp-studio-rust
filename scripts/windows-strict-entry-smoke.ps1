@@ -271,9 +271,9 @@ function Find-Text([object]$OCR,[string]$Exact,[int]$MinX,[int]$MaxX,[switch]$En
     if($hits.Count -eq 1){return @{x=[int]($hits[0].x+$hits[0].w/2);y=[int]($hits[0].y+$hits[0].h/2);mode='ocr'}}
     return $null
 }
-# Actual screenshot matching will be added only from a rendered discovery
-# capture if local OCR is unavailable. Never guess a click coordinate.
-$templateHashes=@{}
+# Exact actual 96 DPI Windows capture crops (run 53241552339, runtime-scroll-07.png).
+# Local OCR is preferred; no guessed click coordinates.
+$templateHashes=@{'strict-entry.png'='bdc8c0f806b3ed525ce432b7e3d5f8f602f9ef357ea6fe1e1ab7f1f0b7b85e3a';'gate-disabled.png'='37a732fc2afac0db96ce64e340bcc39a88ce1fa425d93def5faef35b8c0af23a'}
 function Load-VisualPixels([string]$Path){
     $original=[Drawing.Bitmap]::new($Path)
     $bitmap=[Drawing.Bitmap]::new($original.Width,$original.Height,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -387,6 +387,9 @@ try{
     for($i=0;$i -le 14;$i++){
         if($i -eq 0){$frame=$top}else{Scroll-Owned $main $process.Id $mainTitle (-240);$frame=Capture-Owned $main $process.Id $mainTitle ('runtime-scroll-'+$i.ToString('00'))}
         $text=if($ocr.available -and $ocr.language -like "zh*"){Get-Ocr $frame}else{@{available=$false;language="none";lines=@()}}
+        $disabledWarning=Find-Template $frame 'gate-disabled.png' 240 $w
+        if($ExpectedGate -eq 'Enabled' -and ($disabledWarning -or (Find-Text $text '尚未启用图形化密钥录入与严格会话' 240 $w))){throw 'Disabled gate still visibly present in enabled expectation'}
+        if($ExpectedGate -eq 'Disabled' -and $disabledWarning -and -not $gateObserved){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
         if(-not $gateObserved){
             $label=if($ExpectedGate -eq 'Disabled'){'尚未启用图形化密钥录入与严格会话'}else{'GUI 门禁已获准'}
             if(Find-Text $text $label 240 $w){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
@@ -397,6 +400,7 @@ try{
     }
     Assert-NoManagedState
     if(-not $found){throw 'Strict entry label not verified; screenshots only, no blind click'}
+    if($ExpectedGate -eq 'Disabled' -and -not $gateObserved){throw 'Disabled gate notice not verified; screenshots only, no click'}
     if(-not $DiscoveryOnly){
         Click-Image $main $process.Id $mainTitle $found
         $dialog=Wait-Window $process $dialogTitle 18;Focus-Owned $dialog $process.Id $dialogTitle;Start-Sleep -Milliseconds 500
@@ -416,7 +420,7 @@ try{
     Start-Sleep -Milliseconds 300
     Assert-NoManagedState
     if($probe.Count -ne 0){throw 'Observed unexpected proxy attempt'}
-    $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified_by_ocr=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
+    $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
     $result|ConvertTo-Json -Depth 4|Set-Content -Encoding utf8NoBOM (Join-Path $output 'strict-entry-results.json')
     Write-Host ('STRICT_ENTRY: '+($result|ConvertTo-Json -Compress))
     if(-not $DiscoveryOnly -and -not $entryObserved){throw 'Actual strict entry not verified'}
