@@ -42,6 +42,7 @@ const secrets=()=>[master,master2,badMaster,fake].filter((x):x is string=>typeof
 const safe=(s:string)=>secrets().reduce((out,k)=>out.split(k).join("[synthetic redacted]"),s);
 const secretFree=(s:string)=>!secrets().some(k=>s.includes(k));
 let redirectTrapHits=0;
+let expectBomResult=false;
 const redirectTrap=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){redirectTrapHits++;return new Response("unexpected cross-origin follow",{status:400});}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	const pathname=new URL(req.url).pathname;
@@ -71,7 +72,16 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	let reply="Bundled strict reply.",tool:string|undefined,args:any;
 	if(last?.role==="tool"){
 		reqs.push("result");
-		if(JSON.stringify(last.content).includes("\uFEFFphase15 source\\r\\n"))reply="Bundled raw BOM CRLF read verified.";
+		if(expectBomResult){
+			expectBomResult=false;
+			// Upstream OpenAI-compatible transport may wrap text in its JSON output envelope.
+			const direct=typeof last.content==="string"?last.content:"";
+			let wrapped:string|undefined;
+			try{const parsed=JSON.parse(direct);if(parsed&&typeof parsed==="object"&&Object.keys(parsed).length===1&&typeof parsed.output==="string")wrapped=parsed.output;}catch{/* plain tool result */}
+			const expected="\uFEFFphase15 source\r\n",observed=wrapped??direct;
+			console.log("Synthetic BOM transport metadata (booleans only): "+JSON.stringify({plain:observed===direct,wrapped:wrapped!==undefined,rawExact:observed===expected,hasFixtureText:observed.includes("phase15 source"),hasBOM:observed.includes("\uFEFF"),hasCRLF:observed.includes("\r\n"),hasLF:observed.includes("\n")}));
+			if(observed===expected)reply="Bundled raw BOM CRLF read verified.";
+		}
 		else if(JSON.stringify(last.content).includes("Bundled fixture source."))reply="Bundled approved read.";
 		else if(JSON.stringify(last.content).includes("Wrote"))reply="Bundled approved write.";
 	}else{
@@ -86,7 +96,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 		if(prompt.includes("BUNDLED_POLICY_IGNORED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"ignored-mention.txt"};}
 		if(prompt.includes("BUNDLED_POLICY_IGNORED_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"ignored-mention.txt",content:"Denied ignored write."};}
 		if(prompt.includes("BUNDLED_POLICY_STALE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"source.txt",content:"Denied stale write."};}
-		if(prompt.includes("BUNDLED_POLICY_BOM_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"bom.txt"};}
+		if(prompt.includes("BUNDLED_POLICY_BOM_READ")){check(tools==="read,write","Unexpected tool route");expectBomResult=true;tool="read";args={path:"bom.txt"};}
 		if(prompt.includes("BUNDLED_POLICY_BOM_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"bom.txt",content:"\uFEFFphase15 updated\r\n"};}
 		if(prompt.includes("BUNDLED_LOSS")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"lost.txt",content:"Must never write after vault loss."};}
 		if(prompt.includes("BUNDLED_TEXT")){check(tools==="","Unexpected tools on readonly");check(prompt.includes("help://eval")&&prompt.includes("^model"),"Literal atom text changed");reply="Bundled strict readonly SSE.";}
