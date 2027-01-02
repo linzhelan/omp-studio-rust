@@ -44,10 +44,7 @@ const fake="synthetic-bundled-adapter-key-not-real";
 const root=fs.mkdtempSync(path.join(temp,"omp-adapter-hosted-"));
 const studio=path.join(root,"studio"),project=path.join(root,"project"),provision=path.join(root,"stock-provision"),home=path.join(root,"provision-home");
 for(const name of [studio,project,provision,home,...["config","data","tmp","natives"].map(n=>path.join(root,n))])fs.mkdirSync(name,{mode:0o700});
-const managed=path.join(studio,"strict-managed-v1"),runtime=path.join(managed,"runtime");
-fs.mkdirSync(managed,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700});
-const ownedExe=path.join(runtime,"omp-bundled-test.exe");fs.copyFileSync(exe,ownedExe,fs.constants.COPYFILE_EXCL);
-check(await digest(ownedExe)===expected.sha,"Managed fixture binary copy mismatch");
+// Rust Manager::install_verified must create the dedicated runtime copy itself.
 fs.writeFileSync(path.join(project,"source.txt"),"Bundled fixture source.");
 let attempted=false, revoked=false;
 const requests:string[]=[];
@@ -134,7 +131,7 @@ try{
   check(await Bun.secrets.get(slot)===master&&await Bun.secrets.get(slot)===master,"Provisioned synthetic vault master not verified");
   const childEnv={...sterile(),GITHUB_ACTIONS:"true",RUNNER_ENVIRONMENT:"github-hosted",RUNNER_OS:"Windows",
     STUDIO_DISPOSABLE_HOSTED_PROBE:"1",RUNNER_TEMP:temp,
-    OMP_STRICT_FIXTURE_ROOT:root,OMP_STRICT_FIXTURE_SHA:expected.sha,OMP_STRICT_FIXTURE_BYTES:String(expected.size),
+    OMP_STRICT_FIXTURE_ROOT:root,OMP_STRICT_FIXTURE_RELEASE_FILE:exe,OMP_STRICT_FIXTURE_SHA:expected.sha,OMP_STRICT_FIXTURE_BYTES:String(expected.size),
     OMP_STRICT_FIXTURE_PORT:String(server.port),OMP_STRICT_FIXTURE_PROXY_PORT:String(proxy.port),
     // Do not let the test process inherit the provisioning profile either.
     PI_CODING_AGENT_DIR:undefined};

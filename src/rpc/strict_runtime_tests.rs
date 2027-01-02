@@ -223,7 +223,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
         file_name: "fake-omp",
         size: FAKE.len() as u64,
         sha256: Sha256::digest(FAKE.as_bytes()).into(),
-        signed_artifact_reviewed: false,
+        published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
     };
     let project = root.join("project");
@@ -489,15 +489,30 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
-    let pin = ReleasePin {
-        release: "hosted-experimental-bundled-only",
-        source_commit: "7b1cdd452dae9650787ed1a42058ea1ee646d643",
-        file_name: "omp-bundled-test.exe",
-        size,
-        sha256: digest,
-        signed_artifact_reviewed: false,
-        vault_lifecycle_reviewed: false,
-    };
+    let pin = reviewed_pin().expect("reviewed Windows release");
+    assert_eq!(pin.sha256, digest);
+    assert_eq!(pin.size, size);
+    let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(selected.starts_with(&temp));
+    assert_eq!(
+        Manager::installed_state(&studio),
+        RuntimeInstallState::Missing
+    );
+    assert_eq!(
+        Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
+        RuntimeInstallOutcome::Installed
+    );
+    assert_eq!(
+        Manager::installed_state(&studio),
+        RuntimeInstallState::Verified
+    );
+    assert_eq!(
+        Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
+        RuntimeInstallOutcome::AlreadyVerified
+    );
+    println!("actual reviewed Windows release verified installed without stock replacement");
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(
@@ -700,4 +715,110 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
     println!(
         "actual bundled strict adapter verified vault loss refused file write and subsequent inference"
     );
+}
+
+#[test]
+fn reviewed_release_is_install_only_until_gui_gate() {
+    assert!(!production_available());
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        let release = reviewed_runtime_release().unwrap();
+        assert_eq!(release.tag(), "experimental-omp-v19.9.2-strict-phase11");
+        assert_eq!(release.file_name(), "omp-windows-x64.exe");
+        assert_eq!(release.size(), 394653184);
+        assert_eq!(
+            release.sha256(),
+            "d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42"
+        );
+    } else {
+        assert!(reviewed_runtime_release().is_none());
+    }
+}
+#[test]
+fn install_verifies_before_creating_and_never_overwrites() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let studio = root.join("studio");
+    private_new(&studio).unwrap();
+    let stock = studio.join("omp.exe");
+    fs::write(&stock, b"stock ordinary runtime").unwrap();
+    let bytes = b"synthetic executable bytes";
+    let input = root.join("selected.exe");
+    fs::write(&input, b"wrong bytes").unwrap();
+    let pin = ReleasePin {
+        release: "synthetic-install-only",
+        source_commit: "1111111111111111111111111111111111111111",
+        file_name: "omp-strict.exe",
+        size: bytes.len() as u64,
+        sha256: Sha256::digest(bytes).into(),
+        published_provenance_reviewed: false,
+        vault_lifecycle_reviewed: false,
+    };
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Missing
+    );
+    assert!(matches!(
+        install_with_pin(&studio, &input, pin),
+        Err(Failure::Identity)
+    ));
+    assert!(!studio.join(ROOT_NAME).exists());
+    fs::write(&input, bytes).unwrap();
+    assert_eq!(
+        install_with_pin(&studio, &input, pin).unwrap(),
+        RuntimeInstallOutcome::Installed
+    );
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Verified
+    );
+    assert_eq!(
+        install_with_pin(&studio, &input, pin).unwrap(),
+        RuntimeInstallOutcome::AlreadyVerified
+    );
+    let target = studio.join(ROOT_NAME).join("runtime").join(pin.file_name);
+    fs::write(&target, b"unknown existing bytes").unwrap();
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Rejected
+    );
+    assert!(matches!(
+        install_with_pin(&studio, &input, pin),
+        Err(Failure::Identity)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"unknown existing bytes");
+    assert_eq!(fs::read(&stock).unwrap(), b"stock ordinary runtime");
+    assert!(!studio.join(ROOT_NAME).join("profiles").exists());
+    let left: Vec<_> = fs::read_dir(target.parent().unwrap()).unwrap().collect();
+    assert_eq!(left.len(), 1);
+}
+#[cfg(unix)]
+#[test]
+fn install_rejects_symlink_source_and_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let studio = root.join("studio");
+    private_new(&studio).unwrap();
+    let bytes = b"synthetic executable bytes";
+    let input = root.join("selected.exe");
+    fs::write(&input, bytes).unwrap();
+    let source_link = root.join("link.exe");
+    std::os::unix::fs::symlink(&input, &source_link).unwrap();
+    let pin = ReleasePin {
+        release: "synthetic-install-only",
+        source_commit: "1111111111111111111111111111111111111111",
+        file_name: "omp-strict.exe",
+        size: bytes.len() as u64,
+        sha256: Sha256::digest(bytes).into(),
+        published_provenance_reviewed: false,
+        vault_lifecycle_reviewed: false,
+    };
+    assert!(install_with_pin(&studio, &source_link, pin).is_err());
+    let base = studio.join(ROOT_NAME);
+    std::os::unix::fs::symlink(&root, &base).unwrap();
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Rejected
+    );
+    assert!(install_with_pin(&studio, &input, pin).is_err());
+    assert!(!root.join("runtime").exists());
 }
