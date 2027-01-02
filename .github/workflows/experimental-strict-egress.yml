@@ -5,6 +5,7 @@ on:
     paths:
       - 'experiments/omp-v19.9.2-strict-egress/**'
       - '.github/workflows/experimental-strict-egress.yml'
+      - '.gitattributes'
   workflow_dispatch:
 permissions:
   contents: read
