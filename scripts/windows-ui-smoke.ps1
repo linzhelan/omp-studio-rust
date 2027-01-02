@@ -12,6 +12,8 @@ public static class StudioWindowSmoke {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool AreDpiAwarenessContextsEqual(IntPtr lhs, IntPtr rhs);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -28,6 +30,11 @@ public static class StudioWindowSmoke {
     $dpi = [StudioWindowSmoke]::GetDpiForWindow($hwnd)
     if ($dpi -eq 0) { throw 'Unable to read DPI from installed GPUI window' }
     Write-Host "WINDOW_LAYOUT: actual hosted DPI=$dpi (one monitor setting only)."
+    $dpiContext = [StudioWindowSmoke]::GetWindowDpiAwarenessContext($hwnd)
+    $perMonitorV2 = [StudioWindowSmoke]::AreDpiAwarenessContextsEqual($dpiContext, [IntPtr](-4))
+    Write-Host "WINDOW_LAYOUT: actual native PerMonitorV2 awareness=$perMonitorV2; this does not simulate a second monitor."
+    if (-not $perMonitorV2) { Write-Warning 'WINDOW_LAYOUT: PerMonitorV2 awareness not verified.' }
+
     $work = [Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     $layoutResults = @()
@@ -53,7 +60,7 @@ public static class StudioWindowSmoke {
         if ([Math]::Abs($actualWidth-$width) -gt 8 -or [Math]::Abs($actualHeight-$height) -gt 8) {
             throw "Unexpected $($size.name) window bounds: $actualWidth x $actualHeight (wanted $width x $height)"
         }
-        $layoutResults += [PSCustomObject]@{ Layout=$size.name; Dpi=$dpi; WidthPx=$actualWidth; HeightPx=$actualHeight; Responding=$true }
+        $layoutResults += [PSCustomObject]@{ Layout=$size.name; Dpi=$dpi; PerMonitorV2=$perMonitorV2; WidthPx=$actualWidth; HeightPx=$actualHeight; Responding=$true }
         Write-Host "WINDOW_LAYOUT: $($size.name) native window responded at ${actualWidth}x${actualHeight}px."
         # Never record the desktop, other windows, or a non-foreground window.
         # Screenshot is evidence only, not an automated visual assertion.
