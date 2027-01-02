@@ -1,0 +1,16 @@
+{
+  "sha": "26a611534947277298b8cfe0dbd6d60a31c799696ad843d5f4bc8de7e93b2621",
+  "size": 394667520,
+  "workflow": "53232535900",
+  "commit": "1462b483a6d66cf4ea1d7181432f94f0c332732d",
+  "patch": "0ccb91931d196c87c2a94fdb58912a3d27847859a42adc1779101f1387e954bb",
+  "upstream": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+  "positiveJob": "164849601746",
+  "linuxPositiveJob": "164849141564",
+  "artifactId": "18439062348",
+  "artifactDigest": "sha256:4310ca54db4dc25a266148f717c1f820362f39fc881125a786022d4cd59d0386",
+  "artifactName": "experimental-strict-dedicated-v2-omp-windows-x64-no-release",
+  "branch": "phase12-strict-dedicated-v2",
+  "capabilityVersion": 2,
+  "patchMarkers": 18
+}
