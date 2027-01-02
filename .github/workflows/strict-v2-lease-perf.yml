@@ -1,0 +1,45 @@
+name: Windows verified immutable executable lease experiment
+on:
+  push:
+    branches: [phase14-v2-windows-lease-perf]
+    paths: ["src/rpc/strict_lease.rs", "src/rpc/strict_runtime.rs", "src/rpc/strict_runtime_tests.rs", "Cargo.toml", ".github/workflows/strict-v2-lease-perf.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-v2-lease-perf-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase14-v2-windows-lease-perf'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Actual Windows Studio immutable lease and ACL tests, synthetic files only
+        shell: pwsh
+        run: |
+          cargo +stable test --locked rpc::strict_runtime::tests -- --nocapture --test-threads=1 | Tee-Object strict-v2-lease-perf.log
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          if (-not (Select-String -Path strict-v2-lease-perf.log -SimpleMatch '11 passed; 0 failed')) {exit 1}
+          if (-not (Select-String -Path strict-v2-lease-perf.log -SimpleMatch 'Windows actual verified test PE spawned while no-write/delete lease held')) {exit 1}
+          if (-not (Select-String -Path strict-v2-lease-perf.log -SimpleMatch 'Windows actual existing writable handle and mapping both refused lease')) {exit 1}
+          if (-not (Select-String -Path strict-v2-lease-perf.log -SimpleMatch 'Windows same 96MiB fixture 3 old double hashes')) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-v2-lease-perf-test-log
+          path: strict-v2-lease-perf.log

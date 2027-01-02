@@ -28,6 +28,9 @@ const ROOT_NAME_V2: &str = "strict-managed-v2";
 #[cfg(windows)]
 #[path = "strict_acl.rs"]
 mod strict_acl;
+#[cfg(windows)]
+#[path = "strict_lease.rs"]
+mod strict_lease;
 const MAX_OUTPUT: usize = 8192;
 const MAX_SECRET: usize = 8192;
 const MAX_IMPORT: usize = 16384;
@@ -431,6 +434,8 @@ struct Runtime {
     pin: ReleasePin,
     path: PathBuf,
     lock: File,
+    #[cfg(windows)]
+    lease: Option<strict_lease::ImmutableLease>,
 }
 impl Runtime {
     fn verify(base: &Path, pin: ReleasePin) -> Result<Self> {
@@ -451,11 +456,32 @@ impl Runtime {
         private_existing_for(&dir, pin.protocol, true)?;
         let path = dir.join(pin.file_name);
         sensitive_if_exists(&path, pin.protocol)?;
+        #[cfg(windows)]
+        let mut lock = if pin.protocol == VaultProtocol::DedicatedV2 {
+            strict_lease::open_executable(&path)?
+        } else {
+            scoped_file(&path)?
+        };
+        #[cfg(not(windows))]
         let mut lock = scoped_file(&path)?;
         if hash_file(&mut lock, pin.size)? != pin.sha256 {
             return Err(Failure::Identity);
         }
-        Ok(Self { pin, path, lock })
+        #[cfg(windows)]
+        let lease = if pin.protocol == VaultProtocol::DedicatedV2 {
+            Some(strict_lease::ImmutableLease::capture(
+                base, &path, &lock, pin.size,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            pin,
+            path,
+            lock,
+            #[cfg(windows)]
+            lease,
+        })
     }
     fn recheck(&mut self) -> Result<()> {
         let parent = self.path.parent().ok_or(Failure::Identity)?;
@@ -463,6 +489,10 @@ impl Runtime {
         private_existing_for(base, self.pin.protocol, true)?;
         private_existing_for(parent, self.pin.protocol, true)?;
         sensitive_if_exists(&self.path, self.pin.protocol)?;
+        #[cfg(windows)]
+        if let Some(lease) = &self.lease {
+            return lease.recheck(&self.path, &self.lock);
+        }
         let mut current = scoped_file(&self.path)?;
         if hash_file(&mut current, self.pin.size)? != self.pin.sha256
             || hash_file(&mut self.lock, self.pin.size)? != self.pin.sha256
