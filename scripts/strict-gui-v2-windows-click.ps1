@@ -71,6 +71,18 @@ function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
     $until=(Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $until) {
         $v=Read-Json $statePath
+        if ($DownloadFlow -and $Stage -eq 'session_verified') {
+            $session=Read-Json (Join-Path $FixtureRoot 'gui-session-state.json')
+            $file=switch ($session.phase) {
+                'capture_empty_warning' { '13-actual-empty-output-warning.png' }
+                'capture_write_review' { '14-actual-exact-write-review.png' }
+                'capture_vault_loss' { '15-actual-vault-loss-refused.png' }
+                default { $null }
+            }
+            if ($file -and -not (Test-Path -LiteralPath (Join-Path $ProofDir $file))) {
+                try { Capture $file; Write-Host "Captured native strict session state: $($session.phase)" } catch { Write-Host 'Optional native session screenshot unavailable' }
+            }
+        }
         if ($v -and $v.stage -eq $Stage -and ($Length -lt 0 -or $v.key_len -eq $Length)) {
             Write-Host "Observed native state: $Stage"
             return
@@ -389,7 +401,13 @@ try {
 }
 ) {throw 'Unexpected dedicated profile identity'}
         Click-Control 'strict-copy-profile' 'config_complete'
-        if ([System.Windows.Forms.Clipboard]::GetText() -ne $profiles[0].Name) {throw 'Public profile ID copy mismatch'}
+        $copyUntil=(Get-Date).AddSeconds(3)
+        $copied=$false
+        while ((Get-Date) -lt $copyUntil) {
+            try { if ([System.Windows.Forms.Clipboard]::GetText() -eq $profiles[0].Name) { $copied=$true; break } } catch {}
+            Start-Sleep -Milliseconds 120
+        }
+        if (-not $copied) {throw 'Public profile ID copy mismatch'}
     }
     if ($SessionFlow) {
         Click-Control 'strict-launch-session' 'config_complete'
@@ -423,4 +441,5 @@ try {
     try {Capture 'failure.png'} catch {}
     throw
 }
+
 
