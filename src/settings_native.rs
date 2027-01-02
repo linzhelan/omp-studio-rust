@@ -104,7 +104,12 @@ pub struct McpRow {
     pub target: String,
     pub enabled: bool,
     pub note: String,
-    fingerprint: u64,
+    fingerprint: [u8; 32],
+}
+impl McpRow {
+    pub(crate) fn diagnostic_stamp(&self) -> [u8; 32] {
+        self.fingerprint
+    }
 }
 #[derive(Clone, Debug)]
 pub struct SkillRow {
@@ -821,12 +826,14 @@ fn remove_override(root: &mut V, list: &str, name: &str) -> Result<()> {
     }
     Ok(())
 }
-fn mcp_fingerprint(value: &V) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    // Used only to detect stale UI selection, not authentication. Never serialize or show.
-    value.to_string().hash(&mut h);
-    h.finish()
+fn mcp_fingerprint(value: &V, blocked: bool, forced: bool) -> [u8; 32] {
+    // In-memory only. Include relevant effective user overrides so a result
+    // cannot be presented for a changed enablement policy even when the
+    // selected JSON entry and effective enabled boolean are unchanged.
+    let mut digest = Sha256::new();
+    digest.update([u8::from(blocked), u8::from(forced)]);
+    digest.update(value.to_string().as_bytes());
+    digest.finalize().into()
 }
 fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
     let (root, _) = read_config(&mcp_path(agent, project, scope, false)?, false)?;
@@ -866,7 +873,7 @@ fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
                 target,
                 enabled: !blocked && (configured || forced),
                 note: note.into(),
-                fingerprint: mcp_fingerprint(v),
+                fingerprint: mcp_fingerprint(v, blocked, forced),
             });
         }
     }
@@ -1995,6 +2002,52 @@ mod tests {
         )
         .unwrap();
         assert!(!mcp_rows(&agent, &project, Scope::Project).unwrap()[0].enabled);
+    }
+    #[test]
+    fn mcp_diagnostic_stamp_tracks_effective_override_and_entire_connection_definition() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join("project");
+        fs::create_dir(&agent).unwrap();
+        fs::create_dir_all(project.join(".omp")).unwrap();
+        let user = agent.join("mcp.json");
+        let cfg = project.join(".omp/mcp.json");
+        fs::write(&user, r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"test":{"command":"server","enabled":true,"args":["first"]}}}"#,
+        )
+        .unwrap();
+        let original = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .remove(0);
+        verify_mcp_test(&agent, &project, &original).unwrap();
+        fs::write(&user, r#"{"mcpServers":{},"enabledServers":["test"]}"#).unwrap();
+        let forced = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .remove(0);
+        assert!(forced.enabled && original.enabled);
+        assert_ne!(original.diagnostic_stamp(), forced.diagnostic_stamp());
+        assert!(verify_mcp_test(&agent, &project, &original).is_err());
+        fs::write(
+            &user,
+            r#"{"mcpServers":{},"enabledServers":["test","unrelated"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            forced.diagnostic_stamp(),
+            mcp_rows(&agent, &project, Scope::Project).unwrap()[0].diagnostic_stamp()
+        );
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"test":{"command":"server","enabled":true,"args":["second"]}}}"#,
+        )
+        .unwrap();
+        assert_ne!(
+            forced.diagnostic_stamp(),
+            mcp_rows(&agent, &project, Scope::Project).unwrap()[0].diagnostic_stamp()
+        );
+        assert!(verify_mcp_test(&agent, &project, &forced).is_err());
     }
     #[test]
     fn native_skill_metadata_follows_directory_alias_and_description_requirements() {

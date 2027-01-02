@@ -1,5 +1,6 @@
 //! Explicit, isolated OMP model requests and account operations.
 //! Protocol: OMP v19.9.2 docs/rpc.md and modes/print-mode.ts.
+use super::mcp_trace::{Diagnostic, Progress, Stage};
 use crate::rpc;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
@@ -445,12 +446,6 @@ pub fn logout(runtime: &str, provider: &str, account: &Account) -> Result<bool> 
     Ok(data.get("signOutError").is_some_and(|v| !v.is_null()))
 }
 
-#[derive(Clone, Debug)]
-pub struct McpTestResult {
-    pub elapsed_ms: u128,
-    pub count: usize,
-    pub tools: Vec<String>,
-}
 struct LocalRpc {
     // Dropped last; kills the isolated process if a request fails/cancels.
     child: Worker,
@@ -716,19 +711,59 @@ fn mcp_response(output: &[String], name: &str) -> Result<(usize, Vec<String>)> {
     }
     bail!("OMP 未确认此服务连接成功；请用所选服务的官方终端诊断")
 }
+/// Return only fixed-stage evidence, not raw error strings or subprocess
+/// diagnostics. A temporary test result is never live service state.
 pub fn test_mcp(
     runtime: &str,
+    expected_runtime: &std::path::Path,
     agent: &std::path::Path,
     project: &std::path::Path,
     selected: &super::native::McpRow,
     cancel: &AtomicBool,
-) -> Result<McpTestResult> {
+) -> Diagnostic {
+    let mut progress = Progress::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        test_mcp_inner(
+            runtime,
+            expected_runtime,
+            agent,
+            project,
+            selected,
+            cancel,
+            &mut progress,
+        )
+    }))
+    .ok()
+    .and_then(Result::ok);
+    progress.finish(result, cancel.load(Ordering::Acquire))
+}
+
+fn test_mcp_inner(
+    runtime: &str,
+    expected_runtime: &std::path::Path,
+    agent: &std::path::Path,
+    project: &std::path::Path,
+    selected: &super::native::McpRow,
+    cancel: &AtomicBool,
+    progress: &mut Progress,
+) -> Result<(usize, Vec<String>)> {
+    ensure!(!cancel.load(Ordering::Acquire), "MCP 测试已取消");
     ensure!(provider_id(&selected.name), "MCP 服务名称无效");
+    ensure!(
+        super::native::agent_dir(project)? == agent,
+        "OMP 配置目录已改变"
+    );
+    super::native::verify_mcp_test(agent, project, selected)?;
+    progress.pass();
+    progress.enter(Stage::Runtime);
+    let binary = rpc::resolve_binary(runtime)?;
+    ensure!(binary == expected_runtime, "OMP 运行时路径已改变");
+    let binary_text = binary.to_str().context("Runtime 路径无法无损表示")?;
     let tmp = tempfile::tempdir().context("无法建立独立诊断目录")?;
     let mut command = if selected.scope == super::native::Scope::User {
-        isolated(runtime, tmp.path())?
+        isolated(binary_text, tmp.path())?
     } else {
-        let mut c = rpc::command(rpc::resolve_binary(runtime)?);
+        let mut c = rpc::command(&binary);
         c.current_dir(project.canonicalize().context("项目路径无效")?)
             .args([
                 "--no-tools",
@@ -752,8 +787,9 @@ pub fn test_mcp(
     // /mcp test uses OMP's independent temporary connection only for the named
     // server. --only-mcp is an additional startup allowlist, never an enable.
     command.args(["--only-mcp", &selected.name, "--mode", "rpc", "--no-ui"]);
-    let started = Instant::now();
     let mut worker = LocalRpc::start(command)?;
+    progress.pass();
+    progress.enter(Stage::Builtin);
     let (commands, _) = worker.request(json!({"type":"get_available_commands"}), cancel)?;
     ensure!(
         commands["commands"]
@@ -764,6 +800,8 @@ pub fn test_mcp(
                     .is_some_and(|n| n.trim_start_matches('/') == "mcp"))),
         "此 OMP 版本未宣告原生 MCP 命令，未执行测试"
     );
+    progress.pass();
+    progress.enter(Stage::Scope);
     let (_, list) = worker.request(json!({"type":"prompt","message":"/mcp list"}), cancel)?;
     let scope = if selected.scope == super::native::Scope::User {
         "user"
@@ -780,17 +818,36 @@ pub fn test_mcp(
         ),
         "OMP 实际配置范围、目标或启用状态与选择不匹配；未执行测试"
     );
+    progress.pass();
+    progress.enter(Stage::Recheck);
+    ensure!(
+        super::native::agent_dir(project)? == agent,
+        "OMP 配置目录已改变"
+    );
     super::native::verify_mcp_test(agent, project, selected)?;
+    progress.pass();
+    progress.enter(Stage::Connection);
     let (_, output) = worker.request(
         json!({"type":"prompt","message":format!("/mcp test {}",selected.name)}),
         cancel,
     )?;
     let (count, tools) = mcp_response(&output, &selected.name)?;
-    Ok(McpTestResult {
-        elapsed_ms: started.elapsed().as_millis(),
-        count,
-        tools,
-    })
+    progress.pass();
+    // Drop the temporary diagnostic process before the final config check.
+    // This does not prove a shared or independently detached daemon stopped.
+    drop(worker);
+    progress.enter(Stage::FinalConfig);
+    ensure!(
+        super::native::agent_dir(project)? == agent,
+        "OMP 配置目录已改变"
+    );
+    ensure!(
+        rpc::resolve_binary(runtime)? == expected_runtime,
+        "OMP 运行时路径已改变"
+    );
+    super::native::verify_mcp_test(agent, project, selected)?;
+    progress.pass();
+    Ok((count, tools))
 }
 
 #[cfg(test)]
@@ -904,6 +961,97 @@ mod tests {
                 "m"
             )
             .unwrap()
+        );
+    }
+    #[test]
+    #[ignore = "use scripts/mcp-diagnostics-smoke.py with verified native OMP and synthetic fixture"]
+    fn actual_native_mcp_diagnostic_history_fixture() {
+        use super::super::mcp_trace::Outcome;
+        use std::{path::PathBuf, sync::Arc};
+        let runtime = std::env::var("OMP_STUDIO_MCP_DIAG_RUNTIME").unwrap();
+        let root = PathBuf::from(std::env::var_os("OMP_STUDIO_MCP_DIAG_FIXTURE").unwrap());
+        let project = root.join("project");
+        let binary = rpc::resolve_binary(&runtime).unwrap();
+        let inv = super::super::native::inventory(runtime.clone(), project.clone(), false).unwrap();
+        let agent = inv.agent;
+        let row = |name: &str, scope| {
+            inv.mcps
+                .iter()
+                .find(|r| r.name == name && r.scope == scope)
+                .unwrap()
+                .clone()
+        };
+        let project_row = row("same", super::super::native::Scope::Project);
+        let user_row = row("same", super::super::native::Scope::User);
+        let cancel = AtomicBool::new(false);
+        let good = test_mcp(&runtime, &binary, &agent, &project, &project_row, &cancel);
+        assert_eq!(
+            good.outcome,
+            Outcome::Verified,
+            "project stages {:?}",
+            good.passed
+        );
+        assert_eq!(good.count, Some(1));
+        assert_eq!(good.tools, ["project_echo"]);
+        assert_eq!(good.passed.len(), 7);
+        let global = test_mcp(&runtime, &binary, &agent, &project, &user_row, &cancel);
+        assert_eq!(
+            global.outcome,
+            Outcome::Verified,
+            "global stages {:?}",
+            global.passed
+        );
+        assert_eq!(global.tools, ["user_echo"]);
+        let broken = test_mcp(
+            &runtime,
+            &binary,
+            &agent,
+            &project,
+            &row("broken", super::super::native::Scope::Project),
+            &cancel,
+        );
+        assert_eq!(broken.outcome, Outcome::Unverified);
+        assert_eq!(broken.last, Stage::Connection);
+        assert!(broken.count.is_none() && broken.tools.is_empty());
+        assert!(!format!("{broken:?}").contains("SYNTHETIC_MCP_SECRET"));
+        let slow = row("slow", super::super::native::Scope::Project);
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let marker = root.join("slow.starts");
+        let waiter = std::thread::spawn(move || {
+            let begin = Instant::now();
+            while !marker.exists() && begin.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(40));
+            }
+            let seen = marker.exists();
+            signal.store(true, Ordering::Release);
+            seen
+        });
+        let cancelled = test_mcp(&runtime, &binary, &agent, &project, &slow, &stop);
+        assert!(
+            waiter.join().unwrap(),
+            "slow synthetic service actually started"
+        );
+        assert_eq!(cancelled.outcome, Outcome::Cancelled);
+        assert!(cancelled.count.is_none() && cancelled.tools.is_empty());
+        assert!(!root.join("unused.starts").exists());
+        assert!(!root.join("unexpected").exists());
+        // External native configuration edit between selection and diagnosis must
+        // fail preflight without launching another connection.
+        let cfg = project.join(".omp/mcp.json");
+        let mut json: V = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+        json["mcpServers"]["same"]["args"] = json!(["changed-argument"]);
+        std::fs::write(cfg, serde_json::to_vec(&json).unwrap()).unwrap();
+        let starts = std::fs::read_to_string(root.join("project.starts")).unwrap();
+        let stale = test_mcp(&runtime, &binary, &agent, &project, &project_row, &cancel);
+        assert_eq!(stale.outcome, Outcome::Unverified);
+        assert_eq!(stale.last, Stage::LocalConfig);
+        assert_eq!(
+            std::fs::read_to_string(root.join("project.starts")).unwrap(),
+            starts
+        );
+        println!(
+            "PASS actual native project/user scoped tests, failure stage, real slow cancellation and stale preflight"
         );
     }
 }
