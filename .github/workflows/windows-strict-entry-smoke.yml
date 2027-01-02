@@ -1,0 +1,59 @@
+name: Packaged strict entry native smoke (gated)
+on:
+  push:
+    branches: [phase15-windows-strict-entry-smoke]
+    paths:
+      - "scripts/windows-strict-entry-smoke.ps1"
+      - "scripts/windows-strict-entry-fixtures/**"
+      - ".github/workflows/windows-strict-entry-smoke.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-entry-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-packaged:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell syntax only (before build)
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/windows-strict-entry-smoke.ps1),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'Smoke script syntax failed' }
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Build actual gated non-test release
+        run: cargo +stable build --release --locked
+      - name: Package ordinary portable bundle
+        run: ./scripts/package.ps1
+      - name: Native safe entry from extracted actual package
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP ('omp-strict-normal-package-' + [Guid]::NewGuid().ToString('N'))
+          $output = Join-Path $env:GITHUB_WORKSPACE 'strict-entry-proof'
+          New-Item -ItemType Directory -Path $pkg,$output | Out-Null
+          try {
+            Get-FileHash release/OMP-Studio-Windows-x64.zip -Algorithm SHA256 | Write-Host
+            Expand-Archive -LiteralPath release/OMP-Studio-Windows-x64.zip -DestinationPath $pkg
+            ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $pkg 'omp-studio.exe') -OutputDir $output -ExpectedGate Disabled
+          } finally { Remove-Item -LiteralPath $pkg -Recurse -Force -ErrorAction SilentlyContinue }
+      - name: Preserve actual native screenshots and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaged-gated-strict-entry-native-proof
+          path: strict-entry-proof/
+          if-no-files-found: warn
