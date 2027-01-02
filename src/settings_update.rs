@@ -145,6 +145,9 @@ impl Panel {
     fn watch_busy(&self) -> bool {
         self.watch.queued.is_some() || self.watch.active.is_some()
     }
+    fn handoff_in_progress(&self) -> bool {
+        self.handoff_confirm || self.handoff.is_some() || self.handoff_saving
+    }
     fn release_busy(&self) -> bool {
         matches!(self.studio, CheckState::Checking(_))
             || matches!(self.runtime, CheckState::Checking(_))
@@ -266,7 +269,10 @@ impl Studio {
         );
         let panel = &self.settings_panel.updates;
         ensure!(
-            !panel.watch.closing && !panel.watch_busy() && !panel.release_busy(),
+            !panel.watch.closing
+                && !panel.watch_busy()
+                && !panel.release_busy()
+                && !panel.handoff_in_progress(),
             "请等待当前版本检查、下载或校验结束"
         );
         let Some(attempt) = self
@@ -327,7 +333,10 @@ impl Studio {
     /// The existing maintenance poll supplies the timestamp. No separate timer,
     /// notification service or detached application remains after Studio exits.
     pub(crate) fn poll_update_watch(&mut self, now: i64) -> bool {
-        if !self.save_enabled || self.settings_panel.updates.watch.closing {
+        if !self.save_enabled
+            || self.settings_panel.updates.watch.closing
+            || self.settings_panel.updates.handoff_in_progress()
+        {
             return false;
         }
         if let Some(attempt) = self.settings_panel.updates.watch.queued.as_ref() {
@@ -362,8 +371,9 @@ impl Studio {
 impl Studio {
     fn begin_update_check(&mut self, target: Target) -> Result<()> {
         ensure!(
-            !self.settings_panel.updates.runtime_busy(),
-            "请等待独立 Runtime 安装或版本检测"
+            !self.settings_panel.updates.runtime_busy()
+                && !self.settings_panel.updates.handoff_in_progress(),
+            "请等待独立 Runtime 操作或先取消安装退出准备"
         );
         ensure!(
             !self.settings_panel.updates.watch_busy(),
