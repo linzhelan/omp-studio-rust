@@ -102,4 +102,9 @@ cargo build --release --locked
 第六版 0.1.4 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946565)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946512)。真实 Windows 旧版升级保留配置、2 种 compact 尺寸、独立官方 Runtime 安装诊断、全部五项门禁及两份完整下载文件校验已通过。第七轮继续安全官方登录交接、文件/工作树操作和后台提醒，不启用未通过完整凭据安全生命周期验收的方案。
 
 - [x] 第七轮：官方登录按提供商 ID 明确确认，独立系统终端避免 Studio PTY 秘密回显，精确 Runtime 绑定、多账号状态与存储 alias、手动刷新；Linux synthetic 测试和 Windows FFI cross-target check 通过。
-- [ ] 第七轮：真实 Windows 独立 Console synthetic test 的 CI 验收、GPUI 点击回归；官方无明文回退凭据接口/安全 GUI 密钥提示及真实账号 OAuth 仍需授权验证。
+- [x] 第七轮：真实 [Windows 独立 Console synthetic test](https://github.com/linzhelan/omp-studio-rust/actions/runs/53222754056) CI 及 Linux GPUI 点击回归通过（没有生产登录）。
+- [ ] 官方无明文回退凭据接口/安全 GUI 密钥提示、真实账号 OAuth、Windows 用户设备 DPI/IME 仍需继续验证。
+
+- [x] 第七轮：真实 Git 工作树创建、打开、安全移除、保留分支及拒绝风险状态；文件右键菜单、附件/引用不自动发送和未保存保护；双会话后台审批/完成提醒；实际 Linux GPUI 本地验证。
+- [x] 第七轮：Windows 原生文件定位、更新退出交接的合成 fixture 已通过，不自动执行安装包。
+- [ ] 第七轮：完整 0.1.5 最终 Windows 发布门禁、MSI 升级和下载完整性验证。
