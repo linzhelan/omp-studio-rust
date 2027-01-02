@@ -22,8 +22,8 @@ $root=Join-Path (Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path ('omp-native-s
 $output=[IO.Path]::GetFullPath($OutputDir)
 New-Item -ItemType Directory -Path $root,$output -Force|Out-Null
 $studio=Join-Path $root 'studio';$agent=Join-Path $root 'agent';$project=Join-Path $root 'project'
-$home=Join-Path $root 'home';$appdata=Join-Path $root 'appdata';$local=Join-Path $root 'local';$temp=Join-Path $root 'temp'
-New-Item -ItemType Directory -Path $studio,$agent,$project,$home,$appdata,$local,$temp|Out-Null
+$profileHome=Join-Path $root 'home';$appdata=Join-Path $root 'appdata';$local=Join-Path $root 'local';$temp=Join-Path $root 'temp'
+New-Item -ItemType Directory -Path $studio,$agent,$project,$profileHome,$appdata,$local,$temp|Out-Null
 $fixture=Join-Path $project 'fixture.txt';[IO.File]::WriteAllText($fixture,'synthetic local project only')
 $fixtureSha=(Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
 @{projects=@($project);last_project=$project;sessions=@();restore_session_on_startup=$false;readonly=$true;onboarding_dismissed=$true;model='';runtime='';update_watch=@{enabled=$false};layout=@{left_collapsed=$true;terminal_visible=$false;right_visible=$false}}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $studio 'studio.json') -Encoding utf8NoBOM
@@ -57,6 +57,18 @@ public static class StrictEntryNative {
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,UIntPtr wp,IntPtr lp);
+ // Pinned Bun v1.5.0 Windows SecretsWindows.cpp uses service + "/" + name.
+ // Count only the two exact owned OMP target prefixes. Never dereference
+ // credential structures, blobs, or enumerate unrelated targets.
+ [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CredEnumerateW(string filter,uint flags,out uint count,out IntPtr records);
+ [DllImport("advapi32.dll")] static extern void CredFree(IntPtr records);
+ public static uint ScopedVaultCount(string filter){
+   if(filter!="sh.omp.studio.strict/profile-v2:*"&&filter!="sh.omp.agent/credential-key*")throw new ArgumentException("Unapproved Credential Manager filter");
+   uint count;IntPtr records;
+   bool ok=CredEnumerateW(filter,0,out count,out records);
+   if(!ok){int e=Marshal.GetLastWin32Error();if(e==1168)return 0;throw new System.ComponentModel.Win32Exception(e,"Scoped vault target count failed");}
+   try{return count;}finally{if(records!=IntPtr.Zero)CredFree(records);}
+ }
  public static uint Owner(IntPtr h){uint pid;GetWindowThreadProcessId(h,out pid);return pid;}
  public static string Title(IntPtr h){var b=new StringBuilder(1024);GetWindowTextW(h,b,b.Capacity);return b.ToString();}
  public static IntPtr[] Windows(uint p,string title){var list=new List<IntPtr>();EnumWindows((h,q)=>{if(IsWindowVisible(h)&&Owner(h)==p&&Title(h)==title)list.Add(h);return true;},IntPtr.Zero);return list.ToArray();}
@@ -192,11 +204,12 @@ function Find-Text([object]$OCR,[string]$Exact,[int]$MinX,[int]$MaxX,[switch]$En
 # capture if local OCR is unavailable. Never guess a click coordinate.
 function Find-Template([string]$Image,[string]$File,[int]$MinX,[int]$MaxX){return $null}
 function Assert-NoManagedState{
+    if([StrictEntryNative]::ScopedVaultCount("sh.omp.studio.strict/profile-v2:*") -ne 0 -or [StrictEntryNative]::ScopedVaultCount("sh.omp.agent/credential-key*") -ne 0){throw 'Unexpected scoped OMP vault target; no value was read or deleted'}
     foreach($n in @('strict-managed-v1','strict-managed-v2','updates')){
         if(Test-Path -LiteralPath (Join-Path $studio $n)){throw "Unexpected managed/download directory: $n"}
     }
     if(@(Get-ChildItem -LiteralPath $studio -Force|Where-Object{$_.Name -like '.strict-download-*'}).Count){throw 'Unexpected private download stage'}
-    foreach($p in @((Join-Path $agent 'agent.db'),(Join-Path $home '.omp/agent/agent.db'),(Join-Path $project '.omp'))){if(Test-Path -LiteralPath $p){throw 'Unexpected credential/project configuration state'}}
+    foreach($p in @((Join-Path $agent 'agent.db'),(Join-Path $profileHome '.omp/agent/agent.db'),(Join-Path $project '.omp'))){if(Test-Path -LiteralPath $p){throw 'Unexpected credential/project configuration state'}}
     if((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne $fixtureSha){throw 'Synthetic project changed'}
     if((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -ne $runtimeSha){throw 'Bundled Runtime changed'}
 }
@@ -209,13 +222,15 @@ try{
         $id='OMP-Strict-Entry-Probe-'+[Guid]::NewGuid().ToString('N')
         New-NetFirewallRule -Name $id -DisplayName $id -Direction Outbound -Program $program -Action Block -Profile Any -Enabled True|Out-Null
         $rules+=$id
+        $rule=Get-NetFirewallRule -Name $id
+        if($rule.Action -ne "Block" -or $rule.Enabled -ne "True"){throw 'Exact outbound firewall fence not active'}
     }
     $probe=[StrictEntryNative+ProxyProbe]::new()
     $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$exe;$psi.WorkingDirectory=$bundle;$psi.UseShellExecute=$false;$psi.Environment.Clear()
     foreach($n in @('SystemRoot','WINDIR','COMSPEC','PATH','PATHEXT','OS','PROCESSOR_ARCHITECTURE','PROCESSOR_IDENTIFIER')){
         $v=[Environment]::GetEnvironmentVariable($n,'Process');if($v){$psi.Environment[$n]=$v}
     }
-    foreach($kv in @{OMP_STUDIO_HOME=$studio;PI_CODING_AGENT_DIR=$agent;OMP_CODING_AGENT_DIR=$agent;HOME=$home;USERPROFILE=$home;APPDATA=$appdata;LOCALAPPDATA=$local;TEMP=$temp;TMP=$temp;XDG_CONFIG_HOME=$appdata;XDG_DATA_HOME=$local;XDG_CACHE_HOME=$temp;HTTP_PROXY="http://127.0.0.1:$($probe.Port)";HTTPS_PROXY="http://127.0.0.1:$($probe.Port)";ALL_PROXY="http://127.0.0.1:$($probe.Port)";NO_PROXY=''}.GetEnumerator()){$psi.Environment[$kv.Key]=[string]$kv.Value}
+    foreach($kv in @{OMP_STUDIO_HOME=$studio;PI_CODING_AGENT_DIR=$agent;OMP_CODING_AGENT_DIR=$agent;HOME=$profileHome;USERPROFILE=$profileHome;APPDATA=$appdata;LOCALAPPDATA=$local;TEMP=$temp;TMP=$temp;XDG_CONFIG_HOME=$appdata;XDG_DATA_HOME=$local;XDG_CACHE_HOME=$temp;HTTP_PROXY="http://127.0.0.1:$($probe.Port)";HTTPS_PROXY="http://127.0.0.1:$($probe.Port)";ALL_PROXY="http://127.0.0.1:$($probe.Port)";NO_PROXY=''}.GetEnumerator()){$psi.Environment[$kv.Key]=[string]$kv.Value}
     $process=[Diagnostics.Process]::Start($psi);$main=Wait-Window $process $mainTitle 40
     Focus-Owned $main $process.Id $mainTitle
     $work=[Windows.Forms.Screen]::FromHandle($main).WorkingArea;$w=[Math]::Min(1180,$work.Width-12);$h=[Math]::Min(770,$work.Height-12)
@@ -264,7 +279,7 @@ try{
     if(-not $process.CloseMainWindow() -or -not $process.WaitForExit(30000) -or $process.ExitCode -ne 0){throw 'Packaged app normal exit failed'}
     Assert-NoManagedState
     if($probe.Count -ne 0){throw 'Observed unexpected proxy attempt'}
-    $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified_by_ocr=$gateObserved;profile_runtime_download_absent=$true;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi}
+    $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified_by_ocr=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
     $result|ConvertTo-Json -Depth 4|Set-Content -Encoding utf8NoBOM (Join-Path $output 'strict-entry-results.json')
     Write-Host ('STRICT_ENTRY: '+($result|ConvertTo-Json -Compress))
     if(-not $DiscoveryOnly -and -not $entryObserved){throw 'Actual strict entry not verified'}

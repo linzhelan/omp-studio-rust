@@ -26,6 +26,7 @@ jobs:
           if ($errors.Count) { $errors | Format-List; throw 'Smoke script syntax failed' }
       - run: rustup toolchain install stable --profile minimal
       - uses: actions/cache/restore@v4
+        id: rust-cache
         with:
           path: |
             ~/.cargo/registry
@@ -36,6 +37,15 @@ jobs:
             ${{ runner.os }}-cargo-studio-v1-
       - name: Build actual gated non-test release
         run: cargo +stable build --release --locked
+      - name: Save compiled dependencies for subsequent smoke iterations
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - name: Package ordinary portable bundle
         run: ./scripts/package.ps1
       - name: Native safe entry from extracted actual package
@@ -46,7 +56,7 @@ jobs:
           $output = Join-Path $env:GITHUB_WORKSPACE 'strict-entry-proof'
           New-Item -ItemType Directory -Path $pkg,$output | Out-Null
           try {
-            Get-FileHash release/OMP-Studio-Windows-x64.zip -Algorithm SHA256 | Write-Host
+            Write-Host ('GATED PACKAGE SHA256 '+(Get-FileHash release/OMP-Studio-Windows-x64.zip -Algorithm SHA256).Hash)
             Expand-Archive -LiteralPath release/OMP-Studio-Windows-x64.zip -DestinationPath $pkg
             ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $pkg 'omp-studio.exe') -OutputDir $output -ExpectedGate Disabled
           } finally { Remove-Item -LiteralPath $pkg -Recurse -Force -ErrorAction SilentlyContinue }
