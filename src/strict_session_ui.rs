@@ -1672,6 +1672,8 @@ pub(crate) async fn verify_hosted_session_window(
         println!(
             "actual native GUI empty-output warning persisted after settled; next prompt only explicit"
         );
+        strict::record_windows_gui_session_phase("capture_empty_warning", None);
+        Timer::after(Duration::from_secs(2)).await;
     }
     prompt(handle, &dialog, cx, "ADAPTER_READ").await?;
     wait_for(handle, &dialog, cx, |d| {
@@ -1758,6 +1760,10 @@ pub(crate) async fn verify_hosted_session_window(
         })
     })??;
     native_click("strict-approval-jump").await?;
+    if expect_empty {
+        strict::record_windows_gui_session_phase("capture_write_review", None);
+        Timer::after(Duration::from_secs(2)).await;
+    }
     native_click("strict-reviewed").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
@@ -1828,5 +1834,9 @@ pub(crate) async fn verify_hosted_session_window(
         "post-loss retry mutated file"
     );
     println!("actual hosted native strict vault loss/no fallback/no write verified");
+    if expect_empty {
+        strict::record_windows_gui_session_phase("capture_vault_loss", None);
+        Timer::after(Duration::from_secs(2)).await;
+    }
     Ok(())
 }

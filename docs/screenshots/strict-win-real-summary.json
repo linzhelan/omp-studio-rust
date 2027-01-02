@@ -1,0 +1,14 @@
+{
+  "releasedWindowsSha256": "d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42",
+  "actualNativeGui": true,
+  "actualReviewedInstall": true,
+  "actualStrictImport": true,
+  "vaultLossRefused": true,
+  "noStockReplacement": true,
+  "modelRequests": 0,
+  "modelDirectoryRequests": 0,
+  "blockedProxyRequests": 0,
+  "syntheticCredentialScan": "no persisted fake/master",
+  "realUserCredentials": false,
+  "productionGate": false
+}

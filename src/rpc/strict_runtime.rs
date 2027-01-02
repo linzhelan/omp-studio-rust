@@ -137,25 +137,26 @@ struct ReleasePin {
     vault_lifecycle_reviewed: bool,
     protocol: VaultProtocol,
 }
-// Deliberately reviewed experimental, UNSIGNED prerelease; only these exact
-// bytes are eligible. Build run 53229361748, adapter run 53230014323,
-// promotion run 53231126822. No config/env/debug/latest release override.
-// Linux native runtime proof exists, but full host adapter proof is absent.
+// Deliberately reviewed experimental, UNSIGNED Phase14 prerelease.
+// Native 53236226078 (both packaged OS), baseline host 53236828001,
+// optimized host 53237516612, explicit promotion 53238037040.
+// Only the dedicated-v2 Windows x64 release is selected. No v1/global/
+// stock fallback, no migration, no config/env/debug/latest override.
 const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
-    release: "experimental-omp-v19.9.2-strict-phase11",
-    source_commit: "798ec2505c4da92381bef82c838e3a9551330c8e",
-    file_name: "omp-windows-x64.exe",
+    release: "experimental-omp-v19.9.2-strict-phase14",
+    source_commit: "11a7a7ea65c56281d63f6ec72007992420fcb251",
+    file_name: "omp-dedicated-v2-windows-x64.exe",
     asset_name: "omp-windows-x64.exe",
-    release_url: "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase11",
-    size: 394653184,
+    release_url: "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase14",
+    size: 394700800,
     sha256: [
-        0xd6, 0x07, 0xda, 0xef, 0x7e, 0x1e, 0xcc, 0x34, 0x32, 0x2c, 0x16, 0x02, 0xf0, 0xf1, 0x50,
-        0x58, 0x57, 0x18, 0xa6, 0xb5, 0x88, 0x73, 0xd2, 0x31, 0x0a, 0x4f, 0x7e, 0x47, 0x49, 0x57,
-        0xbf, 0x42,
+        0x8c, 0x37, 0xb4, 0xc3, 0x88, 0x6e, 0x40, 0x28, 0xfd, 0x36, 0xd5, 0x27, 0x36, 0x34, 0x58,
+        0x4b, 0x4e, 0x98, 0x91, 0x24, 0x48, 0x00, 0x94, 0x28, 0xdb, 0x07, 0x02, 0x55, 0x4e, 0xa8,
+        0x17, 0x4f,
     ],
     published_provenance_reviewed: true,
     vault_lifecycle_reviewed: true,
-    protocol: VaultProtocol::ExistingStockV1,
+    protocol: VaultProtocol::DedicatedV2,
 });
 // Keep secret entry/runtime launch unavailable until the integrated GUI
 // lifecycle and approvals have been independently tested and reviewed.
@@ -165,7 +166,11 @@ fn reviewed_pin() -> Result<ReleasePin> {
         return Err(Failure::Disabled);
     }
     APPROVED_WINDOWS_X64
-        .filter(|r| r.published_provenance_reviewed && r.vault_lifecycle_reviewed)
+        .filter(|r| {
+            r.published_provenance_reviewed
+                && r.vault_lifecycle_reviewed
+                && r.protocol == VaultProtocol::DedicatedV2
+        })
         .ok_or(Failure::Disabled)
 }
 fn approved_release() -> Result<ReleasePin> {

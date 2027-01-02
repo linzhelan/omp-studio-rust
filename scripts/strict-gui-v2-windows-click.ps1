@@ -71,6 +71,18 @@ function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
     $until=(Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $until) {
         $v=Read-Json $statePath
+        if ($DownloadFlow -and $Stage -eq 'session_verified') {
+            $session=Read-Json (Join-Path $FixtureRoot 'gui-session-state.json')
+            $file=switch ($session.phase) {
+                'capture_empty_warning' { '13-actual-empty-output-warning.png' }
+                'capture_write_review' { '14-actual-exact-write-review.png' }
+                'capture_vault_loss' { '15-actual-vault-loss-refused.png' }
+                default { $null }
+            }
+            if ($file -and -not (Test-Path -LiteralPath (Join-Path $ProofDir $file))) {
+                try { Capture $file; Write-Host "Captured native strict session state: $($session.phase)" } catch { Write-Host 'Optional native session screenshot unavailable' }
+            }
+        }
         if ($v -and $v.stage -eq $Stage -and ($Length -lt 0 -or $v.key_len -eq $Length)) {
             Write-Host "Observed native state: $Stage"
             return
@@ -302,8 +314,6 @@ try {
     if ($DownloadFlow) {
         Click-Control 'strict-download' 'install_missing'
         Wait-Stage 'install_download_ready' 300
-        # Before the explicit install click, there must be no managed runtime;
-        # the downloaded, hashed, owner-only staging file is data, not executable installation.
         if (Test-Path -LiteralPath (Join-Path $FixtureRoot 'studio\strict-managed-v2\runtime')) {
             throw 'Download unexpectedly created managed runtime before separate confirmation'
         }
@@ -355,41 +365,15 @@ try {
     Capture '11-actual-encrypted-import.png'
     if ($DownloadFlow) {
         $profiles=@(Get-ChildItem -LiteralPath (Join-Path $FixtureRoot 'studio\strict-managed-v2\profiles') -Directory)
-        if ($profiles.Count -ne 1 -or $profiles[0].Name -notmatch '^[a-f0-9]{64} {
-        Click-Control 'strict-launch-session' 'config_complete'
-        Wait-Stage 'session_window_open' 60
-        try { Capture '12-actual-native-strict-session.png' } catch {}
-        # Exact native session proof performs actual reviewed HWND button
-        # interactions and composer Enter, read/deny/write/loss rules; it
-        # records result then normally closes its independent session window.
-        Wait-Stage 'session_verified' 520
-        Write-Host 'ACTUAL WINDOWS GUI SESSION FLOW VERIFIED'
-        return
-    }
-    Click-Control 'strict-reopen' 'config_complete'
-    Wait-Stage 'config_form'
-    Capture '12-explicit-existing-profile.png'
-    # Explicitly revoke only the wrapper-owned synthetic OS vault slot,
-    # using its loopback fixture control endpoint. Never touch user keychain.
-    $revoked=Invoke-WebRequest -UseBasicParsing -NoProxy -Method Post -Uri "http://127.0.0.1:$FixturePort/fixture/revoke"
-    if ($revoked.StatusCode -ne 200) {throw 'Fixture vault loss failed'}
-    Click-Control 'strict-review' 'config_form'
-    Wait-Stage 'config_review'
-    Click-Control 'strict-preflight' 'config_review'
-    Wait-Stage 'config_vault_denied' 120
-    $m=Read-Json (Join-Path $controlDir 'strict-masked-entry.json')
-    if ($m -and $m.stage -eq 'config_vault_denied') {throw 'Masked control exposed after vault loss'}
-    Capture '13-vault-loss-no-key.png'
-    $h=Find-Main
-    [StrictGuiNative]::PostMessage($h,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
-    Write-Host 'ACTUAL WINDOWS GUI CLICK FLOW VERIFIED'
-} catch {
-    try {Capture 'failure.png'} catch {}
-    throw
-}
-) {throw 'Unexpected dedicated profile identity'}
+        if ($profiles.Count -ne 1 -or $profiles[0].Name -notmatch '^[a-f0-9]{64}$') {throw 'Unexpected dedicated profile identity'}
         Click-Control 'strict-copy-profile' 'config_complete'
-        if ([System.Windows.Forms.Clipboard]::GetText() -ne $profiles[0].Name) {throw 'Public profile ID copy mismatch'}
+        $copyUntil=(Get-Date).AddSeconds(3)
+        $copied=$false
+        while ((Get-Date) -lt $copyUntil) {
+            try { if ([System.Windows.Forms.Clipboard]::GetText() -eq $profiles[0].Name) { $copied=$true; break } } catch {}
+            Start-Sleep -Milliseconds 120
+        }
+        if (-not $copied) {throw 'Public profile ID copy mismatch'}
     }
     if ($SessionFlow) {
         Click-Control 'strict-launch-session' 'config_complete'
