@@ -1,4 +1,7 @@
 use super::*;
+#[path = "file_menu.rs"]
+mod file_menu;
+use file_menu::Origin;
 use workspace::{
     commit_detail, compare_refs, compare_text, create_entry, diff, directory, find_files, git,
     push_current, search_content, terminal_key, validate_branch,
@@ -945,50 +948,56 @@ impl Studio {
                 if compact { "side" } else { "full" },
                 hasher.finish()
             );
-            items.push(
-                click(cx, id, move |s, w, cx| {
-                    if is_dir {
-                        s.toggle_tree_dir(&path)
-                    } else if compact {
-                        s.preview_file(path.clone());
-                        Ok(())
-                    } else {
-                        s.open_file(&path, 0, w, cx)
-                    }
-                })
-                .pl(px(3.
-                    + (row.depth.min(if compact { 8 } else { 14 }) as f32)
-                        * if compact { 10. } else { 14. }))
-                .pr_1()
-                .py_1()
-                .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
-                .child(div().w(px(14.)).flex_shrink_0().when(is_dir, |d| {
-                    d.child(icon(if expanded {
-                        I::ChevronDown
-                    } else {
-                        I::ChevronRight
-                    }))
-                }))
-                .child(icon(if is_dir {
-                    if expanded {
-                        I::FolderOpen
-                    } else {
-                        I::FolderClosed
-                    }
+            let menu_path = path.clone();
+            let item = click(cx, id.clone(), move |s, w, cx| {
+                if is_dir {
+                    s.toggle_tree_dir(&path)
+                } else if compact {
+                    s.preview_file(path.clone());
+                    Ok(())
                 } else {
-                    I::File
+                    s.open_file(&path, 0, w, cx)
+                }
+            })
+            .pl(px(3.
+                + (row.depth.min(if compact { 8 } else { 14 }) as f32)
+                    * if compact { 10. } else { 14. }))
+            .pr_1()
+            .py_1()
+            .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+            .child(div().w(px(14.)).flex_shrink_0().when(is_dir, |d| {
+                d.child(icon(if expanded {
+                    I::ChevronDown
+                } else {
+                    I::ChevronRight
                 }))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(text(title).text_size(px(13.)).truncate())
-                        .children(detail.map(|detail| hint(detail).truncate())),
-                )
-                .when(dirty, |d| d.child(hint("未保存").text_color(rgb(BLUE))))
-                .children(status.map(|status| hint(status).flex_shrink_0()))
-                .into_any_element(),
-            );
+            }))
+            .child(icon(if is_dir {
+                if expanded {
+                    I::FolderOpen
+                } else {
+                    I::FolderClosed
+                }
+            } else {
+                I::File
+            }))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(text(title).text_size(px(13.)).truncate())
+                    .children(detail.map(|detail| hint(detail).truncate())),
+            )
+            .when(dirty, |d| d.child(hint("未保存").text_color(rgb(BLUE))))
+            .children(status.map(|status| hint(status).flex_shrink_0()));
+            items.push(self.row_file_menu(
+                item,
+                &id,
+                menu_path,
+                is_dir,
+                Origin::Tree { compact },
+                cx,
+            ));
         }
         if truncated {
             items.push(
@@ -1029,22 +1038,32 @@ impl Studio {
                     .doc
                     .as_ref()
                     .is_some_and(|d| d.path == self.project.join(&path));
-                tree = tree.child(
-                    click(cx, format!("file-result-{id}"), move |s, w, cx| {
-                        s.open_file(&path, line, w, cx)
-                    })
-                    .py_2()
-                    .px_2()
-                    .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
-                    .child(icon(I::File))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text(label).text_size(px(13.)).truncate())
-                            .when(line > 0, |d| d.child(hint(summary).truncate())),
-                    ),
+                let menu_path = path.clone();
+                let row_id = format!("file-result-{id}");
+                let item = click(cx, row_id.clone(), move |s, w, cx| {
+                    s.open_file(&path, line, w, cx)
+                })
+                .py_2()
+                .px_2()
+                .when(current, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
+                .child(icon(I::File))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(label).text_size(px(13.)).truncate())
+                        .when(line > 0, |d| d.child(hint(summary).truncate())),
                 );
+                tree = tree.child(self.row_file_menu(
+                    item,
+                    &row_id,
+                    menu_path,
+                    false,
+                    Origin::Search {
+                        generation: self.file_generation,
+                    },
+                    cx,
+                ));
             }
             if self.file_loading {
                 tree = tree.child(hint("正在搜索…").p_2());

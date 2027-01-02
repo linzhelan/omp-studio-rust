@@ -4,6 +4,7 @@ mod chat;
 mod data;
 mod editor_find;
 mod entry_fork;
+mod file_actions;
 mod file_tree;
 mod git_ai;
 mod media;

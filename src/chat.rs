@@ -1248,6 +1248,25 @@ impl Studio {
         let session = &self.store.sessions[i];
         ensure!(!session.deleted && !session.archived, "该会话已关闭");
         let reference = references::project_reference(&session.project, path)?;
+        self.insert_validated_reference(i, reference, w, cx)
+    }
+    fn insert_validated_reference(
+        &mut self,
+        i: usize,
+        reference: references::Reference,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        ensure!(
+            self.save_enabled
+                && self.session == Some(i)
+                && self
+                    .store
+                    .sessions
+                    .get(i)
+                    .is_some_and(|s| !s.deleted && !s.archived),
+            "会话已改变或关闭"
+        );
         if !self.apply_inline_file_reference(&reference, w, cx)? {
             let mut next = self.val("prompt", cx);
             if !next.trim().is_empty() {
@@ -1274,6 +1293,62 @@ impl Studio {
             reference.relative.display()
         ));
         Ok(())
+    }
+    /// Explicit file-tree action; add a path to this draft only, never send.
+    pub(crate) fn add_tree_reference(
+        &mut self,
+        i: usize,
+        target: &crate::file_actions::Target,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        let session = self.store.sessions.get(i).context("会话已关闭")?;
+        ensure!(
+            self.session == Some(i)
+                && session.project == self.project
+                && !session.archived
+                && !session.deleted,
+            "当前会话已改变"
+        );
+        target.validate(&self.project)?;
+        let reference = references::project_reference(&session.project, target.relative())?;
+        ensure!(
+            reference.relative == target.relative() && reference.directory == target.directory(),
+            "引用目标已改变，请重新选择"
+        );
+        target.validate(&self.project)?;
+        self.go(Chat, w, cx)?;
+        // This explicit tree action appends; it must not replace a stale
+        // inline @ token from an earlier reference-search panel.
+        self.reference_search.reset();
+        self.insert_validated_reference(i, reference, w, cx)
+    }
+    /// Keep the existing attachment budget/proposals and session identity.
+    /// ProjectFile opens a revalidated handle inside the preparation worker.
+    pub(crate) fn add_tree_attachment(
+        &mut self,
+        i: usize,
+        target: &crate::file_actions::Target,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        let session = self.store.sessions.get(i).context("会话已关闭")?;
+        ensure!(
+            self.session == Some(i)
+                && session.project == self.project
+                && !session.archived
+                && !session.deleted,
+            "当前会话已改变"
+        );
+        ensure!(!target.directory(), "文件夹请使用 @ 引用");
+        let reference = references::project_reference(&session.project, target.relative())?;
+        ensure!(
+            !reference.directory && reference.relative == target.relative(),
+            "附件目标已改变，请重新选择"
+        );
+        target.validate(&self.project)?;
+        self.start_attachment_import(i, vec![Source::ProjectFile(target.clone())])?;
+        self.go(Chat, w, cx)
     }
     fn recall_prompt(
         &mut self,
