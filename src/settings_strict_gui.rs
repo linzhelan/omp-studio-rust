@@ -55,6 +55,8 @@ enum Backend {
     },
     #[cfg(all(test, unix))]
     Fixture(std::sync::Arc<strict::GuiFixture>),
+    #[cfg(all(test, windows))]
+    WindowsFixture(std::sync::Arc<strict::WindowsGuiFixture>),
 }
 impl Backend {
     fn manager(&self) -> StrictResult<Manager> {
@@ -67,6 +69,8 @@ impl Backend {
             }
             #[cfg(all(test, unix))]
             Self::Fixture(fixture) => fixture.manager(),
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) => fixture.manager(),
         }
     }
     fn project(&self) -> &Path {
@@ -74,6 +78,8 @@ impl Backend {
             Self::Production { project, .. } => project,
             #[cfg(all(test, unix))]
             Self::Fixture(fixture) => fixture.project(),
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) => fixture.project(),
         }
     }
     fn permitted(&self) -> bool {
@@ -81,13 +87,54 @@ impl Backend {
             Self::Production { .. } => release_available(),
             #[cfg(all(test, unix))]
             Self::Fixture(_) => true,
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(_) => true,
+        }
+    }
+    fn fixture_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Production { .. } => None,
+            #[cfg(all(test, unix))]
+            Self::Fixture(_) => Some("synthetic-fixture-KEY-not-real"),
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(_) => Some("synthetic-bundled-adapter-key-not-real"),
         }
     }
     fn synthetic(&self) -> bool {
+        self.fixture_key().is_some()
+    }
+    fn real_fixture(&self) -> bool {
         match self {
-            Self::Production { .. } => false,
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(_) => true,
+            _ => false,
+        }
+    }
+    fn fixture_endpoint(&self) -> String {
+        match self {
+            Self::Production { .. } => String::new(),
             #[cfg(all(test, unix))]
-            Self::Fixture(_) => true,
+            Self::Fixture(_) => "https://fixture.example.invalid/v1".into(),
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) => fixture.endpoint(),
+        }
+    }
+    fn report_stage(&self, _stage: &Stage) {
+        #[cfg(all(test, windows))]
+        if let Self::WindowsFixture(fixture) = self {
+            let (stage, key_len) = match _stage {
+                Stage::Form => ("config_form", 0),
+                Stage::Review(_) => ("config_review", 0),
+                Stage::Bootstrap(..) => ("config_bootstrap", 0),
+                Stage::Import(..) => ("config_import_review", 0),
+                Stage::Entry(_, entry) => ("config_key_entry", entry.len()),
+                Stage::Busy(..) => ("config_busy", 0),
+                Stage::Complete(_) => ("config_complete", 0),
+                Stage::Failed(_, Failure::Capability) => ("config_vault_denied", 0),
+                Stage::Failed(..) => ("config_failed", 0),
+                Stage::Cancelled(_) => ("config_cancelled", 0),
+            };
+            fixture.record(stage, key_len);
         }
     }
 }
@@ -143,6 +190,7 @@ impl Route {
             || review.model() != self.model_key()
             || review.endpoint() != self.endpoint
             || review.model_limits() != (self.context, self.output)
+            || !canonical_review_matches(&self.project, review.project())
         {
             return Err(Failure::Profile);
         }
@@ -155,13 +203,20 @@ impl Route {
             || review.model() != self.model_key()
             || review.provider() != self.provider
             || review.endpoint() != self.endpoint
-            || review.project() != self.project
+            || !canonical_review_matches(&self.project, review.project())
         {
             return Err(Failure::Profile);
         }
         self.project = review.project().to_path_buf();
         Ok(())
     }
+}
+// Called only on the background worker after the adapter validates the
+// originally supplied path, not before (which could hide an invalid alias).
+// Windows normal drive paths and extended-length canonical paths must compare
+// by exact canonical identity, not string spelling.
+fn canonical_review_matches(requested: &Path, reviewed: &Path) -> bool {
+    requested.canonicalize().ok().as_deref() == Some(reviewed)
 }
 fn profile_id_valid(id: &str) -> bool {
     id.len() == 64
@@ -311,6 +366,7 @@ fn input(
 impl Dialog {
     fn new(backend: Backend, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let synthetic = backend.synthetic();
+        let endpoint = backend.fixture_endpoint();
         // Only non-secret route fields use InputState. Test-only fixture
         // starts with the exact predetermined route, no credential.
         Self {
@@ -324,16 +380,7 @@ impl Dialog {
                 if synthetic { "studio" } else { "" },
             ),
             model: input(w, cx, "模型 ID", if synthetic { "test" } else { "" }),
-            endpoint: input(
-                w,
-                cx,
-                "https://example.com/v1",
-                if synthetic {
-                    "https://fixture.example.invalid/v1"
-                } else {
-                    ""
-                },
-            ),
+            endpoint: input(w, cx, "https://example.com/v1", &endpoint),
             context: input(w, cx, "上下文 Token", if synthetic { "131072" } else { "" }),
             output: input(w, cx, "最大输出 Token", if synthetic { "1024" } else { "" }),
             profile_id: input(w, cx, "64 位专用配置 ID", ""),
@@ -434,7 +481,7 @@ impl Dialog {
             cx.stop_propagation();
             return;
         }
-        let synthetic = self.backend.synthetic();
+        let fixture_key = self.backend.fixture_key();
         let Stage::Entry(_, entry) = &mut self.stage else {
             return;
         };
@@ -450,10 +497,9 @@ impl Dialog {
                 if let Some(ch) = typed {
                     // In the test-only window, reject every nonfixture byte.
                     // Even accidental typing cannot send a real credential.
-                    if !synthetic
-                        || b"synthetic-fixture-KEY-not-real".get(entry.len()).copied()
-                            == Some(ch.as_bytes()[0])
-                    {
+                    if fixture_key.is_none_or(|key| {
+                        key.as_bytes().get(entry.len()).copied() == Some(ch.as_bytes()[0])
+                    }) {
                         let _ = entry.push(ch);
                     }
                 }
@@ -525,7 +571,19 @@ fn action(
     primary: bool,
     f: impl Fn(&mut Dialog, &mut Window, &mut Context<Dialog>) + 'static,
 ) -> Stateful<Div> {
-    row()
+    let button = row();
+    #[cfg(all(test, windows))]
+    let button = button.on_children_prepainted(move |bounds, w, _| {
+        if let Some(label) = bounds.first() {
+            let p = label.center();
+            strict::record_windows_gui_control(
+                id,
+                f32::from(p.x) * w.scale_factor(),
+                f32::from(p.y) * w.scale_factor(),
+            );
+        }
+    });
+    button
         .id(id)
         .cursor_pointer()
         .rounded(px(8.))
@@ -539,6 +597,21 @@ fn action(
         .hover(move |d| d.bg(rgb(if primary { 0x1D4ED8 } else { TINT })))
         .child(label)
         .on_click(cx.listener(move |s, _, w, cx| f(s, w, cx)))
+}
+fn mask_element() -> Div {
+    let element = div();
+    #[cfg(all(test, windows))]
+    let element = element.on_children_prepainted(|bounds, w, _| {
+        if let Some(label) = bounds.first() {
+            let p = label.center();
+            strict::record_windows_gui_control(
+                "strict-masked-entry",
+                f32::from(p.x) * w.scale_factor(),
+                f32::from(p.y) * w.scale_factor(),
+            );
+        }
+    });
+    element
 }
 fn route_card(route: &Route) -> Div {
     card()
@@ -561,7 +634,10 @@ impl Render for Dialog {
             .p_5()
             .gap_3()
             .child(title("独立严格配置 · 实验原型"));
-        if self.backend.synthetic() {
+        self.backend.report_stage(&self.stage);
+        if self.backend.real_fixture() {
+            body = body.child(pill("真实固定 Windows 实验 OMP · hosted 合成凭据测试"));
+        } else if self.backend.synthetic() {
             body = body.child(pill("合成测试 · 不访问真实凭据库或模型服务"));
         }
         if !self.backend.permitted() {
@@ -596,14 +672,14 @@ impl Render for Dialog {
                         .child(action(cx,"strict-edit","返回修改",false,|s,w,cx|s.edit_route(RouteEdit::Back,w,cx))));
             }
             Stage::Bootstrap(_, _) => {
-                content=content.child(pill(if self.backend.synthetic() {"已核验固定合成进程（非真实凭据库）"} else {"已核验固定专用运行时"}))
+                content=content.child(pill(if self.backend.real_fixture() {"已核验真实固定 Windows 实验 OMP（合成凭据测试）"} else if self.backend.synthetic() {"已核验固定合成进程（非真实凭据库）"} else {"已核验固定专用运行时"}))
                     .child(hint("确认后仅创建一个新的专用加密配置；不迁移、清除或覆盖既有数据库。若创建结果无法确认，保留该配置 ID，勿盲目重试。"))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-create","确认创建独立加密配置",true,|s,_,cx|s.confirm_create(cx)))
                         .child(action(cx,"strict-cancel-plan","取消",false,|s,_,cx|s.cancel(cx))));
             }
             Stage::Import(_, _) => {
-                content=content.child(pill(if self.backend.synthetic() {"合成严格状态标记通过 · 非真实 OS vault"} else {"严格状态已核验：现有 OS vault 与已封存凭据库"}))
+                content=content.child(pill(if self.backend.real_fixture() {"真实严格状态通过：hosted 合成 OS vault 与已封存库已核验"} else if self.backend.synthetic() {"合成严格状态标记通过 · 非真实 OS vault"} else {"严格状态已核验：现有 OS vault 与已封存凭据库"}))
                     .child(hint("此操作只针对上述专用配置，可能替换其中该服务商的一个已封存 API Key。已发生的写入不能通过关闭窗口撤销。"))
                     .child(hint("不会读取或显示既有密钥，不迁移普通凭据库，不回退到普通导入。"))
                     .child(row().flex_wrap().gap_2()
@@ -618,7 +694,7 @@ impl Render for Dialog {
                 };
                 content=content.child(hint("单独的遮罩控件，仅支持可打印 ASCII。禁止复制、粘贴、输入法、明文显示和撤销历史。Esc 清空，Backspace 删除。"))
                     .child(hint("此设计不防止操作系统输入记录、同用户调试器或内存攻击；不承诺 RAM 隔离。"))
-                    .child(div().id("strict-masked-entry").track_focus(&self.focus).p_3()
+                    .child(mask_element().id("strict-masked-entry").track_focus(&self.focus).p_3()
                         .border_1().border_color(rgb(BLUE)).rounded(px(8.)).cursor_pointer()
                         .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{s.focus.focus(w);cx.stop_propagation();}))
                         .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|s.key(e,cx))).child(mask))
@@ -632,7 +708,7 @@ impl Render for Dialog {
                     .child(hint("后台有界执行。不会自动重试、启动普通 OMP 或降低凭据保护。关闭窗口不能撤销已经执行的写入。"));
             }
             Stage::Complete(_) => {
-                content=content.child(text(if self.backend.synthetic() {"合成导入成功（未访问真实 OS vault 或商业模型）"} else {"运行时确认专用 API Key 严格加密导入成功"}).text_color(rgb(GREEN)))
+                content=content.child(text(if self.backend.real_fixture() {"真实 Windows OMP 确认合成 API Key 严格加密导入成功"} else if self.backend.synthetic() {"合成导入成功（未访问真实 OS vault 或商业模型）"} else {"运行时确认专用 API Key 严格加密导入成功"}).text_color(rgb(GREEN)))
                     .child(hint("这不是模型连接测试或永久安全证明。专用配置尚未接入普通会话；本原型不会自动启动模型。"))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-reopen","重新审核并打开此专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Reopen,w,cx)))
@@ -667,6 +743,13 @@ impl Render for Dialog {
         )
     }
 }
+#[cfg(all(test, windows))]
+pub(super) fn open_windows_fixture(
+    fixture: std::sync::Arc<strict::WindowsGuiFixture>,
+    cx: &mut App,
+) -> StrictResult<()> {
+    open_window(Backend::WindowsFixture(fixture), cx)
+}
 fn open_window(backend: Backend, cx: &mut App) -> StrictResult<()> {
     if !backend.permitted() {
         return Err(Failure::Disabled);
@@ -695,7 +778,10 @@ fn open_window(backend: Backend, cx: &mut App) -> StrictResult<()> {
 mod tests {
     #[cfg(all(unix, target_os = "linux"))]
     use super::{Backend, open_window};
-    use super::{KeyEdit, Route, Stage, key_edit, profile_id_valid, release_available, strict};
+    use super::{
+        KeyEdit, Route, Stage, canonical_review_matches, key_edit, profile_id_valid,
+        release_available, strict,
+    };
     #[cfg(all(unix, target_os = "linux"))]
     use crate::{Application, Duration, StudioAssets, Theme, ThemeMode, Timer};
     use std::path::Path;
@@ -711,6 +797,22 @@ mod tests {
         // native StrictSession or Windows Job Object handle.
         fn assert_send<T: Send>() {}
         assert_send::<Stage>();
+    }
+    #[test]
+    fn canonical_review_accepts_equivalent_path_spelling_without_weaker_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(canonical_review_matches(dir.path(), &canonical));
+        assert!(!canonical_review_matches(
+            &dir.path().join("missing"),
+            &canonical
+        ));
+        let other = tempfile::tempdir().unwrap();
+        assert!(!canonical_review_matches(other.path(), &canonical));
+        #[cfg(windows)]
+        if let Some(normal) = canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            assert!(canonical_review_matches(Path::new(normal), &canonical));
+        }
     }
     #[test]
     fn explicit_route_and_masked_key_rules() {

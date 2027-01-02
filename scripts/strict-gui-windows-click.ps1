@@ -1,0 +1,230 @@
+param(
+    [Parameter(Mandatory=$true)][int]$StudioPid,
+    [Parameter(Mandatory=$true)][string]$FixtureRoot,
+    [Parameter(Mandatory=$true)][string]$ReleaseFile,
+    [Parameter(Mandatory=$true)][int]$FixturePort,
+    [Parameter(Mandatory=$true)][string]$ProofDir
+)
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:STUDIO_DISPOSABLE_HOSTED_PROBE -ne '1') { throw 'Hosted synthetic GUI only' }
+$temp=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')+'\'
+if (-not ([IO.Path]::GetFullPath($FixtureRoot).StartsWith($temp,[StringComparison]::OrdinalIgnoreCase)) -or
+    -not ([IO.Path]::GetFullPath($ReleaseFile).StartsWith($temp,[StringComparison]::OrdinalIgnoreCase))) { throw 'Runner local paths required' }
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class StrictGuiNative {
+ [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
+ [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
+ [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int n);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h,StringBuilder t,int n);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h,StringBuilder t,int n);
+ [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+ [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+ [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint code,IntPtr w,IntPtr l);
+ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[StrictGuiNative]::SetProcessDPIAware() | Out-Null
+New-Item -ItemType Directory -Path $ProofDir -Force | Out-Null
+$statePath=Join-Path $FixtureRoot 'gui-state.json'
+$controlDir=Join-Path $FixtureRoot 'gui-controls'
+function Read-Json([string]$File) {
+    if (Test-Path -LiteralPath $File) {
+        try { return Get-Content -LiteralPath $File -Raw | ConvertFrom-Json } catch { return $null }
+    }
+    return $null
+}
+function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
+    $until=(Get-Date).AddSeconds($Timeout)
+    while ((Get-Date) -lt $until) {
+        $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
+        if (-not $p) { throw "Studio test exited before state $Stage" }
+        $v=Read-Json $statePath
+        if ($v -and $v.stage -eq $Stage -and ($Length -lt 0 -or $v.key_len -eq $Length)) {
+            Write-Host "Observed native state: $Stage"
+            return
+        }
+        if ($v -and $v.stage -in @('install_failed','install_rejected','install_picker_failed','config_failed')) {
+            throw "Unexpected native state: $($v.stage)"
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    throw "Timed out waiting for native state $Stage"
+}
+function Find-Main {
+    $until=(Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $until) {
+        $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
+        if (-not $p){throw 'Native GUI process exited'}
+        $p.Refresh()
+        if ($p.MainWindowHandle -ne 0) { return [IntPtr]$p.MainWindowHandle }
+        Start-Sleep -Milliseconds 150
+    }
+    throw 'Native GUI window not found'
+}
+function Place-Main {
+    $h=Find-Main
+    [StrictGuiNative]::ShowWindow($h,9)|Out-Null
+    [StrictGuiNative]::SetForegroundWindow($h)|Out-Null
+    $client=New-Object StrictGuiNative+RECT;$outer=New-Object StrictGuiNative+RECT
+    [StrictGuiNative]::GetClientRect($h,[ref]$client)|Out-Null
+    [StrictGuiNative]::GetWindowRect($h,[ref]$outer)|Out-Null
+    $work=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $outerW=[Math]::Min(930,$work.Width-8)
+    $outerH=[Math]::Min(718,$work.Height-8)
+    [StrictGuiNative]::SetWindowPos($h,[IntPtr]::Zero,$work.Left,$work.Top,$outerW,$outerH,0x0014)|Out-Null
+    Start-Sleep -Milliseconds 650
+}
+function Capture([string]$Name) {
+    $h=Find-Main
+    $r=New-Object StrictGuiNative+RECT
+    if (-not [StrictGuiNative]::GetClientRect($h,[ref]$r)) {throw 'Native screenshot client rect unavailable'}
+    $origin=New-Object StrictGuiNative+POINT;$origin.X=0;$origin.Y=0
+    if (-not [StrictGuiNative]::ClientToScreen($h,[ref]$origin)) {throw 'Native screenshot origin unavailable'}
+    $width=$r.Right-$r.Left;$height=$r.Bottom-$r.Top
+    if ($width -lt 300 -or $height -lt 250) {throw 'Native screenshot window too small'}
+    $bm=[System.Drawing.Bitmap]::new($width,$height)
+    try {
+        $g=[System.Drawing.Graphics]::FromImage($bm)
+        try {$g.CopyFromScreen($origin.X,$origin.Y,0,0,[System.Drawing.Size]::new($width,$height))} finally {$g.Dispose()}
+        $bm.Save((Join-Path $ProofDir $Name),[System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {$bm.Dispose()}
+}
+function Click-Control([string]$Id,[string]$Stage) {
+    $until=(Get-Date).AddSeconds(20)
+    $control=Join-Path $controlDir ($Id+'.json')
+    while ((Get-Date) -lt $until) {
+        $v=Read-Json $control
+        if ($v -and $v.stage -eq $Stage -and $v.id -eq $Id) {
+            $h=Find-Main
+            [StrictGuiNative]::SetForegroundWindow($h)|Out-Null
+            $rect=New-Object StrictGuiNative+RECT
+            [StrictGuiNative]::GetClientRect($h,[ref]$rect)|Out-Null
+            if ($v.x -le 0 -or $v.x -ge $rect.Right -or $v.y -le 0 -or $v.y -ge $rect.Bottom) {
+                # Only scroll the actual client, never click a hidden button.
+                $center=New-Object StrictGuiNative+POINT;$center.X=[int]($rect.Right/2);$center.Y=[int]($rect.Bottom/2)
+                [StrictGuiNative]::ClientToScreen($h,[ref]$center)|Out-Null
+                [StrictGuiNative]::SetCursorPos($center.X,$center.Y)|Out-Null
+                [StrictGuiNative]::mouse_event(0x0800,0,0,4294967056,[UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 350
+                continue
+            }
+            $pt=New-Object StrictGuiNative+POINT;$pt.X=[int]$v.x;$pt.Y=[int]$v.y
+            [StrictGuiNative]::ClientToScreen($h,[ref]$pt)|Out-Null
+            [StrictGuiNative]::SetCursorPos($pt.X,$pt.Y)|Out-Null
+            Start-Sleep -Milliseconds 220
+            [StrictGuiNative]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 70
+            [StrictGuiNative]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 350
+            Write-Host "Clicked native control: $Id"
+            return
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    throw "Native rendered control unavailable: $Id in $Stage"
+}
+function Choose-Exact-File([IntPtr]$h) {
+    $until=(Get-Date).AddSeconds(35)
+    while ((Get-Date) -lt $until) {
+        $dialog=[StrictGuiNative]::GetForegroundWindow()
+        if ($dialog -ne 0 -and $dialog -ne $h) {
+            $cls=[Text.StringBuilder]::new(256)
+            [StrictGuiNative]::GetClassName($dialog,$cls,256)|Out-Null
+            if ($cls.ToString() -eq '#32770') {
+                # The actual system file chooser, selected path is nonsecret.
+                if ($ReleaseFile -notmatch '^[A-Za-z0-9_:\\.\- ]+$') {throw 'Unexpected fixture path characters'}
+                [System.Windows.Forms.SendKeys]::SendWait('%n')
+                Start-Sleep -Milliseconds 250
+                [System.Windows.Forms.SendKeys]::SendWait('^a')
+                [System.Windows.Forms.SendKeys]::SendWait($ReleaseFile)
+                [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'Expected native file picker not displayed'
+}
+try {
+    Wait-Stage 'install_initial'
+    Place-Main
+    Capture '01-install-available.png'
+    Click-Control 'strict-check-installed' 'install_initial'
+    Wait-Stage 'install_missing'
+    Capture '02-install-missing.png'
+    $installWindow=Find-Main
+    Click-Control 'strict-select-local' 'install_missing'
+    Choose-Exact-File $installWindow
+    Wait-Stage 'install_review'
+    Capture '03-install-review.png'
+    Click-Control 'strict-install-confirm' 'install_review'
+    Wait-Stage 'install_verified' 120
+    Capture '04-install-verified.png'
+    Click-Control 'strict-configure-after-install' 'install_verified'
+    Wait-Stage 'config_form'
+    Place-Main
+    Capture '05-route.png'
+    Click-Control 'strict-review' 'config_form'
+    Wait-Stage 'config_review'
+    Capture '06-route-review.png'
+    Click-Control 'strict-preflight' 'config_review'
+    Wait-Stage 'config_bootstrap' 120
+    Capture '07-pinned-plan.png'
+    Click-Control 'strict-create' 'config_bootstrap'
+    Wait-Stage 'config_import_review' 120
+    Capture '08-actual-vault-preflight.png'
+    if (Test-Path (Join-Path $controlDir 'strict-masked-entry.json')) {throw 'Masked field rendered before separate status review'}
+    Click-Control 'strict-entry-consent' 'config_import_review'
+    Wait-Stage 'config_key_entry' 30 0
+    Capture '09-empty-mask.png'
+    Click-Control 'strict-masked-entry' 'config_key_entry'
+    # This is a disposable runner clipboard and a deliberately nonsecret
+    # sentinel. The fake test key is typed only via native keyboard events.
+    [System.Windows.Forms.Clipboard]::SetText('strict-gui-clipboard-sentinel')
+    [System.Windows.Forms.SendKeys]::SendWait('^v')
+    Wait-Stage 'config_key_entry' 10 0
+    $synthetic='synthetic-bundled-adapter-key-not-real'
+    [System.Windows.Forms.SendKeys]::SendWait($synthetic)
+    Wait-Stage 'config_key_entry' 30 $synthetic.Length
+    [System.Windows.Forms.SendKeys]::SendWait('^c')
+    [System.Windows.Forms.SendKeys]::SendWait('^z')
+    if ([System.Windows.Forms.Clipboard]::GetText() -ne 'strict-gui-clipboard-sentinel') {throw 'Masked editor changed test clipboard'}
+    Wait-Stage 'config_key_entry' 10 $synthetic.Length
+    Capture '10-actual-masked-key.png'
+    Click-Control 'strict-submit' 'config_key_entry'
+    Wait-Stage 'config_complete' 120
+    Capture '11-actual-encrypted-import.png'
+    Click-Control 'strict-reopen' 'config_complete'
+    Wait-Stage 'config_form'
+    Capture '12-explicit-existing-profile.png'
+    # Explicitly revoke only the wrapper-owned synthetic OS vault slot,
+    # using its loopback fixture control endpoint. Never touch user keychain.
+    $revoked=Invoke-WebRequest -UseBasicParsing -NoProxy -Method Post -Uri "http://127.0.0.1:$FixturePort/fixture/revoke"
+    if ($revoked.StatusCode -ne 200) {throw 'Fixture vault loss failed'}
+    Click-Control 'strict-review' 'config_form'
+    Wait-Stage 'config_review'
+    Click-Control 'strict-preflight' 'config_review'
+    Wait-Stage 'config_vault_denied' 120
+    $m=Read-Json (Join-Path $controlDir 'strict-masked-entry.json')
+    if ($m -and $m.stage -eq 'config_vault_denied') {throw 'Masked control exposed after vault loss'}
+    Capture '13-vault-loss-no-key.png'
+    $h=Find-Main
+    [StrictGuiNative]::PostMessage($h,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)|Out-Null
+    Write-Host 'ACTUAL WINDOWS GUI CLICK FLOW VERIFIED'
+} catch {
+    try {Capture 'failure.png'} catch {}
+    throw
+}

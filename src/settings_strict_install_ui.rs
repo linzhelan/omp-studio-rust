@@ -38,6 +38,8 @@ struct InstallDialog {
     studio: PathBuf,
     project: PathBuf,
     stage: Stage,
+    #[cfg(all(test, windows))]
+    fixture: Option<std::sync::Arc<strict::WindowsGuiFixture>>,
 }
 
 pub(super) fn open_install(
@@ -63,6 +65,41 @@ pub(super) fn open_install(
                 studio,
                 project,
                 stage: Stage::Initial,
+                #[cfg(all(test, windows))]
+                fixture: None,
+            });
+            cx.new(|cx| Root::new(view, w, cx))
+        },
+    )
+    .map_err(|_| Failure::Launch)?;
+    Ok(())
+}
+#[cfg(all(test, windows))]
+fn open_install_fixture(
+    fixture: std::sync::Arc<strict::WindowsGuiFixture>,
+    cx: &mut App,
+) -> std::result::Result<(), Failure> {
+    let release = strict::reviewed_runtime_release().ok_or(Failure::Disabled)?;
+    let studio = fixture.studio().to_path_buf();
+    let project = fixture.project().to_path_buf();
+    let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.), px(480.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("OMP Studio · 专用实验运行时".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |w, cx| {
+            let view = cx.new(|_| InstallDialog {
+                release,
+                studio,
+                project,
+                stage: Stage::Initial,
+                fixture: Some(fixture),
             });
             cx.new(|cx| Root::new(view, w, cx))
         },
@@ -71,6 +108,33 @@ pub(super) fn open_install(
     Ok(())
 }
 impl InstallDialog {
+    fn hosted_fixture(&self) -> bool {
+        #[cfg(all(test, windows))]
+        if self.fixture.is_some() {
+            return true;
+        }
+        false
+    }
+    fn report_stage(&self) {
+        #[cfg(all(test, windows))]
+        if let Some(fixture) = &self.fixture {
+            let stage = match &self.stage {
+                Stage::Initial => "install_initial",
+                Stage::Checking => "install_checking",
+                Stage::State(RuntimeInstallState::Missing) => "install_missing",
+                Stage::State(RuntimeInstallState::Verified) | Stage::Complete(_) => {
+                    "install_verified"
+                }
+                Stage::State(RuntimeInstallState::Rejected) => "install_rejected",
+                Stage::Picking => "install_picking",
+                Stage::PickerUnavailable => "install_picker_failed",
+                Stage::Review(_) => "install_review",
+                Stage::Installing => "install_copying",
+                Stage::Error(_) => "install_failed",
+            };
+            fixture.record(stage, 0);
+        }
+    }
     fn same_release(&self) -> bool {
         strict::reviewed_runtime_release().is_some_and(|r| {
             r.tag() == self.release.tag()
@@ -181,20 +245,30 @@ impl InstallDialog {
         .detach();
         cx.notify();
     }
-    fn configure(&mut self, cx: &mut Context<Self>) {
-        if !self.stage.verified()
-            || !self.same_release()
-            || !strict_gui::release_available()
-            || self.project.as_os_str().is_empty()
-        {
+    fn configure(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.stage.verified() || !self.same_release() || self.project.as_os_str().is_empty() {
             return;
         }
-        // The isolated GUI does independent runtime, project, route and vault
-        // checks before creating any masked entry. A successful file hash is
-        // not a vault availability or model connectivity result.
-        if let Err(e) = strict_gui::open_production(self.studio.clone(), self.project.clone(), cx) {
-            self.stage = Stage::Error(e);
-            cx.notify();
+        #[cfg(all(test, windows))]
+        if let Some(fixture) = self.fixture.clone() {
+            match strict_gui::open_windows_fixture(fixture, cx) {
+                Ok(()) => w.remove_window(),
+                Err(e) => {
+                    self.stage = Stage::Error(e);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if !strict_gui::release_available() {
+            return;
+        }
+        match strict_gui::open_production(self.studio.clone(), self.project.clone(), cx) {
+            Ok(()) => w.remove_window(),
+            Err(e) => {
+                self.stage = Stage::Error(e);
+                cx.notify();
+            }
         }
     }
 }
@@ -205,7 +279,19 @@ fn action(
     primary: bool,
     f: impl Fn(&mut InstallDialog, &mut Window, &mut Context<InstallDialog>) + 'static,
 ) -> Stateful<Div> {
-    row()
+    let button = row();
+    #[cfg(all(test, windows))]
+    let button = button.on_children_prepainted(move |bounds, w, _| {
+        if let Some(label) = bounds.first() {
+            let p = label.center();
+            strict::record_windows_gui_control(
+                id,
+                f32::from(p.x) * w.scale_factor(),
+                f32::from(p.y) * w.scale_factor(),
+            );
+        }
+    });
+    button
         .id(id)
         .rounded(px(8.))
         .cursor_pointer()
@@ -222,9 +308,13 @@ fn action(
 }
 impl Render for InstallDialog {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root=col().size_full().min_h_0().p_5().gap_3().bg(white())
+        self.report_stage();
+        let mut root=col().size_full().min_h_0().p_5().gap_3().bg(white())
             .child(title("独立实验运行时 · 验证安装"))
             .child(hint("这是独立的固定实验 OMP 资产，不是正式主程序更新。未签名；精确摘要核验不等于代码签名。不要求自行安装开发工具。"));
+        if self.hosted_fixture() {
+            root = root.child(pill("真实发布 Windows 实验 OMP · hosted 专用合成测试"));
+        }
         let mut content=col().gap_3().min_w_0().child(card()
             .child(title("仅允许这一已审核实验发行"))
             .child(hint(format!("发行：{}",self.release.tag())))
@@ -276,7 +366,7 @@ impl Render for InstallDialog {
         }
         if self.stage.verified() {
             content=content.child(hint("文件已验证不代表 OS vault、密钥录入或模型连接已经可用。现阶段只支持专用 adapter 实际核验的凭据状态；未完成的首次系统凭据库初始化不自动修改普通 OMP 凭据槽。"));
-            if strict_gui::release_available() {
+            if self.hosted_fixture() || strict_gui::release_available() {
                 if self.project.as_os_str().is_empty() {
                     content = content.child(hint(
                         "先在主工作台选择本地项目，再回来明确配置独立严格凭据。",
@@ -287,7 +377,7 @@ impl Render for InstallDialog {
                         "strict-configure-after-install",
                         "继续审核专用模型与凭据配置",
                         true,
-                        |s, _, cx| s.configure(cx),
+                        |s, w, cx| s.configure(w, cx),
                     ));
                 }
             } else {
@@ -316,6 +406,35 @@ impl Render for InstallDialog {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(test, windows))]
+    use super::{open_install_fixture, strict};
+    #[cfg(all(test, windows))]
+    use crate::{Application, StudioAssets, Theme, ThemeMode};
+    #[cfg(all(test, windows))]
+    #[test]
+    #[ignore = "actual reviewed Windows bundle with guarded disposable hosted synthetic OS vault only"]
+    fn native_windows_strict_install_and_import_fixture() {
+        // Fully qualified #[test] below is imported without gpui's macro.
+        let fixture = std::sync::Arc::new(strict::WindowsGuiFixture::new());
+        let verify = fixture.clone();
+        Application::new().with_assets(StudioAssets).run(move |cx| {
+            gpui_component::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            open_install_fixture(fixture, cx).unwrap();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+        assert!(
+            verify.import_and_denial_verified(),
+            "actual installed fixture import/refusal proof missing"
+        );
+    }
+
     use super::{RuntimeInstallOutcome, RuntimeInstallState, Stage};
     #[test]
     fn install_selection_only_for_missing_and_never_rejected_or_verified() {

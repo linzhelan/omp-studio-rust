@@ -1641,3 +1641,181 @@ impl GuiFixture {
         imported == 1
     }
 }
+
+// Test-only real bundled Windows GUI target. The hosted wrapper provisions
+// an initially empty synthetic official vault slot and removes only its
+// owned value. This constructor does not load a secret or enable production.
+#[cfg(all(test, windows))]
+static GUI_CONTROL_CONTEXT: std::sync::OnceLock<(PathBuf, std::sync::Mutex<String>)> =
+    std::sync::OnceLock::new();
+
+/// Native UI test geometry only: actual GPUI prepainted label centers in
+/// client pixels. The hosted wrapper still uses real OS mouse/keyboard events;
+/// these non-secret markers only avoid coordinate assumptions across DPI.
+#[cfg(all(test, windows))]
+pub(crate) fn record_windows_gui_control(id: &str, x: f32, y: f32) {
+    let Some((root, stage)) = GUI_CONTROL_CONTEXT.get() else {
+        return;
+    };
+    if !id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        || !x.is_finite()
+        || !y.is_finite()
+        || !(0.0..=8192.0).contains(&x)
+        || !(0.0..=8192.0).contains(&y)
+    {
+        return;
+    }
+    let stage = stage.lock().unwrap().clone();
+    let path = root.join("gui-controls").join(format!("{id}.json"));
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({"stage":stage,"id":id,"x":x.round(),"y":y.round()}))
+            .unwrap();
+    if fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+        fs::write(path, bytes).unwrap();
+    }
+}
+#[cfg(all(test, windows))]
+pub(crate) struct WindowsGuiFixture {
+    studio: PathBuf,
+    project: PathBuf,
+    root: PathBuf,
+    selected: PathBuf,
+    pin: ReleasePin,
+    port: u16,
+    proxy_port: u16,
+    last: std::sync::Mutex<Option<String>>,
+    imported: std::sync::atomic::AtomicBool,
+    denied: std::sync::atomic::AtomicBool,
+}
+#[cfg(all(test, windows))]
+impl WindowsGuiFixture {
+    pub(crate) fn new() -> Self {
+        assert!(
+            disposable_hosted(),
+            "disposable hosted Windows runner required"
+        );
+        assert!(
+            !production_available(),
+            "actual fixture cannot enable production"
+        );
+        let temp = PathBuf::from(std::env::var("RUNNER_TEMP").unwrap())
+            .canonicalize()
+            .unwrap();
+        let root = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_ROOT").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(
+            root.starts_with(&temp) && root != temp,
+            "runner-local fixture required"
+        );
+        let studio = canonical_dir(&root.join("studio")).unwrap();
+        let project = canonical_dir(&root.join("project")).unwrap();
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        let pin = reviewed_pin().expect("exact reviewed experimental release");
+        let release = RuntimeRelease(pin);
+        assert_eq!(
+            std::env::var("OMP_STRICT_FIXTURE_SHA").unwrap(),
+            release.sha256()
+        );
+        assert_eq!(
+            std::env::var("OMP_STRICT_FIXTURE_BYTES")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap(),
+            pin.size
+        );
+        let port = std::env::var("OMP_STRICT_FIXTURE_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let proxy_port = std::env::var("OMP_STRICT_FIXTURE_PROXY_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        assert!(port != 0 && proxy_port != 0 && port != proxy_port);
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Missing
+        );
+        // Synthetic stock sentinel proves the dedicated installation never
+        // changes ordinary runtime files, even though the test starts empty.
+        let stock = studio.join("omp.exe");
+        assert!(!stock.exists());
+        fs::write(stock, b"synthetic ordinary runtime untouched").unwrap();
+        fs::create_dir(root.join("gui-controls")).unwrap();
+        assert!(
+            GUI_CONTROL_CONTEXT
+                .set((root.clone(), std::sync::Mutex::new(String::new())))
+                .is_ok()
+        );
+        Self {
+            studio,
+            project,
+            root,
+            selected,
+            pin,
+            port,
+            proxy_port,
+            last: std::sync::Mutex::new(None),
+            imported: std::sync::atomic::AtomicBool::new(false),
+            denied: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn project(&self) -> &Path {
+        &self.project
+    }
+    pub(crate) fn studio(&self) -> &Path {
+        &self.studio
+    }
+    pub(crate) fn selected_file(&self) -> &Path {
+        &self.selected
+    }
+    pub(crate) fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+    pub(crate) fn manager(&self) -> Result<Manager> {
+        Manager::at(&self.studio, self.pin)
+    }
+    pub(crate) fn start_session(
+        &self,
+        id: &str,
+        project: &Path,
+        selection: &Selection,
+    ) -> Result<StrictSession> {
+        let mut profile = self.manager()?.open_existing(id, project, selection)?;
+        profile.install_bundled_fixture_proxy(self.port, self.proxy_port)?;
+        profile.start_new_session()
+    }
+    /// Non-secret stage markers used exclusively by the hosted test's
+    /// native mouse/keyboard automation. No key content, auth DB or buffers.
+    pub(crate) fn record(&self, stage: &str, key_len: usize) {
+        let text = serde_json::json!({"stage":stage,"key_len":key_len}).to_string();
+        let mut last = self.last.lock().unwrap();
+        if last.as_ref() == Some(&text) {
+            return;
+        }
+        if let Some((_, current)) = GUI_CONTROL_CONTEXT.get() {
+            *current.lock().unwrap() = stage.to_owned();
+        }
+        fs::write(self.root.join("gui-state.json"), text.as_bytes()).unwrap();
+        *last = Some(text);
+        if stage == "config_complete" {
+            self.imported
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if stage == "config_vault_denied" {
+            self.denied
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub(crate) fn import_and_denial_verified(&self) -> bool {
+        self.imported.load(std::sync::atomic::Ordering::Acquire)
+            && self.denied.load(std::sync::atomic::Ordering::Acquire)
+            && Manager::installed_state(&self.studio) == RuntimeInstallState::Verified
+            && fs::read(self.studio.join("omp.exe")).ok().as_deref()
+                == Some(b"synthetic ordinary runtime untouched")
+    }
+}
