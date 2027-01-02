@@ -346,6 +346,15 @@ try{
 	const session=randomUUID();client=new Client("approved_file_read_write",session);const s=await client.connect();await rejectMentions(client);
 	await client.call("set_host_tools",{tools:[]},false);await client.call("prompt",{message:"/mcp reauth"},false);
 	await client.call("bash",{command:"echo denied > never-shell.txt"},false);
+	// Unsupported escape syntax must remain fail-closed, even for an ordinary target.
+	const validIgnore=fs.readFileSync(path.join(project,".gitignore"));
+	try{
+		fs.writeFileSync(path.join(project,".gitignore"),"ignored-mention.txt\\n");
+		const beforeMalformed=reqs.length;
+		await client.prompt("BUNDLED_READ");
+		check(reqs.slice(beforeMalformed).includes("read")&&reqs.slice(beforeMalformed).includes("result"),"Malformed ignore fixture did not exercise read tool");
+		check(!client.frames.some(f=>f.type==="extension_ui_request"&&f.approval===true),"Malformed ignore unexpectedly offered approval");
+	}finally{fs.writeFileSync(path.join(project,".gitignore"),validIgnore);}
 	await client.prompt("BUNDLED_READ","read",{path:"source.txt"});check((await client.call("get_last_assistant_text")).text.includes("Bundled approved read."),"Approved read not observed");
 	await client.prompt("BUNDLED_WRITE","write",{path:"written.txt",content:"Bundled approved content.\n"});check(fs.readFileSync(path.join(project,"written.txt"),"utf8")==="Bundled approved content.\n","Approved write did not persist");
 	await client.prompt("BUNDLED_POLICY_IGNORED_READ");
