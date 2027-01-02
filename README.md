@@ -146,3 +146,11 @@ Windows 在项目根目录运行 scripts/package.ps1 可组装便携目录。脚
 ```sh
 python3 scripts/rpc-smoke.py /path/to/omp
 ```
+
+### 第七轮实际原生界面（0.1.5 候选）
+
+![工作台实际 Linux Release 界面](docs/phase7-release-home.png)
+
+![模型设置与首屏账号管理入口](docs/phase7-release-models.png)
+
+以上为真实构建的 GPUI 截图，非设计稿。0.1.5 Linux 五项门禁及 168 项常规测试、8 项实际官方 Runtime 集成 smoke 已通过；Windows 安装包待完整发布验收。当前已验证的下载仍为上方 0.1.4。

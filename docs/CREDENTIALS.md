@@ -69,3 +69,5 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 ### Windows 独立原生 Console 实际验证
 
 [Windows 托管 CI 53222754056](https://github.com/linzhelan/omp-studio-rust/actions/runs/53222754056) 源提交 `a11049117e196ee84b6a442ffc34a47d10532dfa`，job `164817105664` 实际通过 `windows_real_separate_console_has_no_inherited_output_and_exact_args`（1 passed、0 failed、1.08 秒，含测试日志工件）。小型合成程序核对三个 Console 标准句柄、独立 argv/cwd 及退出值；不运行官方登录、不访问生产 OAuth 或真实凭据。验证原生进程边界，不证明官方凭据存储安全。
+
+最终 0.1.5 Linux release 原生点击验收已实际截图：[模型配置首屏的账号入口](phase7-release-models.png)。使用隔离空配置，无联网登录、无真实凭据。

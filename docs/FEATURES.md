@@ -257,3 +257,9 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 ## 第七轮 Windows 独立 Console 验证
 
 [独立 Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53222754056) 实际合成 Console 测试 1 passed、0 failed：原生标准句柄、精确参数、临时工作目录、退出值均验证。此测试不涉及官方登录、真实 OAuth、用户密钥或生产服务；真实账号流程未测。最终 0.1.5 Linux/Windows 构建门禁及发行验收另行记录。
+
+### 0.1.5 最终源码的 Linux 自动化与官方 Runtime 回归
+
+在 0.1.5 版本号及首屏账号入口合入后的同一源码树，`cargo fmt --check`、`cargo check --all-targets --locked`、`cargo clippy --all-targets --locked`、`cargo test --locked` 均通过（168 passed、0 failed、9 ignored；Clippy 非阻断警告仍存在）。另外使用校验官方 OMP 19.9.2 和本地、独立 profile 测试模型，分别运行 7 个实际 adapter 集成测试：完整原生 fork、历史节点 fork、历史问题编辑分支、实际只读对话、Git AI 消息、MCP inventory/重连、子 Agent Hub，均 1 passed。独立 Runtime 安装/隔离诊断 fixture 首次因测试根目录未建立失败，建立测试目录后重跑成功（45.37 秒，官方二进制 SHA 核对、隔离版本诊断 omp/19.9.2）。没有运行生产服务。
+
+最终同一源码 `cargo build --release --locked` 成功（Linux 本地 62,918,104 bytes，SHA256 `e77bd6f63dc640e5d12c116238dc43ccf711e020448d0528c80b1965cf08989e`）。独立合成 profile、GPUI 1280×850 真实原生窗口，官方 Runtime 检测为绿状态，首次工作台、设置和模型目录首屏真实点击切换，官方登录入口无需滚动；没有启动模型或登录流程，通过 WM_DELETE_WINDOW 正常退出 0。截图：[工作台](phase7-release-home.png)、[模型配置首屏](phase7-release-models.png)。Windows 完整发行验收仍须由发布 CI 实际通过。
