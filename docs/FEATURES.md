@@ -220,3 +220,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 另一路径 [系统凭据库→环境变量的独立实验证明](https://github.com/linzhelan/omp-studio-rust/tree/phase7-env-vault-proof) 实际用 stock OMP 19.9.2 和合成密钥验证：模型确实取得该值，但 tool/bash、in-process extension、stdio MCP 子进程也取得同一值；即使使用目前完整仅对话启动参数，用户主动调用原生 bash 及 MCP test 仍可能传递该变量。因此未将 OS 凭据库注入环境的方案作为安全 GUI 录入，设置已明确两种模式的继承风险。实验不涉及真实凭据。[Windows 实际隔离临时通用凭据测试](https://github.com/linzhelan/omp-studio-rust/actions/runs/53218151514) 进一步证实 OS 凭据库保存和读取可成功，但同一 Windows 用户的另一进程只知道命名目标也能读取；不能将命名空间误称为应用级隔离。
 
 - 第七轮账号入口：用户可在模型页直接跳到账号管理，按官方提供商清单确认选择并独立启动 `omp login <provider>`（Windows 原生独立 Console；Linux 支持已知系统终端，其他平台手动复制命令），不进入 Studio PTY，不捕获秘密或认证输出；实际账号以重新读取官方清单为准，确认单独凭据退出。官方未提供可验证安全的 GUI 密钥保存，存储回退限制保留。Linux synthetic 四项通过，Windows FFI 和测试 cross-target check 通过；真实 Windows Console synthetic test 已加入普通测试，待 CI。详见 [CREDENTIALS.md](CREDENTIALS.md)。
+
+- 第七轮 Linux 真实 GPUI 合成账号验收通过：模型页到账号入口、指定提供商确认、在无支持系统终端时手动复制 exact login <provider> 而不启动 Studio PTY、确认后主动刷新及别名/类型/API Key 标签遮蔽。没有生产 OAuth 或实际凭据；[真实截图](CREDENTIALS.md#第七轮实际桌面账号验证linux纯本地-synthetic-runtime)。
