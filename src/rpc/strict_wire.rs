@@ -1046,13 +1046,18 @@ mod edit_mode_tests {
         let broad = [json!("Approve Once"), json!("Deny"), json!("Always Allow")];
         let edit = SessionMode::ExactEditV3;
         let legacy = SessionMode::ReadWrite;
-        assert_eq!(approval_choice(edit, "strict_edit", &once), Some("Approve Once"));
+        assert_eq!(
+            approval_choice(edit, "strict_edit", &once),
+            Some("Approve Once")
+        );
         assert_eq!(approval_choice(edit, "strict_edit", &plain), None);
         assert_eq!(approval_choice(edit, "strict_edit", &broad), None);
         assert_eq!(approval_choice(edit, "strict_edit", &once[..1]), None);
         assert_eq!(approval_choice(legacy, "read", &plain), Some("Approve"));
-        assert_eq!(approval_choice(legacy, "write", &once), Some("Approve Once"));
+        assert_eq!(
+            approval_choice(legacy, "write", &once),
+            Some("Approve Once")
+        );
         assert_eq!(approval_choice(edit, "write", &plain), Some("Approve"));
     }
-
 }
