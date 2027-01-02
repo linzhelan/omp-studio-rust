@@ -10,7 +10,7 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ## Windows 快速开始
 
-1. 第十二版 **0.1.10 Windows 预览已发布**：[MSI 安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/OMP-Studio-Windows-x64.msi)、[ZIP 免安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/OMP-Studio-Windows-x64.zip)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/SHA256SUMS.txt)。实际 Windows 安装/卸载、0.1.9 → 0.1.10 升级保留数据、生产程序入口及完整发布文件校验均通过。无需自行安装 Rust、Node.js 或 Bun；安装前保存文件并结束旧任务。详情见 [Windows 发布列表](https://github.com/linzhelan/omp-studio-rust/releases)。
+1. 第十三版 **0.1.11 Windows 预览已发布**：[MSI 安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d47743c8/OMP-Studio-Windows-x64.msi)、[ZIP 免安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d47743c8/OMP-Studio-Windows-x64.zip)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d47743c8/SHA256SUMS.txt)。实际 Windows 安装/卸载、0.1.10 → 0.1.11 升级保留数据、生产程序入口及完整发布文件校验均通过。无需自行安装 Rust、Node.js 或 Bun；安装前保存文件并结束旧任务。详情见 [Windows 发布列表](https://github.com/linzhelan/omp-studio-rust/releases)。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 模型与服务商 → 登录内置服务商 / 管理账号」。在 Runtime / 账号页主动读取官方服务商，选择具体提供商并确认后，Studio 交由独立控制台或系统终端处理官方登录，不捕获登录输入输出；平台不支持时可复制官方命令手动运行。完成后明确刷新官方账号清单，随后新建对话。官方存储仍可能回退明文。
@@ -21,7 +21,7 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ## 独立安全凭据配置（0.1.9 起可选实验模式）
 
-Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式生产程序入口与安装升级验收已通过。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md) 与 [0.1.10 实际生产程序安全设置入口](docs/screenshots/windows-0110-production-strict-settings.png)。
+Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式生产程序入口与安装升级验收已通过。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md) 与 [0.1.11 实际生产程序安全设置入口](docs/screenshots/windows-0111-production-strict-settings.png)。
 
 0.1.10 增强：独立专用配置可在图形界面浏览，并逐项核对路由后无需重新输入密钥打开会话。此功能已通过独立及合并后真实 Windows 原生测试、双平台五项 Cargo 验收，并随 0.1.10 预览提供。参见[真实测试与截图](docs/STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
 
@@ -29,9 +29,9 @@ Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUIC
 
 模型与服务商配置新增保存及删除审核，显示依赖情况，保护正在使用的会话和默认模型，并拒绝过时配置；真实 Windows/Linux 双平台验收已通过，详见[实际操作与验收](docs/PROVIDER-LIFECYCLE.md)。
 
-## 下一版 0.1.11：精简输入区（待正式安装包验收）
+## 0.1.11：精简输入区
 
-按用户参考将主工作台和独立对话窗口统一为极简白色卡片，默认仅保留输入框、＋、真实权限、模型/思考强度和发送；次要功能移入菜单，附件、审批和实际队列仍按需显示。原生 Windows 与 Linux 完整验收通过，[六张真实 Windows 界面截图与操作说明](docs/COMPOSER-DESIGN.md)。
+按用户参考将主工作台和独立对话窗口统一为极简白色卡片，默认仅保留输入框、＋、真实权限、模型/思考强度和发送；次要功能移入菜单，附件、审批和实际队列仍按需显示。原生 Windows 与 Linux 完整验收及正式安装升级通过，[六张真实 Windows 界面截图与操作说明](docs/COMPOSER-DESIGN.md)。
 
 ![新版实际主对话输入框](docs/screenshots/composer-after-windows/main-composer.png)
 

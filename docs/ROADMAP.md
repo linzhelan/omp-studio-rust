@@ -173,12 +173,12 @@ cargo build --release --locked
 - [x] 服务商图形编辑/删除明确审核、全配置版本保护和依赖/并发保护，[双平台完整与实际入口验收](PROVIDER-LIFECYCLE.md)。
 - [x] 0.1.10 实际安装/卸载、从0.1.9升级和最终发布文件完整流式校验。[正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-617b0d47) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53270412404) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53270412399)。
 
-### 下一轮（开发中）
+### 第十三轮 0.1.11（已发布）
 
 - [x] 安全单文件重新应用实现与双平台原生实测（[完整证据](SNAPSHOT-REAPPLY.md)）。
 - [x] MCP 服务配置审核实现与双平台五项门禁及真实原生操作（[完整证据](MCP-REVIEW.md)）。
 - [x] Skills 明确启用审核、完整安全目录核对及不覆盖移动、[双平台真实验证](SKILL-ACTIVATION.md)。
 - [x] 明确本地 Markdown 对话导出、精确会话版本、无覆盖保护，[双平台实际验证](SESSION-MARKDOWN-EXPORT.md)。
 - [x] 根据用户参考重新设计极简主/独立对话输入框，[双平台真实窗口验收](COMPOSER-DESIGN.md) 已完成。
-- [ ] 0.1.11 正式主分支完整 Windows/Linux、安装包、0.1.10 实际升级、发布文件校验。
-- [ ] 独立严格 v3 精确编辑真实审批、可复现运行时及独立生产选项审核；未通过前不改变当前生产 v2。
+- [x] 0.1.11 正式主分支完整 Windows/Linux、安装包、0.1.10 实际升级、发布文件完整流式校验。[正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d47743c8) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670471) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670495)。
+- [ ] 下一轮：独立严格 v3 精确编辑可复现运行时及独立生产选项审核；未通过前不改变当前生产 v2。

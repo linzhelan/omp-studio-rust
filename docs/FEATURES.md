@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第十二版 0.1.10）
+## 当前验收总览（第十三版 0.1.11）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -371,11 +371,18 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 非测试打包程序 Runtime / 账号绿色可选入口、明确点击后实际初始原生对话框；未点击下载、录入密钥或连接模型。 [实际设置截图](screenshots/windows-0110-production-strict-settings.png)、[初始对话框](screenshots/windows-0110-production-strict-entry.png)、[结果 JSON](screenshots/windows-0110-production-strict-result.json)。实际程序 SHA256 E0319F8451F4D9AA24A608D02CF16742E70A8E3132172813441AB9D840D36FA5，证据 artifact18455341077 ZIP588269 bytes SHA256 920e7206580d39227eaeb3fa99d95dc16016db5aa7e35560005e916915165d49；零代理请求、普通及专属凭据槽0、出站阻止、无专用下载或配置自动创建、合成项目未变、正常退出；绿色入口由截图实际确认，英语 OCR 不支持中文验证。完整真实配置选择/重开由此前独立原生 fixture 证明。
 - [0.1.10 正式预览与下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-617b0d47)：两份官方公开文件实际完整流式读取并独立校验，MSI205623296 bytes SHA25664fd2c43ac733f5449fe2d69b3c8c14bdeb98200cbcdb50acb9a93654a36a25e；ZIP209329819 bytes SHA256226898160753f5e58f243d33d22faf1087f9cde24097260b673824fc162f179c；SHA256SUMS188 bytes SHA25690c38505ce402f48960ba02cd85d25601efde11b623dd01b77c3534514476cec。严格 v3 编辑仍是独立实验，普通单文件重新应用和 MCP 新审核不在本次正式下载内。
 
-### 下一版功能（开发分支，未发行）
+### 0.1.11 功能（开发验收记录）
 
 - 普通快照安全单文件重新应用：[双平台实际鼠标及磁盘验证](SNAPSHOT-REAPPLY.md)。
 - MCP配置范围和服务完整定义审核，过时变更拒绝，不执行服务：[双平台真实验证](MCP-REVIEW.md)。
 - Skills完整目录启用审核，不执行技能和不覆盖目标：[双平台真实验证](SKILL-ACTIVATION.md)。
-- 对话/历史本地 Markdown 新文件导出（无覆盖、会话版本保护、不含草稿和图片数据）：[双平台真实验证](SESSION-MARKDOWN-EXPORT.md)。这些改动尚不属于0.1.10已发行版本。
+- 对话/历史本地 Markdown 新文件导出（无覆盖、会话版本保护、不含草稿和图片数据）：[双平台真实验证](SESSION-MARKDOWN-EXPORT.md)。这些改动已随0.1.11发行，详见正式验收。
 
-- 用户要求的极简主/独立对话输入区：只显示必要控件，次要功能按需；保持真实权限、附件、IME、引用和发送/停止/队列。最终 [实际 Windows/Linux 合并候选](https://github.com/linzhelan/omp-studio-rust/actions/runs/53276884191) 全五项检查通过：Windows 229/0/28，Linux 242/0/30；实际鼠标、原有输入与引用回归均通过。[六张真实 Windows 截图](COMPOSER-DESIGN.md) 已入库。下一版正式安装验收待完成。
+- 用户要求的极简主/独立对话输入区：只显示必要控件，次要功能按需；保持真实权限、附件、IME、引用和发送/停止/队列。最终 [实际 Windows/Linux 合并候选](https://github.com/linzhelan/omp-studio-rust/actions/runs/53276884191) 全五项检查通过：Windows 229/0/28，Linux 242/0/30；实际鼠标、原有输入与引用回归均通过。[六张真实 Windows 截图](COMPOSER-DESIGN.md) 已入库。正式安装验收见下节。
+
+### 0.1.11 正式发布验收（d47743c8）
+
+- [正式 Windows CI 53277670471](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670471) desktop164992863651 与 publish164995806685 均成功；五项 Cargo 门禁通过，229 passed/0 failed/28 ignored，实际 Windows 快捷键/ConPTY/布局1/8.51s、独立官方 Runtime1/22.59s、插件范围1/4.17s。 [正式 Linux CI 53277670495](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670495) job164992863876 五项门禁及242 passed/0 failed/30 ignored，14 项官方固定 Runtime 实测 loopback-only 全通过。
+- 上述精简输入框、导出、快照重新应用、MCP及 Skills审核均以实际 Windows/Linux fixture 验收，真实[主与独立窗口六张截图](COMPOSER-DESIGN.md)。实际 per-user 0.1.11 MSI 安装卸载、ZIP 内容与从经过校验的0.1.10 MSI 升级替换旧版并保留合成本地配置、卸载后配置保留已验证。
+- 实际非测试打包程序的绿色可选 v2 strict 入口：[设置截图](screenshots/windows-0111-production-strict-settings.png)、[初始验证窗口](screenshots/windows-0111-production-strict-entry.png)、[结果 JSON](screenshots/windows-0111-production-strict-result.json)。证据 artifact18457876204 SHA256 46b6bef15e4edfeaa37d2a7ab578fb0864fff09298f4b74ed55761fe9e3682f5；实际 exe SHA256 C8E7455B5BDDFD24928A7542D33D43B7AEA3DBD6CD7C6B24DB2B30306F39DD36，实际入口点击、正常退出、出站阻止、零 proxy/vault 数、无自动下载或配置创建、合成项目与固定 Runtime 不变。严格 v3 仍未启用；用户实际物理 DPI/IME/商业账号未实测。
+- [0.1.11 正式预览与下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d47743c8) 两个实际公开文件完整流式读取并独立 SHA256 匹配：MSI205725696 bytes SHA45ef90dcfff533cabc5ed1aee0beacdb804e1fe509b5094806e81150afd402e6；ZIP209441726 bytes SHAed91dc0994868a98eb2e8c3692840c4574e83153fbe0bee57f04aff9c12f3f77；SHA256SUMS188 bytes SHAd6369e5a1dc7f7080a5c6ef6a2ff722b9b01eac2baafd474ffa0395ef16456ed。
