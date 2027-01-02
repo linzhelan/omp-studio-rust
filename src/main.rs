@@ -18,6 +18,7 @@ mod onboarding;
 mod popout;
 mod quote_literal;
 mod rpc;
+mod session_export;
 mod settings;
 mod strict_download;
 mod strict_route_presets;
@@ -107,6 +108,7 @@ struct Studio {
     session: Option<usize>,
     agents: HashMap<usize, Agent>,
     popout_windows: HashMap<String, AnyWindowHandle>,
+    export_windows: HashMap<String, AnyWindowHandle>,
     background_notices: background_notices::Notices,
     fields: HashMap<String, Field>,
     status: String,
@@ -255,6 +257,7 @@ impl Studio {
             session,
             agents: HashMap::new(),
             popout_windows: HashMap::new(),
+            export_windows: HashMap::new(),
             background_notices: background_notices::Notices::default(),
             fields: HashMap::new(),
             collapsed,
