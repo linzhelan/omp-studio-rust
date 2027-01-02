@@ -1,6 +1,6 @@
 # Dedicated strict v2 profile chooser — Phase 15 development candidate
 
-Status: branch-only candidate for next version; no release/main/production gate changes or new runtime approval. The already-reviewed exact Phase 14 Windows PE remains the sole native fixture input (394700800 bytes, SHA-256 `8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f`).
+Status: reviewed next-version development source; not yet in a new released installer, and no production gate change or new runtime approval. The already-reviewed exact Phase 14 Windows PE remains the sole native fixture input (394700800 bytes, SHA-256 `8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f`).
 
 ## User flow
 
@@ -36,3 +36,7 @@ These are unmodified PNG files copied byte-for-byte from verified artifact 18452
 | Local metadata-only chooser | [PNG](screenshots/strict-profile-chooser-16-native-list.png) | `5c04d31fca98314a82d84cd1331b0aedc59835d5cc208ba4af8a02f8f1fc7e14` |
 | Explicit route review after row choice | [PNG](screenshots/strict-profile-chooser-17-native-route-review.png) | `b2cb276bf40a52ba2c167fa9b3293d54994eed8c1687fab3ad6471b7731cf4b4` |
 | Existing profile, separate no-key open action | [PNG](screenshots/strict-profile-chooser-18-native-no-key-open.png) | `e68c7057e857f12f563d4e0d2dba1605866663ee19a59379e9c332370074a685` |
+
+## Combined source verification
+
+Integrated candidate `b35c768ec59c778e622503e98108740728b22154` tree `2f521f831faf7547c2abc7b5027db0f9782cc509` was checked by exact source `4de11b17fb9a21d4113bb6227ca133d09bdb909c` (only two isolated CI workflows added, tree `fc0755717d449050e63be66e44530f672921352f`). [All five cargo gates](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625) passed on both Windows (214 pass, 0 failed, 22 ignored) and Linux (225 pass, 0 failed, 24 ignored); Clippy completed with warnings. [Combined actual native Windows E2E](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) passed four GUI binding tests, one install gate test and the actual one-click sequence E2E in 167.65 seconds. [Native screenshots and log artifact](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662/artifacts/18452863751), CI-reported SHA-256 `b41d1b88ea2fc5334d8bb13e3464bb0fa32e1c8b3d802d9980bc0ad2456960ff`. This remains synthetic localhost/vault testing with the exact existing Phase 14 PE, not a new runtime approval, new installer or real commercial model validation.

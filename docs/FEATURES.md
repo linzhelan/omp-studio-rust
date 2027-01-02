@@ -357,3 +357,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 
 - 专用配置选择器可在独立设置中明确浏览受保护的本地公开清单、查看身份后缀/参考日期、选择并审核精确项目和路由、通过既有系统凭据无需重新填写 API Key 打开独立严格会话。清单不读数据库内容、凭据或联网；手动输入保留。[独立真实 Windows 原生验收](STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)，2027-01-02 托管原生测试 53266359750：4 项 GUI 绑定、1 项安装门禁、1 项完整真实窗口交互全通过。这是下一版集成候选贡献，非 0.1.9 已发行功能。
 - 严格文件路径独立候选 [53266591296](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266591296)：Windows/Linux 53 项各自通过并实际验证忽略规则、过期审批拒绝、原始 UTF-8 BOM/CRLF 字节及 SHA-256；没有生产启用、发行或新运行时审核。继续精确编辑和安全恢复后再独立审核。
+
+- 合并候选 `b35c768e` [双平台五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625)：Windows 214 通过/22 忽略，Linux 225 通过/24 忽略，0 失败；Clippy 有警告。合并后 [真实 Windows 原生选择器会话重开](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 4+1 绑定/门禁与 1 项完整实测通过（167.65 秒）。源代码已合并候选，尚未发行 0.1.10。

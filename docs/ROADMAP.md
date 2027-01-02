@@ -164,5 +164,6 @@ cargo build --release --locked
 ### 第十二轮 0.1.10（开发中）
 
 - [x] 专用配置选择器：明确点击、受保护公开清单、路由审核、无需重新填写密钥重开。通过 [Windows 原生测试](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266359750)，[真实截图与证据](STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
+- [x] 专用配置选择器合并后 [Windows/Linux 五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625) 及 [Windows 原生流程复验](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 全部通过；新版本安装包待发行。
 - [x] 独立严格文件路径候选：Windows/Linux 真实候选测试通过；仍未发布、未启用或替换已审核的 Phase 14 运行时。
 - [ ] 精确单处文件编辑、新的明确工具审批、集成与发行验收；后续安全快照恢复。
