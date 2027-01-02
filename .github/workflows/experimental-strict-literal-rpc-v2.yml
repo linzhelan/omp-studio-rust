@@ -1,7 +1,7 @@
-name: Experimental patched OMP Windows strict v2 literal RPC and no automatic empty replay evidence
+name: Experimental Phase15 strict project-local path policy (no release)
 on:
   push:
-    branches: [phase14-strict-literal-rpc-v2]
+    branches: [phase15-strict-path-policy]
     paths:
       - 'experiments/omp-v19.9.2-strict-literal-rpc-v2/**'
       - '.github/workflows/experimental-strict-literal-rpc-v2.yml'
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   cross-build:
-    if: github.ref == 'refs/heads/phase14-strict-literal-rpc-v2'
+    if: github.ref == 'refs/heads/phase15-strict-path-policy'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -37,7 +37,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo '12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'd1857cbb5c694c348cac85eb017c4f89f446324512c686bcb2390a3f4a1c79d2  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -68,14 +68,14 @@ jobs:
       - name: Retain unsigned experimental binary only as ephemeral CI artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: experimental-strict-literal-rpc-v2-omp-windows-x64-no-release
+          name: experimental-phase15-strict-path-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
   windows-native:
-    if: github.ref == 'refs/heads/phase14-strict-literal-rpc-v2'
+    if: github.ref == 'refs/heads/phase15-strict-path-policy'
     needs: cross-build
     runs-on: windows-2025
     timeout-minutes: 30
@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-strict-literal-rpc-v2-omp-windows-x64-no-release
+          name: experimental-phase15-strict-path-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle
       - name: Run actual bundled PE with test-process vault guard, synthetic stdin, isolated home
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
           git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C $upstream checkout --detach FETCH_HEAD
           if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
-          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne '12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370') { throw 'Wrong patch' }
+          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne 'd1857cbb5c694c348cac85eb017c4f89f446324512c686bcb2390a3f4a1c79d2') { throw 'Wrong patch' }
           git -C $upstream apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C $upstream apply "$exp/strict-literal-rpc-v2.patch"
           if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }
@@ -158,7 +158,7 @@ jobs:
           $env:TEMP = "$inputs/tmp"; $env:TMP = "$inputs/tmp"; $env:PI_CODING_AGENT_DIR = "$inputs/agent"; $env:PI_NATIVES_DIR = "$inputs/natives"
           $env:NODE_ENV = 'test'; $env:BUN_ENV = 'test'; $env:CI = '1'
           Set-Location "$env:RUNNER_TEMP/omp-vault-source"
-          bun --no-env-file test packages/coding-agent/test/studio-strict-rpc.test.ts packages/coding-agent/test/studio-strict-runtime.test.ts packages/coding-agent/test/studio-strict-loopback.test.ts packages/ai/test/required-encrypted-bootstrap.test.ts packages/ai/test/required-encrypted-import.test.ts packages/coding-agent/test/auth-required-encrypted-import.test.ts packages/ai/test/auth-storage-sealed-credentials.test.ts packages/coding-agent/test/auth-transfer.test.ts
+          bun --no-env-file test packages/ai/test/studio-strict-path.test.ts packages/coding-agent/test/studio-strict-rpc.test.ts packages/coding-agent/test/studio-strict-runtime.test.ts packages/coding-agent/test/studio-strict-loopback.test.ts packages/ai/test/required-encrypted-bootstrap.test.ts packages/ai/test/required-encrypted-import.test.ts packages/coding-agent/test/auth-required-encrypted-import.test.ts packages/ai/test/auth-storage-sealed-credentials.test.ts packages/coding-agent/test/auth-transfer.test.ts
       - name: Clean only synthetic loopback fixtures after the Windows test host exits
         if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
         shell: pwsh
@@ -186,7 +186,7 @@ jobs:
           'PASS: native Windows unique disposable slot, dedicated marked DB strict ordinary writes and missing/malformed vault refusal, verified cleanup.' >> $env:GITHUB_STEP_SUMMARY
 
   windows-positive:
-    if: github.ref == 'refs/heads/phase14-strict-literal-rpc-v2'
+    if: github.ref == 'refs/heads/phase15-strict-path-policy'
     needs: [cross-build, windows-native]
     runs-on: windows-2025
     timeout-minutes: 20
@@ -196,7 +196,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-strict-literal-rpc-v2-omp-windows-x64-no-release
+          name: experimental-phase15-strict-path-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
@@ -210,7 +210,7 @@ jobs:
           bun --no-env-file "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-literal-rpc-v2/verify-bundled-positive.ts" "$env:RUNNER_TEMP/omp-vault-bundle/omp-windows-x64.exe" "$env:RUNNER_TEMP/omp-vault-bundle/windows-bundle-evidence.json"
 
   linux-build:
-    if: github.ref == 'refs/heads/phase14-strict-literal-rpc-v2'
+    if: github.ref == 'refs/heads/phase15-strict-path-policy'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -232,7 +232,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo '12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'd1857cbb5c694c348cac85eb017c4f89f446324512c686bcb2390a3f4a1c79d2  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -261,14 +261,14 @@ jobs:
       - name: Retain unsigned experimental Linux binary and fingerprint only
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: experimental-strict-literal-rpc-v2-omp-linux-x64-no-release
+          name: experimental-phase15-strict-path-omp-linux-x64-no-release
           path: ${{ runner.temp }}/omp-linux-bundle/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
   linux-positive:
-    if: github.ref == 'refs/heads/phase14-strict-literal-rpc-v2'
+    if: github.ref == 'refs/heads/phase15-strict-path-policy'
     needs: linux-build
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -278,7 +278,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-strict-literal-rpc-v2-omp-linux-x64-no-release
+          name: experimental-phase15-strict-path-omp-linux-x64-no-release
           path: ${{ runner.temp }}/omp-linux-bundle
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:

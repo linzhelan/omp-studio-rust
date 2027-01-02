@@ -20,7 +20,7 @@ check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact perm
 const h=createHash("sha256");
 for await(const chunk of Bun.file(exe).stream())h.update(chunk);
 check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
-check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===23,"Unexpected pinned artifact build evidence");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="d1857cbb5c694c348cac85eb017c4f89f446324512c686bcb2390a3f4a1c79d2"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===23,"Unexpected pinned artifact build evidence");
 const stock={service:"sh.omp.agent",name:"credential-key"};
 const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
 const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");

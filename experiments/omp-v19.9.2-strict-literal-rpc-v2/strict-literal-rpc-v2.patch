@@ -1,5 +1,5 @@
 diff --git a/packages/ai/src/auth-broker/discover.ts b/packages/ai/src/auth-broker/discover.ts
-index fa3df6b..485b7d6 100644
+index fa3df6b20868d0c126a0e1b302ff1e68048d6753..485b7d6b68e6b772fcd626bcb04c73bbb46b163e 100644
 --- a/packages/ai/src/auth-broker/discover.ts
 +++ b/packages/ai/src/auth-broker/discover.ts
 @@ -1,3 +1,4 @@
@@ -49,7 +49,7 @@ index fa3df6b..485b7d6 100644
  	const env = $env.OMP_AUTH_ENCRYPT;
  	const encrypt: CredentialEncryption = env ? parseFlag(env) : ((await readConfig()).encrypt ?? "auto");
 diff --git a/packages/ai/src/auth/cascade.ts b/packages/ai/src/auth/cascade.ts
-index e910d14..22ff68b 100644
+index e910d149189e7ef5e28317cb1083bc9faa30d2ba..22ff68b8b9373893813a1425ab04b2a0211acec8 100644
 --- a/packages/ai/src/auth/cascade.ts
 +++ b/packages/ai/src/auth/cascade.ts
 @@ -12,6 +12,7 @@ import * as AIError from "../error";
@@ -126,7 +126,7 @@ index e910d14..22ff68b 100644
  	}
  
 diff --git a/packages/ai/src/auth/credential-cipher.ts b/packages/ai/src/auth/credential-cipher.ts
-index f416140..9de98be 100644
+index f416140251bd7362ed882ee2a779b6bcfe96ac57..9de98bef9ff2f8ef0cc7f2d089b81f01524546e6 100644
 --- a/packages/ai/src/auth/credential-cipher.ts
 +++ b/packages/ai/src/auth/credential-cipher.ts
 @@ -136,6 +136,7 @@ async function vaultWritable(): Promise<boolean> {
@@ -248,7 +248,7 @@ index f416140..9de98be 100644
  	await Bun.secrets.set({ ...VAULT_ENTRY, value: Buffer.from(masterKey).toString("base64") });
 diff --git a/packages/ai/src/auth/required-encrypted-import.ts b/packages/ai/src/auth/required-encrypted-import.ts
 new file mode 100644
-index 0000000..a7f49e2
+index 0000000000000000000000000000000000000000..a7f49e220899db9aa898fcf3bd67bd8e9311e6d1
 --- /dev/null
 +++ b/packages/ai/src/auth/required-encrypted-import.ts
 @@ -0,0 +1,467 @@
@@ -720,7 +720,7 @@ index 0000000..a7f49e2
 +	}
 +}
 diff --git a/packages/ai/src/auth/sqlite-credential-store.ts b/packages/ai/src/auth/sqlite-credential-store.ts
-index e48f4c7..fed0120 100644
+index e48f4c7169495ecef52c4e44167ad316623e2768..fed01203d4ce18d598657d891a726020aa546bf6 100644
 --- a/packages/ai/src/auth/sqlite-credential-store.ts
 +++ b/packages/ai/src/auth/sqlite-credential-store.ts
 @@ -4,7 +4,7 @@
@@ -828,10 +828,10 @@ index e48f4c7..fed0120 100644
  			"provider",
 diff --git a/packages/ai/src/auth/studio-strict-files.ts b/packages/ai/src/auth/studio-strict-files.ts
 new file mode 100644
-index 0000000..abfe52a
+index 0000000000000000000000000000000000000000..7058bb7b16a9296fd5a4296e521b690b1c5ce065
 --- /dev/null
 +++ b/packages/ai/src/auth/studio-strict-files.ts
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,120 @@
 +/** Narrow strict profile file helpers: no URL, database, archive, shell or
 + * document conversion. Ordinary read/write paths are untouched outside opt-in. */
 +import * as fs from "node:fs";
@@ -839,17 +839,8 @@ index 0000000..abfe52a
 +import { createHash, randomUUID } from "node:crypto";
 +import { strictFileProject, strictPromptContainsStoredKey, verifyStrictLive, refuseStrict } from "./studio-strict-profile";
 +
++import { allowedRelative, resolveStrictTarget, sameIdentity as same, sameTarget, type StrictTarget } from "./studio-strict-path";
 +const MAX = 1024*1024;
-+const same = (a:fs.Stats,b:fs.Stats) => a.dev===b.dev && a.ino===b.ino && a.birthtimeMs===b.birthtimeMs;
-+function comparable(p:string){const v=path.resolve(p);return process.platform==="win32"?v.toLowerCase():v;}
-+function allowedRelative(raw:unknown):raw is string{
-+	if(typeof raw!=="string"||raw.length===0||raw.length>512||path.isAbsolute(raw)||raw.includes("\\")||raw.includes(":"))return false;
-+	const parts=raw.split("/");
-+	if(parts.some(p=>!p||p==="."||p===".."||p.startsWith(".")||/[. ]$/.test(p)||
-+		!/^[-_+.@\p{L}\p{N} ]+$/u.test(p)||/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p)||
-+		/^(?:auth|credentials?|secrets?|agent\.db)(?:\.|$)/i.test(p)))return false;
-+	return !/\.(?:db(?:-wal|-shm|-journal)?|sqlite3?|zip|tar|gz|7z|rar|exe|dll|node|so|dylib|pem|key|pfx|p12|der|crt|pdf|docx?|xlsx?|pptx?)$/i.test(raw);
-+}
 +export function strictFileArgsAllowed(name:string,args:unknown):boolean{
 +	try{
 +		if(!strictFileProject()||!args||typeof args!=="object"||Array.isArray(args))return false;
@@ -862,46 +853,37 @@ index 0000000..abfe52a
 +	}catch{return false;}
 +}
 +// One call, one explicit user approval. No persistent or session grants.
-+const approvals=new Map<string,{digest:string;expires:number}>();
++const approvals=new Map<string,{digest:string;expires:number;expected:StrictTarget}>();
 +function digest(name:string,args:unknown):string{
 +	const a=args as {path:string,content?:string};
 +	return createHash("sha256").update(JSON.stringify([name,a.path,a.content??null])).digest("hex");
 +}
-+export function authorizeStrictFileCall(id:string,name:string,args:unknown):boolean{
-+	if(!strictFileArgsAllowed(name,args)||approvals.has(id)||typeof id!=="string"||id.length>256)return false;
-+	approvals.set(id,{digest:digest(name,args),expires:Date.now()+60_000});
++/** Capture only bounded policy/metadata, never file contents, before the
++ * one-time user approval is displayed. Any changed path/file/ignore revokes it. */
++export function prepareStrictFileCall(name:string,args:unknown):StrictTarget|undefined{
++	try{const root=strictFileProject();return root?resolveTarget(root,name,args):undefined;}catch{return undefined;}
++}
++export function authorizeStrictFileCall(id:string,name:string,args:unknown,expected:StrictTarget|undefined):boolean{
++	if(!expected||!strictFileArgsAllowed(name,args)||approvals.has(id)||typeof id!=="string"||id.length>256)return false;
++	const next=prepareStrictFileCall(name,args);
++	if(!next||!sameTarget(expected,next))return false;
++	approvals.set(id,{digest:digest(name,args),expires:Date.now()+60_000,expected});
 +	return true;
 +}
 +export function clearStrictFileApprovals():void{approvals.clear();}
 +export function forgetStrictFileApproval(id:string):void{approvals.delete(id);}
-+function consumeStrictFileApproval(id:string,name:string,args:unknown):void{
++function consumeStrictFileApproval(id:string,name:string,args:unknown):StrictTarget{
 +	const approved=approvals.get(id);approvals.delete(id);
 +	if(!approved||approved.expires<Date.now()||!strictFileArgsAllowed(name,args)||approved.digest!==digest(name,args))refuseStrict();
++	return approved.expected;
 +}
-+function resolveTarget(cwd:string,name:string,args:unknown):{target:string;parent:string;stat?:fs.Stats}{
++function resolveTarget(cwd:string,name:string,args:unknown){
 +	if(!strictFileArgsAllowed(name,args))refuseStrict();
 +	const root=strictFileProject();
-+	if(!root||comparable(cwd)!==comparable(root)||comparable(fs.realpathSync(root))!==comparable(root))refuseStrict();
-+	const raw=(args as {path:string}).path;
-+	const parts=raw.split("/");
-+	let parent=root;
-+	for(const part of parts.slice(0,-1)){
-+		parent=path.join(parent,part);
-+		const st=fs.lstatSync(parent);
-+		if(!st.isDirectory()||st.isSymbolicLink()||comparable(fs.realpathSync(parent))!==comparable(parent))refuseStrict();
-+	}
-+	const target=path.join(parent,parts[parts.length-1]);
-+	if(!comparable(target).startsWith(comparable(root)+path.sep))refuseStrict();
-+	try{
-+		const stat=fs.lstatSync(target);
-+		if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size>MAX||comparable(fs.realpathSync(target))!==comparable(target))refuseStrict();
-+		return {target,parent,stat};
-+	}catch(error){
-+		if((error as NodeJS.ErrnoException).code==="ENOENT"&&name==="write")return {target,parent};
-+		throw error;
-+	}
++	if(!root)refuseStrict();
++	return resolveStrictTarget(root,cwd,(args as {path:string}).path,name==="write");
 +}
-+function readPlain(target:string,identity:fs.Stats):string{
++function readPlain(target:string,identity:fs.Stats):{text:string;sha256:string}{
 +	const fd=fs.openSync(target,"r");
 +	try{
 +		const st=fs.fstatSync(fd);
@@ -911,38 +893,55 @@ index 0000000..abfe52a
 +		while(length<buffer.length){const got=fs.readSync(fd,buffer,length,buffer.length-length,null);if(got===0)break;length+=got;}
 +		const bytes=buffer.subarray(0,length);
 +		const after=fs.fstatSync(fd);
-+		if(bytes.length>MAX||bytes.includes(0)||!same(after,st)||after.size!==st.size||after.mtimeMs!==st.mtimeMs)refuseStrict();
-+		const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
++		if(bytes.length>MAX||bytes.includes(0)||!same(after,st)||after.size!==st.size||after.mtimeMs!==st.mtimeMs||after.ctimeMs!==st.ctimeMs||after.nlink!==1||bytes.length!==st.size)refuseStrict();
++		const text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);
 +		if(strictPromptContainsStoredKey(text))refuseStrict();
-+		return text;
++		return {text,sha256:createHash("sha256").update(bytes).digest("hex")};
 +	}finally{fs.closeSync(fd);}
 +}
-+export async function strictReadFile(id:string,cwd:string,args:unknown,signal?:AbortSignal):Promise<{target:string;text:string}>{
-+	consumeStrictFileApproval(id,"read",args);await verifyStrictLive();signal?.throwIfAborted();
++export async function strictReadFile(id:string,cwd:string,args:unknown,signal?:AbortSignal):Promise<{target:string;text:string;sha256:string}>{
++	const approved=consumeStrictFileApproval(id,"read",args);await verifyStrictLive();signal?.throwIfAborted();
 +	try{
-+		const {target,stat}=resolveTarget(cwd,"read",args);
-+		if(!stat)refuseStrict();
-+		return {target,text:readPlain(target,stat)};
++		const initial=resolveTarget(cwd,"read",args);
++		if(!initial.stat||!sameTarget(approved,initial))refuseStrict();
++		const value=readPlain(initial.target,initial.stat);
++		if(!sameTarget(initial,resolveTarget(cwd,"read",args)))refuseStrict();
++		return {target:initial.target,...value};
 +	}catch{return refuseStrict();}
 +}
 +export async function strictWriteFile(id:string,cwd:string,args:unknown,signal?:AbortSignal):Promise<{target:string;bytes:number}>{
-+	consumeStrictFileApproval(id,"write",args);await verifyStrictLive();signal?.throwIfAborted();
++	const approved=consumeStrictFileApproval(id,"write",args);await verifyStrictLive();signal?.throwIfAborted();
 +	let stage:string|undefined;
++	let stageIdentity:fs.Stats|undefined;
 +	try{
-+		const {target,parent,stat}=resolveTarget(cwd,"write",args);
++		const initial=resolveTarget(cwd,"write",args);
++		if(!sameTarget(approved,initial))refuseStrict();
++		const {target,parent,stat}=initial;
 +		const text=(args as {content:string}).content;
-+		if(stat)readPlain(target,stat); // never overwrite binary, credential-bearing or unverified file
++		const original=stat?readPlain(target,stat):undefined;
++		// The exact approved payload is written byte-for-byte. Refuse accidental
++		// BOM/newline style conversion rather than silently changing the approval.
++		if(Buffer.from(text,"utf8").toString("utf8")!==text)refuseStrict();
++		if(original){
++			if(original.text.startsWith("\uFEFF")!==text.startsWith("\uFEFF"))refuseStrict();
++			const style=(value:string)=>{
++				const crlf=value.includes("\r\n"),rest=value.replace(/\r\n/g,"");
++				return rest.includes("\r")||(crlf&&rest.includes("\n"))?"mixed":crlf?"crlf":rest.includes("\n")?"lf":"none";
++			};
++			const before=style(original.text),after=style(text);
++			if(before==="mixed"||after==="mixed"||(before!=="none"&&after!=="none"&&before!==after))refuseStrict();
++		}
 +		stage=path.join(parent,".omp-strict-stage-"+randomUUID());
 +		const fd=fs.openSync(stage,"wx",stat?stat.mode&0o777:0o600);
-+		try{fs.writeFileSync(fd,text,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
++		try{stageIdentity=fs.fstatSync(fd);fs.writeFileSync(fd,text,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
 +		// Recheck identity immediately before publication. No symlink or
 +		// overwrite of a concurrent new-file creator. This is not an OS
 +		// same-user adversarial filesystem race sandbox.
 +		signal?.throwIfAborted();
 +		const next=resolveTarget(cwd,"write",args);
-+		if(next.target!==target||((stat===undefined)!==(next.stat===undefined)))refuseStrict();
++		if(!sameTarget(initial,next)||!stageIdentity||!same(stageIdentity,fs.lstatSync(stage)))refuseStrict();
 +		if(stat&&next.stat){
-+			if(!same(stat,next.stat)||stat.size!==next.stat.size||stat.mtimeMs!==next.stat.mtimeMs)refuseStrict();
++			if(!original||readPlain(next.target,next.stat).sha256!==original.sha256)refuseStrict();
 +			fs.renameSync(stage,target);
 +		}else{
 +			fs.linkSync(stage,target);
@@ -951,11 +950,166 @@ index 0000000..abfe52a
 +		stage=undefined;
 +		return {target,bytes:Buffer.byteLength(text,"utf8")};
 +	}catch{return refuseStrict();}
-+	finally{if(stage){try{fs.unlinkSync(stage);}catch{/* owned stage only */}}}
++	finally{if(stage&&stageIdentity){try{if(same(stageIdentity,fs.lstatSync(stage)))fs.unlinkSync(stage);}catch{/* owned stage only */}}}
++}
+diff --git a/packages/ai/src/auth/studio-strict-path.ts b/packages/ai/src/auth/studio-strict-path.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cca349eaaf6da5e605e1f893653dbc862ce887e
+--- /dev/null
++++ b/packages/ai/src/auth/studio-strict-path.ts
+@@ -0,0 +1,149 @@
++/** Project-local, bounded deny policy. Never runs git or traverses directory trees.
++ * Unsupported ignore syntax, linked policy files and ambiguous repositories deny.
++ * This is not a same-user hostile-filesystem sandbox or a full git ignore emulator. */
++import * as fs from "node:fs";
++import * as path from "node:path";
++import { createHash } from "node:crypto";
++
++const MAX_FILE = 1024 * 1024;
++const MAX_POLICY = 32 * 1024;
++const MAX_TOTAL = 256 * 1024;
++const MAX_RULES = 1024;
++const MAX_DEPTH = 32;
++const forbiddenName = /^(?:auth|credentials?|secrets?|agent\.db|tokens?|passwords?|private[-_]keys?|vault|keyring|id_rsa|id_ed25519|node_modules|vendor|target|dist|build|coverage|cache|caches|tmp|temp|logs?)(?:\.|$)/i;
++const forbiddenExtension = /\.(?:db(?:-wal|-shm|-journal)?|sqlite3?|zip|tar|gz|7z|rar|exe|dll|node|so|dylib|pem|key|pfx|p12|der|crt|pdf|docx?|xlsx?|pptx?|kdbx|jks|keystore|env)$/i;
++function deny(): never { throw new Error("Strict project path refused."); }
++export const sameIdentity = (a: fs.Stats,b: fs.Stats) => a.dev===b.dev && a.ino===b.ino && a.birthtimeMs===b.birthtimeMs;
++export function comparable(p:string):string { const v=path.resolve(p);return process.platform==="win32"?v.toLowerCase():v; }
++function stable(a:fs.Stats,b:fs.Stats):boolean {
++	return sameIdentity(a,b)&&a.nlink===b.nlink&&a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
++}
++function optionalStat(p:string):fs.Stats|undefined {
++	try{return fs.lstatSync(p);}catch(e){if((e as NodeJS.ErrnoException).code==="ENOENT")return undefined;throw e;}
++}
++function directory(p:string):fs.Stats {
++	const st=fs.lstatSync(p);
++	if(!st.isDirectory()||st.isSymbolicLink()||comparable(fs.realpathSync(p))!==comparable(p))deny();
++	return st;
++}
++export function allowedRelative(raw:unknown):raw is string {
++	if(typeof raw!=="string"||raw.length===0||raw.length>512||path.isAbsolute(raw)||raw.includes("\\")||raw.includes(":"))return false;
++	const parts=raw.split("/");
++	if(parts.length>MAX_DEPTH||parts.some(p=>!p||p.length>128||p==="."||p===".."||p.startsWith(".")||/[. ]$/.test(p)||
++		!/^[-_+.@\p{L}\p{N} ]+$/u.test(p)||/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p)||
++		forbiddenName.test(p)||forbiddenExtension.test(p)))return false;
++	return true;
++}
++// Linear segment glob matcher (only literal, * and ?; no regexp backtracking).
++function matchSegment(pattern:string,value:string):boolean{
++	let i=0,j=0,star=-1,retry=0;
++	while(j<value.length){
++		if(i<pattern.length&&(pattern[i]==="?"||pattern[i]===value[j])){i++;j++;}
++		else if(pattern[i]==="*"){star=i++;retry=j;}
++		else if(star>=0){i=star+1;j=++retry;}
++		else return false;
++	}
++	while(pattern[i]==="*")i++;
++	return i===pattern.length;
++}
++// Bounded dynamic program for slash-separated patterns incl a whole ** segment.
++function matchPath(pattern:string[], value:string[]):boolean {
++	let row=Array(value.length+1).fill(false) as boolean[];row[0]=true;
++	for(const part of pattern){
++		const next=Array(value.length+1).fill(false) as boolean[];
++		if(part==="**"){
++			next[0]=row[0];for(let i=1;i<=value.length;i++)next[i]=row[i]||next[i-1];
++		}else for(let i=1;i<=value.length;i++)next[i]=row[i-1]&&matchSegment(part,value[i-1]);
++		row=next;
++	}
++	return row[value.length];
++}
++function matchesRule(line:string,parts:string[]):boolean{
++	const directoryOnly=line.endsWith("/");
++	if(directoryOnly)line=line.slice(0,-1);
++	const anchored=line.startsWith("/")||line.includes("/");
++	if(line.startsWith("/"))line=line.slice(1);
++	// Fail closed on escapes, negation, character classes, ambiguous spaces,
++	// malformed components and unrecognized syntax; no silent ignored rules.
++	if(!line||line.length>256||line.trim()!==line||line.includes("!")||line.includes("?")||line.includes("\\")||
++		!/^[-_+.@*?/\p{L}\p{N} ]+$/u.test(line))deny();
++	const pattern=line.split("/");
++	if(pattern.length>MAX_DEPTH||pattern.some(p=>!p||p==="."||p===".."||p.endsWith(" ")||(p.includes("**")&&p!=="**")))deny();
++	// Case-insensitive deny on every platform avoids alias ambiguity and is
++	// intentionally more restrictive than case-sensitive git repositories.
++	const p=pattern.map(x=>x.toLowerCase()),v=parts.map(x=>x.toLowerCase());
++	const limit=v.length-(directoryOnly?1:0);
++	for(let n=1;n<=limit;n++){
++		if(anchored?matchPath(p,v.slice(0,n)):matchSegment(p[0],v[n-1]))return true;
++	}
++	return false;
++}
++type PolicyState={bytes:number;rules:number;hash:ReturnType<typeof createHash>};
++function readPolicy(file:string,parts:string[],state:PolicyState):void{
++	state.hash.update(file).update("\0");
++	const st=optionalStat(file);
++	if(!st){state.hash.update("absent\0");return;}
++	if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1||st.size>MAX_POLICY||comparable(fs.realpathSync(file))!==comparable(file))deny();
++	const fd=fs.openSync(file,"r");
++	let bytes:Buffer;
++	try{
++		const before=fs.fstatSync(fd);if(!stable(st,before))deny();
++		const buf=Buffer.alloc(MAX_POLICY+1);let len=0;
++		while(len<buf.length){const got=fs.readSync(fd,buf,len,buf.length-len,null);if(!got)break;len+=got;}
++		bytes=buf.subarray(0,len);
++		if(bytes.length!==st.size||bytes.length>MAX_POLICY||bytes.includes(0)||!stable(st,fs.fstatSync(fd)))deny();
++	}finally{fs.closeSync(fd);}
++	const after=fs.lstatSync(file);if(!stable(st,after)||comparable(fs.realpathSync(file))!==comparable(file))deny();
++	state.bytes+=bytes.length;if(state.bytes>MAX_TOTAL)deny();
++	state.hash.update(String(st.dev)).update(":").update(String(st.ino)).update(":").update(String(st.ctimeMs)).update("\0").update(bytes).update("\0");
++	let text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);
++	if(text.startsWith("\uFEFF"))text=text.slice(1);
++	for(const row of text.split("\n")){
++		const line=row.endsWith("\r")?row.slice(0,-1):row;
++		if(!line||line.startsWith("#"))continue;
++		if(++state.rules>MAX_RULES||matchesRule(line,parts))deny();
++	}
++}
++export type StrictTarget={target:string;parent:string;stat?:fs.Stats;chain:fs.Stats[];policyDigest:string};
++export function resolveStrictTarget(root:string,cwd:string,raw:string,create:boolean):StrictTarget{
++	if(!allowedRelative(raw)||comparable(cwd)!==comparable(root))deny();
++	if(path.dirname(root)===root)deny();
++	const chain=[directory(root)];
++	// A selected subdirectory of an ancestor repository cannot prove inherited
++	// ignores without accessing outside the user's selected root. Refuse it.
++	for(let p=path.dirname(root),n=0;p!==root&&n<MAX_DEPTH;n++){
++		if(optionalStat(path.join(p,".git")))deny();
++		const up=path.dirname(p);if(up===p)break;p=up;
++		if(n===MAX_DEPTH-1)deny();
++	}
++	const parts=raw.split("/");
++	const state:PolicyState={bytes:0,rules:0,hash:createHash("sha256")};
++	const git=path.join(root,".git"),gitStat=optionalStat(git);
++	if(gitStat){
++		// Unsupported worktrees/submodules and linked metadata fail closed.
++		const gitDir=directory(git);state.hash.update(String(gitDir.ino));
++		const info=path.join(git,"info");
++		if(optionalStat(info)){directory(info);readPolicy(path.join(info,"exclude"),parts,state);}
++		else state.hash.update("no-git-info");
++	}else state.hash.update("no-git");
++	let parent=root;
++	for(let i=0;i<parts.length;i++){
++		if(i>0&&optionalStat(path.join(parent,".git")))deny();
++		readPolicy(path.join(parent,".gitignore"),parts.slice(i),state);
++		// Common project-local ignore files are checked conservatively too.
++		readPolicy(path.join(parent,".ignore"),parts.slice(i),state);
++		if(i<parts.length-1){parent=path.join(parent,parts[i]);chain.push(directory(parent));}
++	}
++	const target=path.join(parent,parts[parts.length-1]);
++	if(!comparable(target).startsWith(comparable(root)+path.sep))deny();
++	const stat=optionalStat(target);
++	if(stat){
++		if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size>MAX_FILE||comparable(fs.realpathSync(target))!==comparable(target))deny();
++	}else if(!create)deny();
++	return {target,parent,stat,chain,policyDigest:state.hash.digest("hex")};
++}
++export function sameTarget(a:StrictTarget,b:StrictTarget):boolean {
++	return comparable(a.target)===comparable(b.target)&&a.policyDigest===b.policyDigest&&
++		a.chain.length===b.chain.length&&a.chain.every((st,i)=>sameIdentity(st,b.chain[i]))&&
++		(a.stat&&b.stat?stable(a.stat,b.stat):!a.stat&&!b.stat);
 +}
 diff --git a/packages/ai/src/auth/studio-strict-profile.ts b/packages/ai/src/auth/studio-strict-profile.ts
 new file mode 100644
-index 0000000..b78de8c
+index 0000000000000000000000000000000000000000..b78de8c24f62f069e30b718d9ff51f9928e8ebad
 --- /dev/null
 +++ b/packages/ai/src/auth/studio-strict-profile.ts
 @@ -0,0 +1,541 @@
@@ -1501,7 +1655,7 @@ index 0000000..b78de8c
 + globalThis.fetch=guarded;
 +}
 diff --git a/packages/ai/src/providers/openai-completions.ts b/packages/ai/src/providers/openai-completions.ts
-index 4261044..bec0bf6 100644
+index 4261044b474683d4e59293df424dcdd3c4d2df73..bec0bf66b1ccd8a0f78a74e28e8763f6fbfc33d0 100644
 --- a/packages/ai/src/providers/openai-completions.ts
 +++ b/packages/ai/src/providers/openai-completions.ts
 @@ -1,3 +1,4 @@
@@ -1566,7 +1720,7 @@ index 4261044..bec0bf6 100644
  		}),
  	);
 diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
-index 5a7f17e..315273a 100644
+index 5a7f17e0896d6812e4e70beefc09707ac1ff4e8c..315273a2f46d47d4c11c82aba6343b38d436e34f 100644
 --- a/packages/ai/src/stream.ts
 +++ b/packages/ai/src/stream.ts
 @@ -1,4 +1,5 @@
@@ -1603,7 +1757,7 @@ index 5a7f17e..315273a 100644
  	// the gateway resolves provider + credential server-side, so we don't
  	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
 diff --git a/packages/ai/src/utils/transport-fetch.ts b/packages/ai/src/utils/transport-fetch.ts
-index cf26afb..20002ae 100644
+index cf26afbd6ee86a3850981d1a61a6661765d4d288..20002aee0bd3c3d614af839393fd092658668ad4 100644
 --- a/packages/ai/src/utils/transport-fetch.ts
 +++ b/packages/ai/src/utils/transport-fetch.ts
 @@ -1,3 +1,4 @@
@@ -1646,7 +1800,7 @@ index cf26afb..20002ae 100644
  	const direct =
 diff --git a/packages/ai/test/required-encrypted-bootstrap.test.ts b/packages/ai/test/required-encrypted-bootstrap.test.ts
 new file mode 100644
-index 0000000..962a986
+index 0000000000000000000000000000000000000000..962a986c9792b2d8e30ce441769c16fde42e65b9
 --- /dev/null
 +++ b/packages/ai/test/required-encrypted-bootstrap.test.ts
 @@ -0,0 +1,116 @@
@@ -1768,7 +1922,7 @@ index 0000000..962a986
 +});
 diff --git a/packages/ai/test/required-encrypted-import.test.ts b/packages/ai/test/required-encrypted-import.test.ts
 new file mode 100644
-index 0000000..2fee643
+index 0000000000000000000000000000000000000000..2fee643d8180494039c4435eb70ac091bf5e56e7
 --- /dev/null
 +++ b/packages/ai/test/required-encrypted-import.test.ts
 @@ -0,0 +1,213 @@
@@ -1985,8 +2139,59 @@ index 0000000..2fee643
 +		assertAbsentFromFiles(NEW_KEY);
 +	});
 +});
+diff --git a/packages/ai/test/studio-strict-path.test.ts b/packages/ai/test/studio-strict-path.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a3115a28eda0cc04e439958d4d5359ea88c1f63
+--- /dev/null
++++ b/packages/ai/test/studio-strict-path.test.ts
+@@ -0,0 +1,45 @@
++import { expect,test } from "bun:test";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { allowedRelative,resolveStrictTarget,sameTarget } from "../src/auth/studio-strict-path";
++
++test("strict path denies project-local ignores, unsafe metadata and aliases, with bounded policy",()=>{
++	const root=fs.mkdtempSync(path.join(os.tmpdir(),"omp-strict-path-test-"));
++	try{
++		const project=path.join(root,"project");fs.mkdirSync(project);
++		const write=(p:string,data:string)=>fs.writeFileSync(path.join(project,p),data);
++		const mkdir=(p:string)=>fs.mkdirSync(path.join(project,p),{recursive:true});
++		const resolve=(p:string,create=false)=>resolveStrictTarget(project,project,p,create);
++		const deny=(p:string,create=false)=>expect(()=>resolve(p,create)).toThrow("Strict project path refused");
++		for(const p of ["../x","a//b",".hidden","C:/x","x:stream","A/NUL","node_modules/a.txt","x/cache/a.txt","x/credentials.json","private_keys/a","x/key.pem","a/target/foo","tmp/work.txt"])expect(allowedRelative(p)).toBe(false);
++		mkdir("src/nested");mkdir("src/private");mkdir("generated");mkdir("root-only");mkdir("src/root-only");
++		for(const p of ["src/ok.ts","src/nested/ok.ts","src/nested/log.tmp","src/private/actual.ts","generated/foo.ts","root-only/a.ts","src/root-only/ok.ts","src/secret-data.json"])write(p,"fixture");
++		write(".gitignore","# safe comment\n*.tmp\n/src/private/\n/generated/**\n/root-only/\n");
++		write("src/.gitignore","secret-*.json\n");
++		expect(resolve("src/ok.ts").stat?.isFile()).toBe(true);
++		expect(resolve("src/root-only/ok.ts").stat?.isFile()).toBe(true);
++		for(const p of ["src/nested/log.tmp","src/private/actual.ts","generated/foo.ts","root-only/a.ts","src/secret-data.json"])deny(p);
++		deny("src/private/new.ts",true);
++		expect(resolve("src/new.ts",true).stat).toBeUndefined();
++		const before=resolve("src/ok.ts");write("src/.gitignore","secret-*.json\nother.ts\n");
++		expect(sameTarget(before,resolve("src/ok.ts"))).toBe(false);
++		write("src/.gitignore","!exception.ts\n");deny("src/ok.ts");
++		write("src/.gitignore","file[12].ts\n");deny("src/ok.ts");
++		write("src/.gitignore","x".repeat(32769));deny("src/ok.ts");
++		fs.unlinkSync(path.join(project,"src/.gitignore"));
++		mkdir(".git/info");write(".git/info/exclude","src/ok.ts\n");deny("src/ok.ts");
++		write(".git/info/exclude","# no excludes\n");expect(resolve("src/ok.ts").stat?.isFile()).toBe(true);
++		mkdir("src/nested/.git");deny("src/nested/ok.ts");
++		fs.rmSync(path.join(project,"src/nested/.git"),{recursive:true});expect(resolve("src/nested/ok.ts").stat?.isFile()).toBe(true);
++		fs.linkSync(path.join(project,"src/ok.ts"),path.join(project,"src/hard.ts"));deny("src/hard.ts");fs.unlinkSync(path.join(project,"src/hard.ts"));
++		const outside=path.join(root,"outside");fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,"not-project.txt"),"private fixture");
++		fs.symlinkSync(outside,path.join(project,"linked"),process.platform==="win32"?"junction":"dir");
++		deny("linked/not-project.txt");
++		fs.linkSync(path.join(project,".gitignore"),path.join(project,"linked-policy.txt"));deny("src/ok.ts");fs.unlinkSync(path.join(project,"linked-policy.txt"));
++		const old=resolve("src/ok.ts");write("src/ok.ts","changed-longer");
++		expect(sameTarget(old,resolve("src/ok.ts"))).toBe(false);
++		// Selecting inside a repository must not miss its inherited ignore policy.
++		expect(()=>resolveStrictTarget(path.join(project,"src"),path.join(project,"src"),"ok.ts",false)).toThrow("Strict project path refused");
++	}finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
++});
 diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
-index c9a4668..13cea4e 100755
+index c9a46681bfd64505aca0112fa5affaa3f266712b..13cea4e660723a88020555239fdfd5b99e7b5ebc 100755
 --- a/packages/coding-agent/src/cli.ts
 +++ b/packages/coding-agent/src/cli.ts
 @@ -21,6 +21,8 @@ import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -2064,7 +2269,7 @@ index c9a4668..13cea4e 100755
  	if (resolvedArgv[0] === "--smoke-test") {
  		await runSmokeTest();
 diff --git a/packages/coding-agent/src/commands/auth.ts b/packages/coding-agent/src/commands/auth.ts
-index acb2b42..20d6470 100644
+index acb2b4203ea45ed9b5385594ad4b4a5101cdc49f..20d647021789f56497bd76d8f683a786326adf49 100644
 --- a/packages/coding-agent/src/commands/auth.ts
 +++ b/packages/coding-agent/src/commands/auth.ts
 @@ -21,10 +21,17 @@ import {
@@ -2225,7 +2430,7 @@ index acb2b42..20d6470 100644
  			throw new CliUsageError(`Unexpected argument "${argv[1]}". Usage: omp auth export`);
  		}
 diff --git a/packages/coding-agent/src/config/model-registry.ts b/packages/coding-agent/src/config/model-registry.ts
-index bb5bfe0..a907006 100644
+index bb5bfe0aa080ce02dbfb146fcddb4ff689df1c59..a90700634df6ee1aade9635a2764977cb6818f13 100644
 --- a/packages/coding-agent/src/config/model-registry.ts
 +++ b/packages/coding-agent/src/config/model-registry.ts
 @@ -1,3 +1,4 @@
@@ -2261,7 +2466,7 @@ index bb5bfe0..a907006 100644
  
  	/**
 diff --git a/packages/coding-agent/src/config/models-config.ts b/packages/coding-agent/src/config/models-config.ts
-index d277c9d..87dea4b 100644
+index d277c9da29fde6e274a6665a267af9797af3499c..87dea4be9c2fd1374b4588499cb375d04828b7c8 100644
 --- a/packages/coding-agent/src/config/models-config.ts
 +++ b/packages/coding-agent/src/config/models-config.ts
 @@ -3,6 +3,7 @@
@@ -2282,7 +2487,7 @@ index d277c9d..87dea4b 100644
  			mode === "runtime-register"
  				? `Provider ${providerName}: "apiKey" or "oauth" is required when defining models.`
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 60675d6..48c9ebb 100644
+index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..48c9ebb95335de45cecc57c1530d9a42684e8aa0 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -171,7 +171,9 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
@@ -2325,7 +2530,7 @@ index 60675d6..48c9ebb 100644
  		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
  
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index da55458..0ebbbe3 100644
+index da55458624d538e0eebc8530a57383484345809e..b0f8a544c2bb4d244c0c1abd7533cb6714b51713 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -15,6 +15,8 @@ import * as fs from "node:fs";
@@ -2333,7 +2538,7 @@ index da55458..0ebbbe3 100644
  import { type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
  import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 +import { strictRequested, strictRpcFrameAllowed, verifyStrictLive, strictSessionMatches, strictPromptContainsStoredKey, strictFileProject, strictToolSurfaceMatches, strictReadyAttestation } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { strictFileArgsAllowed, authorizeStrictFileCall, clearStrictFileApprovals, forgetStrictFileApproval } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { prepareStrictFileCall, authorizeStrictFileCall, clearStrictFileApprovals, forgetStrictFileApproval } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
  import { OAuthError } from "@oh-my-pi/pi-ai/error";
  import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
  import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -2349,7 +2554,7 @@ index da55458..0ebbbe3 100644
  	const modelPicker = new RpcModelPicker(session);
  	const {
  		setToolUIContext,
-@@ -1812,11 +1819,42 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1812,11 +1819,43 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			supportedProtocolVersions: [1, 2],
  			maxFrameBytes: MAX_RPC_FRAME_BYTES,
  			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
@@ -2359,12 +2564,13 @@ index da55458..0ebbbe3 100644
  		}),
  	);
  	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
-+	const strictPendingCalls = new Map<string,{name:string;args:unknown}>();
++	const strictPendingCalls = new Map<string,{name:string;args:unknown;expected:NonNullable<ReturnType<typeof prepareStrictFileCall>>}>();
 +	const strictPendingDialogs = new Map<string,{callId:string;approve:string}>();
  	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 +		if(studioFileTools && isRecord(obj)){
-+			if(obj.type==="tool_execution_start" && typeof obj.toolCallId==="string" && typeof obj.toolName==="string" && strictFileArgsAllowed(obj.toolName,obj.args)){
-+				strictPendingCalls.set(obj.toolCallId,{name:obj.toolName,args:obj.args});
++			if(obj.type==="tool_execution_start" && typeof obj.toolCallId==="string" && typeof obj.toolName==="string" ){
++				const expected=prepareStrictFileCall(obj.toolName,obj.args);
++				if(expected)strictPendingCalls.set(obj.toolCallId,{name:obj.toolName,args:obj.args,expected});
 +			}
 +			if(obj.type==="tool_execution_end" && typeof obj.toolCallId==="string"){
 +				strictPendingCalls.delete(obj.toolCallId);
@@ -2393,7 +2599,7 @@ index da55458..0ebbbe3 100644
  		const delta = streamDeltaOf(obj, encodeFrames);
  		if (delta) outputWriter.writeDelta(delta);
  		else outputWriter.write(frameEncoder.encodeFrames(obj));
-@@ -2227,6 +2265,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2227,6 +2266,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	// other frame is held, in arrival order, for that loop.
  	let heldFrames: unknown[] | undefined = [];
  	const receiveFrame = (parsed: unknown): void => {
@@ -2405,7 +2611,7 @@ index da55458..0ebbbe3 100644
 +				strictPendingDialogs.delete(parsed.id);
 +				const shape=Object.keys(parsed).every(k=>["type","id","value","cancelled"].includes(k));
 +				const approve=shape&&"value" in parsed&&parsed.value===dialog.approve&&!("cancelled" in parsed&&parsed.cancelled===true)&&
-+					authorizeStrictFileCall(dialog.callId,call.name,call.args);
++					authorizeStrictFileCall(dialog.callId,call.name,call.args,call.expected);
 +				request.resolve(approve?{type:"extension_ui_response",id:parsed.id,value:dialog.approve}:{type:"extension_ui_response",id:parsed.id,cancelled:true});
 +				return;
 +			}
@@ -2422,7 +2628,7 @@ index da55458..0ebbbe3 100644
  		if (!heldFrames) {
  			inputDispatcher.dispatch(parsed);
  		} else if (isRpcExtensionUIResponse(parsed)) {
-@@ -2378,7 +2438,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2378,7 +2439,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
  	const emitAvailableCommandsUpdate = async () => {
@@ -2431,7 +2637,7 @@ index da55458..0ebbbe3 100644
  	};
  	session.subscribeCommandMetadataChanged(() => {
  		void emitAvailableCommandsUpdate();
-@@ -3256,6 +3316,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3256,6 +3317,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "get_available_models": {
@@ -2439,7 +2645,7 @@ index da55458..0ebbbe3 100644
  				await session.modelRegistry.awaitBackgroundRefresh();
  				const models = session.getAvailableModels();
  				return success(id, "get_available_models", { models });
-@@ -3701,6 +3762,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3701,6 +3763,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  
  	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
@@ -2463,7 +2669,7 @@ index da55458..0ebbbe3 100644
  		return withSessionChange(() => handleCommandImpl(command));
  	};
 diff --git a/packages/coding-agent/src/secrets/store.ts b/packages/coding-agent/src/secrets/store.ts
-index 10c627f..a0fca0b 100644
+index 10c627fe7c16dcff365954183692d81c16187a77..a0fca0b3734691ccd380126e08081d30156971b3 100644
 --- a/packages/coding-agent/src/secrets/store.ts
 +++ b/packages/coding-agent/src/secrets/store.ts
 @@ -1,4 +1,4 @@
@@ -2505,7 +2711,7 @@ index 10c627f..a0fca0b 100644
  				const cipher = await resolveCipher(db, options.cipher);
  				return new UserSecretStore(db, cipher);
 diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
-index 270c1f3..bc33440 100644
+index 270c1f3e76cc5f242c82787ce3517073bb9ef348..bc33440f420a303565b1fe89c4f6ade9e68ccfed 100644
 --- a/packages/coding-agent/src/session/agent-session.ts
 +++ b/packages/coding-agent/src/session/agent-session.ts
 @@ -1,3 +1,4 @@
@@ -2600,7 +2806,7 @@ index 270c1f3..bc33440 100644
  				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
  				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
 diff --git a/packages/coding-agent/src/session/agent-storage.ts b/packages/coding-agent/src/session/agent-storage.ts
-index 9574a76..b5fc902 100644
+index 9574a7666b9fb83c99d7e1c421e71bda164c7219..b5fc9024fcf601e9d17e1be2a2c303cde5a3166c 100644
 --- a/packages/coding-agent/src/session/agent-storage.ts
 +++ b/packages/coding-agent/src/session/agent-storage.ts
 @@ -24,6 +24,7 @@ import {
@@ -2663,7 +2869,7 @@ index 9574a76..b5fc902 100644
  		try {
  			await opening;
 diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
-index 5506f6b..2420274 100644
+index 5506f6ba28ae48cc035f42fead18ff76c164b174..2420274776d7b8b63baa352333c2574d56ce9018 100644
 --- a/packages/coding-agent/src/session/turn-recovery.ts
 +++ b/packages/coding-agent/src/session/turn-recovery.ts
 @@ -1,3 +1,4 @@
@@ -2692,7 +2898,7 @@ index 5506f6b..2420274 100644
  			this.#acceptTerminalEmptyStopForPrompt = false;
  			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
 diff --git a/packages/coding-agent/src/tools/read.ts b/packages/coding-agent/src/tools/read.ts
-index fd564ac..75fece2 100644
+index fd564ac2fc423b545400428be473c55e5176627c..75fece26425462a91ff23045f85fcab56168c14f 100644
 --- a/packages/coding-agent/src/tools/read.ts
 +++ b/packages/coding-agent/src/tools/read.ts
 @@ -1,3 +1,5 @@
@@ -2716,7 +2922,7 @@ index fd564ac..75fece2 100644
  			params as Record<string, unknown>,
  			params.path,
 diff --git a/packages/coding-agent/src/tools/write.ts b/packages/coding-agent/src/tools/write.ts
-index 5ddeda3..5ecc585 100644
+index 5ddeda31c20d705474fceed817de3354d668dec8..5ecc58519df2e6b1e3e37fabaaf92e7673aa9216 100644
 --- a/packages/coding-agent/src/tools/write.ts
 +++ b/packages/coding-agent/src/tools/write.ts
 @@ -1,3 +1,5 @@
@@ -2739,7 +2945,7 @@ index 5ddeda3..5ecc585 100644
  		// flush covers their files.
 diff --git a/packages/coding-agent/test/auth-required-encrypted-import.test.ts b/packages/coding-agent/test/auth-required-encrypted-import.test.ts
 new file mode 100644
-index 0000000..5762f60
+index 0000000000000000000000000000000000000000..5762f60cf6dbe8482cc0260b7bf3b73e68769cfc
 --- /dev/null
 +++ b/packages/coding-agent/test/auth-required-encrypted-import.test.ts
 @@ -0,0 +1,150 @@
@@ -2895,7 +3101,7 @@ index 0000000..5762f60
 +});
 diff --git a/packages/coding-agent/test/fixtures/studio-strict-rpc-child.test.ts b/packages/coding-agent/test/fixtures/studio-strict-rpc-child.test.ts
 new file mode 100644
-index 0000000..1ff518f
+index 0000000000000000000000000000000000000000..1ff518f21fbe15e35eb478e05ed24b9b02b4e3b4
 --- /dev/null
 +++ b/packages/coding-agent/test/fixtures/studio-strict-rpc-child.test.ts
 @@ -0,0 +1,35 @@
@@ -2936,7 +3142,7 @@ index 0000000..1ff518f
 +},120000);
 diff --git a/packages/coding-agent/test/studio-strict-loopback.test.ts b/packages/coding-agent/test/studio-strict-loopback.test.ts
 new file mode 100644
-index 0000000..6584fe9
+index 0000000000000000000000000000000000000000..6584fe9596de8e2dae997945080dd8b001dadbbc
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-loopback.test.ts
 @@ -0,0 +1,63 @@
@@ -3005,10 +3211,10 @@ index 0000000..6584fe9
 +},30000);
 diff --git a/packages/coding-agent/test/studio-strict-rpc.test.ts b/packages/coding-agent/test/studio-strict-rpc.test.ts
 new file mode 100644
-index 0000000..5216e58
+index 0000000000000000000000000000000000000000..f169abf7e51178b6c705f6f0ff76ef791a2737de
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-rpc.test.ts
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,398 @@
 +/** Actual native JSONL CLI stdio, loopback SSE and isolated synthetic profile.
 + * Windows uses one actual unique disposable Credential Manager entry; other
 + * test platforms use a synthetic reader. No global OS slot or account data.
@@ -3256,7 +3462,7 @@ index 0000000..5216e58
 +		try {if(slot&&owned){await Bun.secrets.delete(slot);expect(await Bun.secrets.get(slot)).toBe(null);}}
 +		finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 +	}
-+},120000);
++},180000);
 +
 +test("strict native RPC file tools use one-time approvals, deny shell/MCP and never expose stored key to tool env/history",async()=>{
 +	const root=fs.mkdtempSync(path.join(os.tmpdir(),"omp-strict-file-rpc-fixture-"));
@@ -3275,7 +3481,7 @@ index 0000000..5216e58
 +		const msgs=body.messages??[],last=msgs.at(-1),prompt=JSON.stringify(msgs);
 +		const names=(body.tools??[]).map((t:Frame)=>t.function?.name).sort();
 +		if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||
-+			prompt.includes(fake)||JSON.stringify(body.tools??[]).includes(fake)||names.join(",")!=="read,write"||!body.stream){
++			prompt.includes(fake)||prompt.includes("STRICT_WRITE_MENTION_IGNORED_SENTINEL")||JSON.stringify(body.tools??[]).includes(fake)||names.join(",")!=="read,write"||!body.stream){
 +			seen.push("rejected");return Response.json({error:{message:"Strict file fixture rejected request"}},{status:400});
 +		}
 +		let reply="Strict file fixture completed.",tool:string|undefined,args:Frame|undefined;
@@ -3291,6 +3497,9 @@ index 0000000..5216e58
 +			else if(text.includes("STRICT_BROAD")){tool="write";args={path:"broad.txt",content:"Never grant broad approval."};}
 +			else if(text.includes("STRICT_DENY")){tool="write";args={path:"denied.txt",content:"Never write."};}
 +			else if(text.includes("STRICT_LOSS")){tool="write";args={path:"lost.txt",content:"Never write after loss."};}
++			else if(text.includes("STRICT_POLICY_READ")){tool="read";args={path:"ignored.txt"};}
++			else if(text.includes("STRICT_POLICY_WRITE")){tool="write";args={path:"ignored.txt",content:"Refused ignored write."};}
++			else if(text.includes("STRICT_POLICY_STALE")){tool="write";args={path:"source.txt",content:"Refused stale write."};}
 +			else if(text.includes("STRICT_ESCAPE")){tool="read";args={path:"../agent/agent.db"};}
 +			if(tool)seen.push(tool);
 +		}
@@ -3356,6 +3565,14 @@ index 0000000..5216e58
 +		expect((await client!.promptFile("STRICT_DENY","write",{path:"denied.txt",content:"Never write."},false)).error).toBeUndefined();
 +		expect(fs.existsSync(path.join(project,"denied.txt"))).toBe(false);
 +		await client!.prompt("STRICT_ESCAPE");
++		await client!.prompt("STRICT_POLICY_READ");
++		await client!.prompt("STRICT_POLICY_WRITE");
++		expect(fs.readFileSync(path.join(project,"ignored.txt"),"utf8")).toBe("STRICT_WRITE_MENTION_IGNORED_SENTINEL");
++		await client!.promptFile("STRICT_POLICY_STALE","write",{path:"source.txt",content:"Refused stale write."},true,async()=>{
++			fs.writeFileSync(path.join(project,"source.txt"),"Concurrent external fixture edit.");
++		});
++		expect(fs.readFileSync(path.join(project,"source.txt"),"utf8")).toBe("Concurrent external fixture edit.");
++		expect(seen.includes("rejected")).toBe(false);
 +		expect(raw()).toEqual(before);
 +		await client!.stop();client=undefined;
 +		expect(fs.readFileSync(s.sessionFile,"utf8")).toContain("Approved read verified.");
@@ -3395,13 +3612,13 @@ index 0000000..5216e58
 +		try{if(slot&&owned){await Bun.secrets.delete(slot);expect(await Bun.secrets.get(slot)).toBe(null);}}
 +		finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 +	}
-+},120000);
++},180000);
 diff --git a/packages/coding-agent/test/studio-strict-runtime.test.ts b/packages/coding-agent/test/studio-strict-runtime.test.ts
 new file mode 100644
-index 0000000..a660c53
+index 0000000000000000000000000000000000000000..ef658bcd343d3c381c8ec440e6c35b56746dcc7c
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-runtime.test.ts
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,341 @@
 +/** Opt-in strict lifecycle fixture only: no real credentials or OS vault. */
 +import { Database } from "bun:sqlite";
 +import { afterEach, beforeEach, expect, test, vi } from "bun:test";
@@ -3412,7 +3629,7 @@ index 0000000..a660c53
 +import { bootstrapFreshEncryptedDatabase, importApiKeyRequireEncryption } from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
 +import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 +import { activateStrictProfile, assertStrictLaunchArgs, assertStrictStoredProvider, assertStrictProfileConfigSafe, strictModelMatches, strictStatusJson, strictRequestKey, strictRequestUrlAllowed, installStrictNetworkGuard, strictGuardedFetch, STRICT_ID_ENV, resetStrictProfileForTests } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { strictFileArgsAllowed, authorizeStrictFileCall, strictReadFile, strictWriteFile, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { strictFileArgsAllowed, authorizeStrictFileCall, prepareStrictFileCall, strictReadFile, strictWriteFile, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
 +import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 +import { UserSecretStore } from "../src/secrets/store";
 +import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -3448,6 +3665,7 @@ index 0000000..a660c53
 +	using db = new Database(file,{readonly:true});
 +	return db.query<{data:string,salt:string|null},[]>(`SELECT data,salt FROM ${table}`).all();
 +}
++const authorizeFixtureCall=(id:string,name:string,args:unknown)=>authorizeStrictFileCall(id,name,args,prepareStrictFileCall(name,args));
 +test("strict startup, import, ordinary auth open/unlock, update and named-secret lifecycle all encrypt",async () => {
 +	await prepare();
 +	await launch();
@@ -3537,25 +3755,47 @@ index 0000000..a660c53
 +	const read={path:"source.txt"};
 +	try {
 +		await expect(strictReadFile("no-approval",project,read)).rejects.toThrow("refused");
-+		expect(authorizeStrictFileCall("read-a","read",read)).toBe(true);
-+		expect((await strictReadFile("read-a",project,read)).text).toBe("Original.");
++		expect(authorizeFixtureCall("read-a","read",read)).toBe(true);
++		const first=await strictReadFile("read-a",project,read);
++		expect(first.text).toBe("Original.");
++		expect(first.sha256).toBe(new Bun.CryptoHasher("sha256").update("Original.").digest("hex"));
++		const bom="\uFEFFline one\r\nline two\r\n";
++		fs.writeFileSync(path.join(project,"bom.txt"),bom);
++		const bomRead={path:"bom.txt"};
++		expect(authorizeFixtureCall("bom-read","read",bomRead)).toBe(true);
++		const rawBom=await strictReadFile("bom-read",project,bomRead);
++		expect(rawBom.text).toBe(bom);
++		expect(rawBom.sha256).toBe(new Bun.CryptoHasher("sha256").update(Buffer.from(bom)).digest("hex"));
++		const invalidStyle={path:"bom.txt",content:"line one\n"};
++		expect(authorizeFixtureCall("bom-reject","write",invalidStyle)).toBe(true);
++		await expect(strictWriteFile("bom-reject",project,invalidStyle)).rejects.toThrow("refused");
++		expect(fs.readFileSync(path.join(project,"bom.txt")).equals(Buffer.from(bom))).toBe(true);
++		const updated={path:"bom.txt",content:"\uFEFFupdated\r\n"};
++		expect(authorizeFixtureCall("bom-write","write",updated)).toBe(true);
++		await strictWriteFile("bom-write",project,updated);
++		expect(fs.readFileSync(path.join(project,"bom.txt")).equals(Buffer.from(updated.content))).toBe(true);
++		const stale={path:"bom.txt",content:"\uFEFFstale\r\n"};
++		const prepared=prepareStrictFileCall("write",stale);
++		fs.writeFileSync(path.join(project,"bom.txt"),"\uFEFFexternal edit\r\n");
++		expect(authorizeStrictFileCall("stale","write",stale,prepared)).toBe(false);
++		await expect(strictWriteFile("stale",project,stale)).rejects.toThrow("refused");
 +		await expect(strictReadFile("read-a",project,read)).rejects.toThrow("refused");
-+		expect(authorizeStrictFileCall("mismatch","write",{path:"source.txt",content:"Approved."})).toBe(true);
++		expect(authorizeFixtureCall("mismatch","write",{path:"source.txt",content:"Approved."})).toBe(true);
 +		await expect(strictWriteFile("mismatch",project,{path:"source.txt",content:"Changed after approval."})).rejects.toThrow("refused");
 +		expect(fs.readFileSync(src,"utf8")).toBe("Original.");
-+		expect(authorizeStrictFileCall("write-a","write",{path:"source.txt",content:"Approved."})).toBe(true);
++		expect(authorizeFixtureCall("write-a","write",{path:"source.txt",content:"Approved."})).toBe(true);
 +		await strictWriteFile("write-a",project,{path:"source.txt",content:"Approved."});
 +		expect(fs.readFileSync(src,"utf8")).toBe("Approved.");
 +		for(const bad of ["../outside.txt","/etc/passwd","file://source.txt","a:1",".env",".git/config","CON","agent.db"])
 +			expect(strictFileArgsAllowed("read",{path:bad})).toBe(false);
-+		expect(authorizeStrictFileCall("secret","write",{path:"leak.txt",content:fake})).toBe(false);
++		expect(authorizeFixtureCall("secret","write",{path:"leak.txt",content:fake})).toBe(false);
 +		expect(fs.existsSync(path.join(project,"leak.txt"))).toBe(false);
 +		const hard=path.join(project,"hard.txt");fs.linkSync(other,hard);
-+		expect(authorizeStrictFileCall("hard","read",{path:"hard.txt"})).toBe(true);
++		expect(authorizeFixtureCall("hard","read",{path:"hard.txt"})).toBe(false);
 +		await expect(strictReadFile("hard",project,{path:"hard.txt"})).rejects.toThrow("refused");
 +		const outsideDir=path.join(root,"outside-dir");fs.mkdirSync(outsideDir);fs.writeFileSync(path.join(outsideDir,"ordinary.txt"),"outside.");
 +		fs.symlinkSync(outsideDir,path.join(project,"linked"),process.platform==="win32"?"junction":"dir");
-+		expect(authorizeStrictFileCall("linked","read",{path:"linked/ordinary.txt"})).toBe(true);
++		expect(authorizeFixtureCall("linked","read",{path:"linked/ordinary.txt"})).toBe(false);
 +		await expect(strictReadFile("linked",project,{path:"linked/ordinary.txt"})).rejects.toThrow("refused");
 +		expect(fs.readFileSync(other,"utf8")).toBe("Outside.");
 +	}finally{clearStrictFileApprovals();}
