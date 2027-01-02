@@ -16,7 +16,7 @@ mod strict_install_ui;
 mod updates;
 use super::*;
 use native::{
-    Auth, Inventory, McpEdit, McpRow, PluginKind, PluginRow, PluginScope, PluginState,
+    Auth, Inventory, McpEdit, McpMutation, McpRow, PluginKind, PluginRow, PluginScope, PluginState,
     ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow, Transport,
 };
 use std::sync::{
@@ -189,7 +189,7 @@ pub struct Panel {
     confirm_model: Option<(String, native::ConfigModel)>,
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
-    confirm_mcp: Option<(Scope, String)>,
+    confirm_mcp: Option<PendingMcpMutation>,
     mcp_test_pending: Option<PendingMcpTest>,
     active_mcp: Option<ActiveProbe>,
     mcp_history: mcp_trace::History,
@@ -326,6 +326,11 @@ struct PluginReport {
     agent: PathBuf,
     at: String,
     rows: Vec<PluginRow>,
+}
+struct PendingMcpMutation {
+    row: McpRow,
+    identity: mcp_trace::Identity,
+    mutation: McpMutation,
 }
 struct PendingMcpTest {
     row: McpRow,
@@ -591,6 +596,7 @@ impl Studio {
         self.settings_panel.provider_save_pending = None;
         self.settings_panel.probe_pending = None;
         self.settings_panel.probe_result = None;
+        self.settings_panel.confirm_mcp = None;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
         if !self.project.is_dir() && self.settings_panel.scope != Scope::User {
@@ -3065,11 +3071,10 @@ impl Studio {
         let inv = self.settings_panel.inventory.as_ref()?;
         if inv.project != self.project
             || inv.runtime != self.store.runtime
-            || !inv.mcps.iter().any(|r| {
-                r.scope == row.scope
-                    && r.name == row.name
-                    && r.diagnostic_stamp() == row.diagnostic_stamp()
-            })
+            || !inv
+                .mcps
+                .iter()
+                .any(|r| r.scope == row.scope && r.same_revision(row))
         {
             return None;
         }
@@ -3083,6 +3088,42 @@ impl Studio {
         ))
     }
 
+    fn review_mcp_mutation(&mut self, row: &McpRow, mutation: McpMutation) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待 MCP 操作完成"
+        );
+        ensure!(
+            row.scope == self.settings_panel.scope,
+            "范围已改变，请重新选择"
+        );
+        let identity = self.mcp_identity(row).context("服务配置已改变，请刷新")?;
+        self.settings_panel.mcp_test_pending = None;
+        self.settings_panel.confirm_mcp = Some(PendingMcpMutation {
+            row: row.clone(),
+            identity,
+            mutation,
+        });
+        Ok(())
+    }
+    fn confirm_mcp_mutation(&mut self) -> Result<()> {
+        let pending = self
+            .settings_panel
+            .confirm_mcp
+            .take()
+            .context("请先审核服务配置")?;
+        ensure!(
+            pending.row.scope == self.settings_panel.scope
+                && self.mcp_identity(&pending.row).as_ref() == Some(&pending.identity),
+            "服务配置或范围已改变，请刷新并重新审核"
+        );
+        self.settings_work(
+            "已保存原生 MCP 配置；未启动、停止或重连任何服务",
+            move |a, p| native::mutate_mcp(a, p, &pending.row, pending.mutation),
+        )
+    }
     fn start_mcp_test(&mut self) -> Result<()> {
         ensure!(
             !self.settings_panel.busy
@@ -3598,6 +3639,36 @@ impl Studio {
                 }))
             })
             .child(hint("单服务测试通过 OMP 官方 /mcp test 建立临时连接与工具列表，不执行任何 MCP 工具。仅确认后执行；其他会话的实时状态、OAuth 与原始日志由运行中的 OMP 管理。诊断需要 OMP 已配置可用默认模型；不会向该模型发消息。修改配置需重启相关会话。测试记录对应上次读取的定义和覆盖项；外部修改请刷新配置，不核验环境凭据或实时状态。"));
+        if let Some(pending) = state.confirm_mcp.as_ref().filter(|p| {
+            p.row.scope == state.scope && self.mcp_identity(&p.row).as_ref() == Some(&p.identity)
+        }) {
+            let row = &pending.row;
+            let effect = match pending.mutation {
+                McpMutation::Enable => {
+                    "将允许 OMP 在以后启动或重新发现 MCP 时连接此服务，可能执行外部程序或联系远端。仅信任的服务才可启用；全局定义启用时移除同名全局禁用项；本次不启动服务。"
+                }
+                McpMutation::Disable => {
+                    "仅修改原生启用配置；不会停止已运行的服务。全局定义关闭时移除同名全局启用项，可能影响项目定义。"
+                }
+                McpMutation::Delete => {
+                    "仅删除此范围内的定义及其附属配置，保留独立账号、其他定义及全局同名覆盖。不会停止正在运行的服务；其他来源仍可能提供同名服务。"
+                }
+            };
+            servers = servers.child(card()
+                .child(text(format!("确认{}：{} · {}", pending.mutation.label(), row.scope.label(), row.name)))
+                .child(hint(format!("{} · {} · {}", row.transport.value(),
+                    if row.enabled {"配置开启"} else {"配置关闭"}, row.hidden_fields_label())))
+                .when(!row.note.is_empty(), |d| d.child(hint(&row.note)))
+                .child(hint(effect))
+                .child(hint("参数和凭据值不会显示；请自行核对原生定义，未审核或不可信时取消。确认时会重新校验定义与全局覆盖。"))
+                .child(settings_row()
+                    .child(action(cx, "mcp-mutation-cancel", "取消", |s, _, _| {
+                        s.settings_panel.confirm_mcp = None; Ok(())
+                    }))
+                    .child(action(cx, "mcp-mutation-confirm", "确认修改配置", |s, _, _| {
+                        s.confirm_mcp_mutation()
+                    }))));
+        }
         if let Some(pending) = state.mcp_test_pending.as_ref().filter(|p| {
             p.row.scope == state.scope && self.mcp_identity(&p.row).as_ref() == Some(&p.identity)
         }) {
@@ -3637,10 +3708,10 @@ impl Studio {
                 let edit = m.clone();
                 let test = m.clone();
                 let n = m.name.clone();
-                let del = n.clone();
+                let toggle = m.clone();
+                let remove = m.clone();
                 let scope = m.scope;
                 let enabled = m.enabled;
-                let confirm = state.confirm_mcp.as_ref() == Some(&(scope, n.clone()));
                 let identity = self.mcp_identity(m);
                 let latest = identity
                     .as_ref()
@@ -3727,6 +3798,7 @@ impl Studio {
                                     );
                                     let identity =
                                         s.mcp_identity(&test).context("服务配置已改变，请刷新")?;
+                                    s.settings_panel.confirm_mcp = None;
                                     s.settings_panel.mcp_test_pending = Some(PendingMcpTest {
                                         row: test.clone(),
                                         identity,
@@ -3747,31 +3819,27 @@ impl Studio {
                         .child(action(
                             cx,
                             format!("mcp-toggle-{n}"),
-                            if enabled { "关闭" } else { "审核后启用" },
+                            if enabled {
+                                "审核后关闭"
+                            } else {
+                                "审核后启用"
+                            },
                             move |s, _, _| {
-                                let name = n.clone();
-                                s.settings_work("MCP 配置状态已保存", move |a, p| {
-                                    native::mcp_toggle(a, p, scope, &name, !enabled)
-                                })
+                                s.review_mcp_mutation(
+                                    &toggle,
+                                    if enabled {
+                                        McpMutation::Disable
+                                    } else {
+                                        McpMutation::Enable
+                                    },
+                                )
                             },
                         ))
                         .child(action(
                             cx,
                             format!("mcp-delete-{}", m.name),
-                            if confirm { "确认删除" } else { "删除" },
-                            move |s, _, _| {
-                                if s.settings_panel.confirm_mcp.as_ref()
-                                    != Some(&(scope, del.clone()))
-                                {
-                                    s.settings_panel.confirm_mcp = Some((scope, del.clone()));
-                                    return Ok(());
-                                }
-                                let name = del.clone();
-                                s.settings_panel.confirm_mcp = None;
-                                s.settings_work("已删除原生 MCP 配置", move |a, p| {
-                                    native::delete_mcp(a, p, scope, &name)
-                                })
-                            },
+                            "审核后删除",
+                            move |s, _, _| s.review_mcp_mutation(&remove, McpMutation::Delete),
                         )),
                 );
             }
@@ -4985,3 +5053,7 @@ mod provider_lifecycle_tests {
 #[cfg(test)]
 #[path = "provider_native_tests.rs"]
 mod provider_native_tests;
+
+#[cfg(test)]
+#[path = "mcp_review_native_tests.rs"]
+mod mcp_review_native_tests;

@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第十一版 0.1.9）
+## 当前验收总览（第十二版 0.1.10）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -353,13 +353,20 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [Linux CI 53264991253](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991253) job164952298964 成功：218 常规、0 失败、24 默认忽略，完整五项检查。另 [实际官方 Runtime 14/14](STOCK-NATIVE-FIXTURES.md) 确切 19.9.2 SHA，真实本地模型 RPC、审批、分支、Agent、Git、MCP、作用域插件和安装诊断；独立仅回环的网络与 PID namespace，完全隔离合成配置。
 - [0.1.9 正式预览发布](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e) 两份完整发布文件均实际流式读取且独立 SHA256 与官方清单一致：MSI 205549568 bytes，86fe1a2094e03a841c28aa92622bda3b8512bf7c06cedd8519609611d119e0ed；ZIP 209250800 bytes，ee2c4ebee3606a64774814db0b8b7736c921a8431379df1409b68cea23c34b41；清单 188 bytes，9a38224e7f0ea5822fd391a72320d4c94a38e6c1c8540629ab33b0e77f3a5d1f。
 
-### 0.1.10 开发证据（尚未发布）
+### 0.1.10 开发证据（发布前候选）
 
 - 专用配置选择器可在独立设置中明确浏览受保护的本地公开清单、查看身份后缀/参考日期、选择并审核精确项目和路由、通过既有系统凭据无需重新填写 API Key 打开独立严格会话。清单不读数据库内容、凭据或联网；手动输入保留。[独立真实 Windows 原生验收](STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)，2027-01-02 托管原生测试 53266359750：4 项 GUI 绑定、1 项安装门禁、1 项完整真实窗口交互全通过。这是下一版集成候选贡献，非 0.1.9 已发行功能。
 - 严格文件路径独立候选 [53266591296](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266591296)：Windows/Linux 53 项各自通过并实际验证忽略规则、过期审批拒绝、原始 UTF-8 BOM/CRLF 字节及 SHA-256；没有生产启用、发行或新运行时审核。继续精确编辑和安全恢复后再独立审核。
 
-- 合并候选 `b35c768e` [双平台五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625)：Windows 214 通过/22 忽略，Linux 225 通过/24 忽略，0 失败；Clippy 有警告。合并后 [真实 Windows 原生选择器会话重开](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 4+1 绑定/门禁与 1 项完整实测通过（167.65 秒）。源代码已合并候选，尚未发行 0.1.10。
+- 合并候选 `b35c768e` [双平台五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625)：Windows 214 通过/22 忽略，Linux 225 通过/24 忽略，0 失败；Clippy 有警告。合并后 [真实 Windows 原生选择器会话重开](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 4+1 绑定/门禁与 1 项完整实测通过（167.65 秒）。后续正式发行验收见下节。
 
 - 独立对话窗口 P0 输入增强：`@` 文件和文件夹搜索、键盘 Tab 补全、异步有界路径检索、过期 token/项目绑定防护，独立草稿和中文输入组合态保护，不自动发送。Windows 3 路径测试+原生 GPUI 1 项；Linux 4 路径测试+原生 GPUI 1 项通过，各自 `cargo check --all-targets --locked` 成功。真实测试、限制和操作：[POPOUT-REFERENCES.md](POPOUT-REFERENCES.md)，未进入 0.1.9 安装包。
 
 - P0 服务商生命周期：完整目标配置及全文件版本逐项审核、明确确认保存/删除、正在使用/未知模型/默认/定时任务/原生终端及账号依赖保护、异步本地写入互斥、保留不相关配置和凭据引用、历史与收藏。真实双平台合并候选 [53269445280](https://github.com/linzhelan/omp-studio-rust/actions/runs/53269445280) 全五项 Cargo 验收成功；Windows 217/0/23 忽略，Linux 228/0/25 忽略，Provider 及 Popout 各 1 项真实 GPUI handler 测试双平台通过。无真实模型或密钥，非跨程序事务锁。见 [PROVIDER-LIFECYCLE.md](PROVIDER-LIFECYCLE.md)。
+
+### 0.1.10 正式发布验收（617b0d47）
+
+- [Windows 正式 CI 53270412404](https://github.com/linzhelan/omp-studio-rust/actions/runs/53270412404) desktop 164969491186 与 publish-preview 164972810097 均成功；五项 Cargo 门禁通过，217 passed/0 failed/23 ignored，实际 Windows 原生快捷键/ConPTY/布局 1/8.95s、独立官方 Runtime 1/37.63s、插件 scope 1/5.06s。 [Linux CI 53270412399](https://github.com/linzhelan/omp-studio-rust/actions/runs/53270412399) job164969491167 五项门禁成功，228 passed/0 failed/25 ignored，14 项官方固定 Runtime 实测全部通过（loopback-only）。
+- Windows per-user MSI 实际安装/卸载和 ZIP payload，实际 0.1.9→0.1.10 MSI 替换而非并存安装、合成配置保留，升级版卸载后仍保留。单一 hosted 设备测试，不宣称物理多 DPI/实际用户 IME。
+- 非测试打包程序 Runtime / 账号绿色可选入口、明确点击后实际初始原生对话框；未点击下载、录入密钥或连接模型。 [实际设置截图](screenshots/windows-0110-production-strict-settings.png)、[初始对话框](screenshots/windows-0110-production-strict-entry.png)、[结果 JSON](screenshots/windows-0110-production-strict-result.json)。实际程序 SHA256 E0319F8451F4D9AA24A608D02CF16742E70A8E3132172813441AB9D840D36FA5，证据 artifact18455341077 ZIP588269 bytes SHA256 920e7206580d39227eaeb3fa99d95dc16016db5aa7e35560005e916915165d49；零代理请求、普通及专属凭据槽0、出站阻止、无专用下载或配置自动创建、合成项目未变、正常退出；绿色入口由截图实际确认，英语 OCR 不支持中文验证。完整真实配置选择/重开由此前独立原生 fixture 证明。
+- [0.1.10 正式预览与下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-617b0d47)：两份官方公开文件实际完整流式读取并独立校验，MSI205623296 bytes SHA25664fd2c43ac733f5449fe2d69b3c8c14bdeb98200cbcdb50acb9a93654a36a25e；ZIP209329819 bytes SHA256226898160753f5e58f243d33d22faf1087f9cde24097260b673824fc162f179c；SHA256SUMS188 bytes SHA25690c38505ce402f48960ba02cd85d25601efde11b623dd01b77c3534514476cec。严格 v3 编辑仍是独立实验，普通单文件重新应用和 MCP 新审核不在本次正式下载内。
