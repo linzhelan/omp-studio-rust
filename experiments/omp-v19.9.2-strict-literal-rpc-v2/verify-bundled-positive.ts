@@ -20,7 +20,7 @@ check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact perm
 const h=createHash("sha256");
 for await(const chunk of Bun.file(exe).stream())h.update(chunk);
 check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
-check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===26,"Unexpected pinned artifact build evidence");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===27,"Unexpected pinned artifact build evidence");
 const stock={service:"sh.omp.agent",name:"credential-key"};
 const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
 const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),id3=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");
@@ -176,7 +176,7 @@ async function run(args:string[],profile:string,marked:boolean,input="",wantCode
 	}finally{clearTimeout(timer);}
 }
 class Client {
-	child;frames:Record<string,any>[]=[];diag="";closed=false;parseError=false;leaked=false;private seq=0;reader:Promise<void>;errReader:Promise<void>;
+	child;frames:Record<string,any>[]=[];diag="";closed=false;parseError=false;leaked=false;private seq=0;private lastEditDialogId?:string;reader:Promise<void>;errReader:Promise<void>;
 	constructor(readonly mode:"readonly_text"|"approved_file_read_write"|"approved_file_read_write_literal_edit",readonly sid:string,readonly profile=agent,readonly profileId=id){
 		const fileTools=mode!=="readonly_text",editTools=mode==="approved_file_read_write_literal_edit";
 		const args=["--mode",fileTools?"rpc-ui":"rpc",...(fileTools?["--tools",editTools?"read,write,strict_edit":"read,write","--approval-mode","always-ask"]:["--no-ui"]),"--session-id",sid,"--no-tools","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"];
@@ -212,7 +212,7 @@ class Client {
 		check((await this.call("negotiate_protocol",{protocolVersion:2})).protocolVersion===2,"Protocol negotiation failed");
 		const state=await this.call("get_state");check(state.sessionId===this.sid&&state.model.provider==="studio"&&state.model.id==="test","Wrong session state");check(typeof state.sessionFile==="string","Missing sessionFile");console.log("Native session journal path state (booleans only): "+JSON.stringify({parentExists:fs.existsSync(path.dirname(state.sessionFile)),journalExists:fs.existsSync(state.sessionFile)}));return state;
 	}
-	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>,approvalResponse?:string|null,expectEditError?:boolean){
+	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>,approvalResponse?:string|null,expectEditError?:boolean,approvalExtra?:Record<string,unknown>){
 		const rid="bundle-"+(++this.seq);console.log("Synthetic fixture prompt: "+safe(message));this.send({type:"prompt",id:rid,message});
 		check((await this.wait(x=>x.type==="response"&&x.id===rid,"prompt ack")).success===true,"Prompt not admitted");
 		let approvedCallId:string|undefined;
@@ -225,21 +225,33 @@ class Client {
 			check(JSON.stringify(dialog.options)===JSON.stringify([approve,"Deny"]),"Broad approval offered");
 			approvedCallId=dialog.toolCallId;
 			if(tool==="strict_edit"){
+				check(JSON.stringify(dialog.options)===JSON.stringify(["Approve Once","Deny"])&&dialog.initialIndex===1,"Literal edit did not expose explicit once and default Deny");
+				this.lastEditDialogId=dialog.id;
 				const prefix="Approve one exact literal edit (JSON, full escaped text):\n";
 				check(typeof dialog.title==="string"&&dialog.title.startsWith(prefix)&&!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(dialog.title),"Exact edit review missing or unsafe");
 				const reviewed=JSON.parse(dialog.title.slice(prefix.length));
 				check(Object.keys(reviewed).length===Object.keys(args??{}).length&&Object.entries(args??{}).every(([k,v])=>reviewed[k]===v),"Exact edit review did not include entire immutable args");
 			}
 			if(beforeApprove)await beforeApprove();
-			this.send(approvalResponse===null?{type:"extension_ui_response",id:dialog.id,cancelled:true}:{type:"extension_ui_response",id:dialog.id,value:approvalResponse??approve});
+			this.send(approvalResponse===null?{type:"extension_ui_response",id:dialog.id,cancelled:true}:{type:"extension_ui_response",id:dialog.id,value:approvalResponse??approve,...approvalExtra});
 		}
 		const result=await this.wait(x=>x.type==="prompt_result"&&x.id===rid,"prompt result");
+		if(tool==="strict_edit"&&approvalResponse==="Approve"){
+			const rejected=await this.wait(x=>x.type==="response"&&x.id===this.lastEditDialogId&&x.command==="extension_ui_response","plain alias refused");
+			check(rejected.success===false&&rejected.error==="Strict literal edit requires Approve Once.","Plain edit approval alias was not explicitly rejected");
+		}
 		check(result.agentInvoked===true,"Model not invoked");if(!beforeApprove)check(result.status==="completed"&&!result.error,"Prompt did not complete");
 		if(expectEditError!==undefined){
 			const ended=this.frames.find(f=>f.type==="tool_execution_end"&&f.toolCallId===approvedCallId);
 			check(!!ended&&(ended.isError===true)===expectEditError,"Exact edit result status did not match");
 		}
 		return result;
+	}
+	async replayLastEditApproval(){
+		const id=this.lastEditDialogId;check(typeof id==="string","Missing prior edit dialog ID");
+		this.send({type:"extension_ui_response",id,value:"Approve Once"});
+		const response=await this.wait(x=>x.type==="response"&&x.id===id&&x.command==="extension_ui_response","one-time edit replay refused");
+		check(response.success===false&&response.error==="No matching strict file approval","Completed one-time edit approval replay not refused");
 	}
 	async promptFailure(message:string){
  const rid="bundle-negative-"+(++this.seq);
@@ -447,10 +459,13 @@ try{
 	editFixtures.set("PHASE16_CASE_SUCCESS",good);
 	await client.prompt("PHASE16_CASE_SUCCESS","strict_edit",good,undefined,undefined,false);
 	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged))&&(await client.call("get_last_assistant_text")).text.includes("Bundled exact edit before and after SHA verified."),"Exact native edit or result SHA not observed");
+	const beforeReplay=reqs.length;
+	await client.replayLastEditApproval();
+	check(reqs.length===beforeReplay&&fs.readFileSync(exactPath).equals(Buffer.from(editChanged)),"Completed edit approval replay initiated work or changed bytes");
 	const base={path:"exact.txt",expected_sha256:digestText(editChanged),old_text:"updated literal\r\n",new_text:"next literal\r\n"};
-	const refused=async(label:string,args:Record<string,unknown>,before?:()=>Promise<void>,response?:string|null)=>{
+	const refused=async(label:string,args:Record<string,unknown>,before?:()=>Promise<void>,response?:string|null,extra?:Record<string,unknown>)=>{
 		editFixtures.set(label,args);const at=reqs.length;
-		await client!.prompt(label,"strict_edit",args,before,response,true);
+		await client!.prompt(label,"strict_edit",args,before,response,true,extra);
 		check(JSON.stringify(reqs.slice(at))===JSON.stringify(["strict_edit","result"]),"Exact edit refused fixture did not exercise tool/result");
 	};
 	await refused("PHASE16_CASE_BADSHA",{...base,expected_sha256:digestText(editOriginal)});
@@ -458,6 +473,8 @@ try{
 	await refused("PHASE16_CASE_OVERLAP",{...base,path:"overlap.txt",expected_sha256:digestText("aaa\r\n"),old_text:"aa",new_text:"b"});
 	await refused("PHASE16_CASE_STYLE",{...base,new_text:"next literal\n"});
 	await refused("PHASE16_CASE_DENY",base,undefined,"Deny");
+	await refused("PHASE17_CASE_PLAIN_ALIAS",base,undefined,"Approve");
+	await refused("PHASE17_CASE_EXTRA_FIELD",base,undefined,"Approve Once",{cancelled:false});
 	await refused("PHASE16_CASE_BROAD",base,undefined,"Always Approve");
 	await refused("PHASE16_CASE_CANCEL",base,undefined,null);
 	check(fs.readFileSync(exactPath).equals(Buffer.from(editChanged))&&fs.readFileSync(path.join(project,"overlap.txt"),"utf8")==="aaa\r\n","Rejected edit changed file");
@@ -482,8 +499,9 @@ try{
 	check(reqs.length===phase16LossCount,"Exact edit HTTP after vault loss");
 	await client.call("abort");await client.stop();client=undefined;
 	const phase16End=reqs.length;
-	check(JSON.stringify(reqs.slice(phase16Start,phase16End))===JSON.stringify(["read","result",...Array.from({length:12},()=>["strict_edit","result"]).flat(),"strict_edit"]),"Unexpected exact edit POST sequence");
+	check(JSON.stringify(reqs.slice(phase16Start,phase16End))===JSON.stringify(["read","result",...Array.from({length:14},()=>["strict_edit","result"]).flat(),"strict_edit"]),"Unexpected exact edit POST sequence");
 	check(await Bun.secrets.get(slot)===master&&await Bun.secrets.get(slot2)===master2&&await Bun.secrets.get(stock)===null,"Edit vault impacted unrelated slot");
+	console.log("Phase17 native explicit once proof: strict_edit exact Approve Once/Deny, initial Deny, plain Approve alias and extra field refused, completed dialog replay denied, v2 read/write sequence unchanged.");
 	console.log("Phase16 native exact edit proof: separate v3 attestation, full immutable review, exact BOM/CRLF bytes and before/after SHA, stale/absent/overlap/style/deny/broad/cancel/ignored/hardlink/missing/vault-loss refused.");
 	client=new Client("approved_file_read_write",session);const resumed=await client.connect();check(resumed.sessionFile===s.sessionFile&&JSON.stringify(await client.call("get_messages")).includes("BUNDLED_WRITE"),"Session history not restored");
 	let lossRequestCount=-1;

@@ -2609,7 +2609,7 @@ index 60675d6acc89b60691a4d6d48b0dac41a5cdb663..7550bceabe4d8b77a9e0569084867c9d
  		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
  
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea48517415e2a 100644
+index da55458624d538e0eebc8530a57383484345809e..c215bf1658a5515b052c3146a01e8db16cbd39e2 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -15,6 +15,8 @@ import * as fs from "node:fs";
@@ -2633,7 +2633,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  	const modelPicker = new RpcModelPicker(session);
  	const {
  		setToolUIContext,
-@@ -1812,11 +1819,45 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1812,11 +1819,52 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			supportedProtocolVersions: [1, 2],
  			maxFrameBytes: MAX_RPC_FRAME_BYTES,
  			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
@@ -2644,7 +2644,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  	);
  	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
 +	const strictPendingCalls = new Map<string,{name:string;args:unknown;expected:NonNullable<ReturnType<typeof prepareStrictFileCall>>}>();
-+	const strictPendingDialogs = new Map<string,{callId:string;approve:string}>();
++	const strictPendingDialogs = new Map<string,{callId:string;hostApprove:string;upstreamApprove:string}>();
  	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 +		if(studioFileTools && isRecord(obj)){
 +			if(obj.type==="tool_execution_start" && typeof obj.toolCallId==="string" && typeof obj.toolName==="string" ){
@@ -2662,12 +2662,19 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
 +				const toolCallId=typeof request.toolCallId==="string"?request.toolCallId:"";
 +				const validCall=strictPendingCalls.get(toolCallId);
 +				const choices=Array.isArray(request.options)?request.options:[];
-+				const approve=choices.includes("Approve Once")?"Approve Once":choices.includes("Approve")?"Approve":"";
-+				const editReview=validCall?.name==="strict_edit"?strictLiteralEditReview(validCall.args):undefined;
-+				if((validCall?.name!=="strict_edit"||editReview!==undefined)&&request.approval===true && request.method==="select" && typeof request.id==="string" && validCall && approve && choices.includes("Deny")){
-+					strictPendingDialogs.set(request.id,{callId:toolCallId,approve});
++				// Upstream approvalOnceLabel returns "Approve" when no remember-grants
++				// exist, and "Approve Once" otherwise. approvalAnswerForChoice maps
++				// that original label to exactly one call. Never forward a broad grant.
++				const upstreamApprove=choices.includes("Approve Once")?"Approve Once":choices.includes("Approve")?"Approve":"";
++				const exactEdit=validCall?.name==="strict_edit";
++				const editReview=exactEdit?strictLiteralEditReview(validCall.args):undefined;
++				// The separately attested literal-edit wire always uses the explicit
++				// one-time label; preserve v2/read/write's existing host contract.
++				const hostApprove=exactEdit?"Approve Once":upstreamApprove;
++				if((!exactEdit||(editReview!==undefined&&new Set(choices).size===choices.length))&&request.approval===true && request.method==="select" && typeof request.id==="string" && validCall && upstreamApprove && choices.includes("Deny")){
++					strictPendingDialogs.set(request.id,{callId:toolCallId,hostApprove,upstreamApprove});
 +					// Never advertise persistent/session/folder grants.
-+					obj={...request,...(editReview!==undefined?{title:editReview}:{}),options:[approve,"Deny"],optionDetails:undefined,initialIndex:1,
++					obj={...request,...(editReview!==undefined?{title:editReview}:{}),options:[hostApprove,"Deny"],optionDetails:undefined,initialIndex:1,
 +						selectionMarker:undefined,checkedIndices:undefined,markableCount:undefined};
 +				}else{
 +					// Unrecognized, non-file, or broad prompt is never
@@ -2680,7 +2687,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  		const delta = streamDeltaOf(obj, encodeFrames);
  		if (delta) outputWriter.writeDelta(delta);
  		else outputWriter.write(frameEncoder.encodeFrames(obj));
-@@ -2227,6 +2268,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2227,6 +2275,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	// other frame is held, in arrival order, for that loop.
  	let heldFrames: unknown[] | undefined = [];
  	const receiveFrame = (parsed: unknown): void => {
@@ -2690,10 +2697,17 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
 +			const call=dialog&&strictPendingCalls.get(dialog.callId);
 +			if(dialog&&request&&call){
 +				strictPendingDialogs.delete(parsed.id);
-+				const shape=Object.keys(parsed).every(k=>["type","id","value","cancelled"].includes(k));
-+				const approve=shape&&"value" in parsed&&parsed.value===dialog.approve&&!("cancelled" in parsed&&parsed.cancelled===true)&&
++				const keys=Object.keys(parsed);
++				const shape=keys.every(k=>["type","id","value","cancelled"].includes(k));
++				const exactEdit=call.name==="strict_edit";
++				// Host-only wire choice is exact. In particular, never accept the
++				// upstream plain alias or any extra field for literal-edit approval.
++				const editApproveShape=!exactEdit||(keys.length===3&&!("cancelled" in parsed));
++				const approve=shape&&editApproveShape&&"value" in parsed&&parsed.value===dialog.hostApprove&&!("cancelled" in parsed&&parsed.cancelled===true)&&
 +					authorizeStrictFileCall(dialog.callId,call.name,call.args,call.expected);
-+				request.resolve(approve?{type:"extension_ui_response",id:parsed.id,value:dialog.approve}:{type:"extension_ui_response",id:parsed.id,cancelled:true});
++				request.resolve(approve?{type:"extension_ui_response",id:parsed.id,value:dialog.upstreamApprove}:{type:"extension_ui_response",id:parsed.id,cancelled:true});
++				if(exactEdit&&"value" in parsed&&parsed.value==="Approve")
++					output(error(parsed.id,"extension_ui_response","Strict literal edit requires Approve Once."));
 +				return;
 +			}
 +			output(error(parsed.id,"extension_ui_response","No matching strict file approval"));
@@ -2709,7 +2723,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  		if (!heldFrames) {
  			inputDispatcher.dispatch(parsed);
  		} else if (isRpcExtensionUIResponse(parsed)) {
-@@ -2378,7 +2441,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2378,7 +2455,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
  	const emitAvailableCommandsUpdate = async () => {
@@ -2718,7 +2732,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  	};
  	session.subscribeCommandMetadataChanged(() => {
  		void emitAvailableCommandsUpdate();
-@@ -3256,6 +3319,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3256,6 +3333,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "get_available_models": {
@@ -2726,7 +2740,7 @@ index da55458624d538e0eebc8530a57383484345809e..bd9b30d5419b44f0b577854b7d9ea485
  				await session.modelRegistry.awaitBackgroundRefresh();
  				const models = session.getAvailableModels();
  				return success(id, "get_available_models", { models });
-@@ -3701,6 +3765,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3701,6 +3779,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	};
  
  	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
@@ -3796,10 +3810,10 @@ index 0000000000000000000000000000000000000000..081ad00a6f08e4662fc156e9538b3557
 +},180000);
 diff --git a/packages/coding-agent/test/studio-strict-runtime.test.ts b/packages/coding-agent/test/studio-strict-runtime.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..95b44fd78ae5ec53e78f6580a66dcad4a3121bc3
+index 0000000000000000000000000000000000000000..6cde1a1e19310889f223bb92c765a25f1f489416
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-runtime.test.ts
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,433 @@
 +/** Opt-in strict lifecycle fixture only: no real credentials or OS vault. */
 +import { Database } from "bun:sqlite";
 +import { afterEach, beforeEach, expect, test, vi } from "bun:test";
@@ -3817,6 +3831,7 @@ index 0000000000000000000000000000000000000000..95b44fd78ae5ec53e78f6580a66dcad4
 +import type { Model,Api } from "@oh-my-pi/pi-ai/types";
 +import { AgentStorage } from "../src/session/agent-storage";
 +import { sanitizeText } from "@oh-my-pi/pi-utils";
++import { approvalOnceLabel, approvalChoiceLabels, approvalAnswerForChoice } from "../src/tools/approval";
 +const cipher = new vault.CredentialCipher(Buffer.alloc(32,91));
 +const id = "a".repeat(64), fake = "strict-runtime-synthetic-api", named = "strict-runtime-synthetic-secret";
 +let root: string, agent: string, file: string;
@@ -4001,6 +4016,13 @@ index 0000000000000000000000000000000000000000..95b44fd78ae5ec53e78f6580a66dcad4
 +});
 +
 +test("separate strict literal edit: exact immutable SHA, review, unique occurrence, style and stale guards",async()=>{
++	// The upstream plain internal choice is one-call-only without remember-grants.
++	// The v3 RPC adapter canonicalizes the host label without inventing a broad answer.
++	expect(approvalOnceLabel({})).toBe("Approve");
++	expect(approvalChoiceLabels({})).toEqual(["Approve","Deny"]);
++	expect(approvalAnswerForChoice({},"Approve")).toBe("once");
++	expect(approvalAnswerForChoice({},"Approve Once")).toBe("deny");
++
 +	await prepare();await launch();await importApiKeyRequireEncryption(file,"fake-a",fake);
 +	const project=path.join(root,"project");fs.mkdirSync(project);
 +	assertStrictStoredProvider(agent,file,"fake-a",undefined,undefined,project,true);

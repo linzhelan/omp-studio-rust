@@ -1,7 +1,7 @@
-name: Experimental Phase16 exact strict literal edit (no release)
+name: Experimental Phase17 explicit one-time literal edit (no release)
 on:
   push:
-    branches: [phase16-strict-literal-edit]
+    branches: [phase17-strict-edit-explicit-once]
     paths:
       - 'experiments/omp-v19.9.2-strict-literal-rpc-v2/**'
       - '.github/workflows/experimental-strict-literal-rpc-v2.yml'
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   cross-build:
-    if: github.ref == 'refs/heads/phase16-strict-literal-edit'
+    if: github.ref == 'refs/heads/phase17-strict-edit-explicit-once'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -37,7 +37,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo 'bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -68,14 +68,14 @@ jobs:
       - name: Retain unsigned experimental binary only as ephemeral CI artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: experimental-phase16-strict-edit-omp-windows-x64-no-release
+          name: experimental-phase17-strict-edit-once-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
   windows-native:
-    if: github.ref == 'refs/heads/phase16-strict-literal-edit'
+    if: github.ref == 'refs/heads/phase17-strict-edit-explicit-once'
     needs: cross-build
     runs-on: windows-2025
     timeout-minutes: 30
@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-phase16-strict-edit-omp-windows-x64-no-release
+          name: experimental-phase17-strict-edit-once-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle
       - name: Run actual bundled PE with test-process vault guard, synthetic stdin, isolated home
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
           git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C $upstream checkout --detach FETCH_HEAD
           if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
-          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne 'bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12') { throw 'Wrong patch' }
+          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne 'bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde') { throw 'Wrong patch' }
           git -C $upstream apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C $upstream apply "$exp/strict-literal-rpc-v2.patch"
           if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }
@@ -188,7 +188,7 @@ jobs:
           'PASS: native Windows unique disposable slot, dedicated marked DB strict ordinary writes and missing/malformed vault refusal, verified cleanup.' >> $env:GITHUB_STEP_SUMMARY
 
   windows-positive:
-    if: github.ref == 'refs/heads/phase16-strict-literal-edit'
+    if: github.ref == 'refs/heads/phase17-strict-edit-explicit-once'
     needs: [cross-build, windows-native]
     runs-on: windows-2025
     timeout-minutes: 20
@@ -198,7 +198,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-phase16-strict-edit-omp-windows-x64-no-release
+          name: experimental-phase17-strict-edit-once-omp-windows-x64-no-release
           path: ${{ runner.temp }}/omp-vault-bundle
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
@@ -212,7 +212,7 @@ jobs:
           bun --no-env-file "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-literal-rpc-v2/verify-bundled-positive.ts" "$env:RUNNER_TEMP/omp-vault-bundle/omp-windows-x64.exe" "$env:RUNNER_TEMP/omp-vault-bundle/windows-bundle-evidence.json"
 
   linux-build:
-    if: github.ref == 'refs/heads/phase16-strict-literal-edit'
+    if: github.ref == 'refs/heads/phase17-strict-edit-explicit-once'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -234,7 +234,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo 'bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -265,7 +265,7 @@ jobs:
         run: |
           set -euo pipefail
           upstream="$RUNNER_TEMP/omp-linux-upstream"
-          isolated="$(mktemp -d "$RUNNER_TEMP/omp-phase16-source.XXXXXXXX")"
+          isolated="$(mktemp -d "$RUNNER_TEMP/omp-phase17-source.XXXXXXXX")"
           trap 'rm -rf -- "$isolated"' EXIT
           mkdir -m 700 -p "$isolated"/{home,config,data,cache,tmp,agent,natives}
           export HOME="$isolated/home" XDG_CONFIG_HOME="$isolated/config" XDG_DATA_HOME="$isolated/data" XDG_CACHE_HOME="$isolated/cache" TMPDIR="$isolated/tmp" PI_CODING_AGENT_DIR="$isolated/agent" PI_NATIVES_DIR="$isolated/natives" NODE_ENV=test BUN_ENV=test CI=1
@@ -276,14 +276,14 @@ jobs:
       - name: Retain unsigned experimental Linux binary and fingerprint only
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: experimental-phase16-strict-edit-omp-linux-x64-no-release
+          name: experimental-phase17-strict-edit-once-omp-linux-x64-no-release
           path: ${{ runner.temp }}/omp-linux-bundle/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
   linux-positive:
-    if: github.ref == 'refs/heads/phase16-strict-literal-edit'
+    if: github.ref == 'refs/heads/phase17-strict-edit-explicit-once'
     needs: linux-build
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -293,7 +293,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: experimental-phase16-strict-edit-omp-linux-x64-no-release
+          name: experimental-phase17-strict-edit-once-omp-linux-x64-no-release
           path: ${{ runner.temp }}/omp-linux-bundle
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:

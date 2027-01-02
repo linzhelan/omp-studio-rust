@@ -48,7 +48,8 @@ for (const marker of [
   "Strict project path refused.",
   "studio-strict-utf8-read-v1",
   "studio-strict-literal-edit-v1",
+  "Strict literal edit requires Approve Once.",
 ]) {
   if (exe.indexOf(Buffer.from(marker), raw) < raw) throw new Error("patched strict-import code marker missing");
 }
-console.log(JSON.stringify({ architecture: "PE32+ x86-64", upstreamSha:"7b1cdd452dae9650787ed1a42058ea1ee646d643", patchSha256:"bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12", bunVersion:"1.5.0", lockSha256:"abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf", compilerTemplateSha256:"19c7f6a954e07af88d7bd7dbdbef6fc8f77a361a2dbd0d11d96f45cb45d0734e", target:"win32-x64", workflowCommit:process.env.GITHUB_SHA??null, workflowRun:process.env.GITHUB_RUN_ID??null, sections, payload: ".bun", exeBytes: exe.length, exeSha256: sha256(exe), nativeSha256: sha256(native), embeddedNativeFrameSha256: sha256(frame), embeddedNativeFrameBytes: frame.length, patchMarkers: 26 }, null, 2));
+console.log(JSON.stringify({ architecture: "PE32+ x86-64", upstreamSha:"7b1cdd452dae9650787ed1a42058ea1ee646d643", patchSha256:"bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde", bunVersion:"1.5.0", lockSha256:"abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf", compilerTemplateSha256:"19c7f6a954e07af88d7bd7dbdbef6fc8f77a361a2dbd0d11d96f45cb45d0734e", target:"win32-x64", workflowCommit:process.env.GITHUB_SHA??null, workflowRun:process.env.GITHUB_RUN_ID??null, sections, payload: ".bun", exeBytes: exe.length, exeSha256: sha256(exe), nativeSha256: sha256(native), embeddedNativeFrameSha256: sha256(frame), embeddedNativeFrameBytes: frame.length, patchMarkers: 27 }, null, 2));
