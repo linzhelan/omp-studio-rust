@@ -1,6 +1,6 @@
 //! GPUI native context menu anchored to each visible file row.
 use super::*;
-use crate::file_actions::{self, Target};
+use crate::file_actions::{self, ExternalEditor, PreparedEditor, Target};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
 #[derive(Clone, Copy)]
@@ -90,6 +90,13 @@ fn dirty(s: &Studio, target: &Target, cx: &App) -> bool {
         .any(|p| p == target.path() || p == &lexical)
 }
 impl Studio {
+    pub(crate) fn editor_project_roots(&self) -> Vec<PathBuf> {
+        let mut projects = self.store.projects.clone();
+        if !self.project.as_os_str().is_empty() && !projects.contains(&self.project) {
+            projects.push(self.project.clone());
+        }
+        projects
+    }
     pub(super) fn row_file_menu<E>(
         &self,
         row: E,
@@ -144,7 +151,9 @@ impl Studio {
                     };
                 let can_draft = selection.current_session(s).is_some();
                 let unsaved = !target.directory() && dirty(s, &target, cx);
+                let chosen_editor = s.store.external_editor.clone();
                 let item = |label: &str, action: Action, disabled: bool| {
+                    let expected_editor = chosen_editor.clone();
                     let selection = selection.clone();
                     let target = target.clone();
                     let weak = weak.clone();
@@ -152,7 +161,14 @@ impl Studio {
                         .disabled(disabled)
                         .on_click(move |_, w, app| {
                             let _ = weak.update(app, |s, cx| {
-                                let result = s.run_file_menu(&selection, &target, action, w, cx);
+                                let result = s.run_file_menu(
+                                    &selection,
+                                    &target,
+                                    action,
+                                    &expected_editor,
+                                    w,
+                                    cx,
+                                );
                                 s.report(result);
                                 cx.notify();
                             });
@@ -174,13 +190,24 @@ impl Studio {
                     .separator();
                 if !directory {
                     menu = menu.item(item(
-                        if file_actions::editor_available() {
+                        if chosen_editor.is_some() {
+                            if file_actions::trusted_editor_available() {
+                                "在已选外部 IDE 中打开"
+                            } else {
+                                "已选外部 IDE（此平台不可用）"
+                            }
+                        } else if file_actions::editor_available() {
                             "使用系统文本编辑动作打开"
                         } else {
                             "外部文本编辑动作（此平台未验证）"
                         },
                         Action::Edit,
-                        unsaved || !file_actions::editor_available(),
+                        unsaved
+                            || if chosen_editor.is_some() {
+                                !file_actions::trusted_editor_available()
+                            } else {
+                                !file_actions::editor_available()
+                            },
                     ));
                 }
                 menu = menu.item(item(
@@ -201,7 +228,7 @@ impl Studio {
                 if unsaved {
                     menu = menu.label("文件有未保存的 Studio 草稿，先保存或放弃");
                 }
-                if !directory && file_actions::editor_available() {
+                if !directory && (chosen_editor.is_some() || file_actions::editor_available()) {
                     menu = menu.label("外部编辑仅支持验证通过的普通文本；不执行文件");
                 }
                 menu
@@ -213,6 +240,7 @@ impl Studio {
         selection: &Selection,
         target: &Target,
         action: Action,
+        expected_editor: &Option<ExternalEditor>,
         w: &mut Window,
         cx: &mut C,
     ) -> Result<()> {
@@ -245,14 +273,57 @@ impl Studio {
                     !self.project_io_busy(&self.project),
                     "等待当前项目后台操作完成"
                 );
-                let target = target.clone();
-                self.job(
-                    move || Ok(file_actions::launch_editor(&target)),
-                    |s, result| match result {
-                        Ok(()) => s.info("系统已接受文本编辑请求"),
-                        Err(e) => s.report(Err(e)),
-                    },
+                ensure!(
+                    &self.store.external_editor == expected_editor,
+                    "当前外部编辑器设置已改变，请重新打开菜单"
                 );
+                let target = target.clone();
+                if let Some(editor) = expected_editor.clone() {
+                    ensure!(
+                        file_actions::trusted_editor_available(),
+                        "此平台未提供自选 IDE 安全启动"
+                    );
+                    let selection = selection.clone();
+                    let projects = self.editor_project_roots();
+                    let expected = editor.clone();
+                    let task_target = target.clone();
+                    let task_projects = projects.clone();
+                    let task = cx.background_executor().spawn(async move {
+                        PreparedEditor::prepare(editor, &task_target, &task_projects)
+                    });
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let prepared = task.await;
+                        let _ = weak.update_in(cx, |s, _, cx| {
+                            let result = (|| {
+                                ensure!(
+                                    selection.visible(s, cx)
+                                        && s.store.external_editor.as_ref() == Some(&expected)
+                                        && s.editor_project_roots() == projects,
+                                    "文件行、工作区或外部编辑器设置已改变，请重新选择"
+                                );
+                                ensure!(
+                                    !dirty(s, &target, cx) && !s.project_io_busy(&s.project),
+                                    "项目有未保存草稿或正在后台操作，请先处理"
+                                );
+                                target.validate(&s.project)?;
+                                prepared?.launch(&target, &projects)?;
+                                s.info("已请求选定的外部 IDE 打开文件");
+                                Ok(())
+                            })();
+                            s.report(result);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.job(
+                        move || Ok(file_actions::launch_editor(&target)),
+                        |s, result| match result {
+                            Ok(()) => s.info("系统已接受文本编辑请求"),
+                            Err(e) => s.report(Err(e)),
+                        },
+                    );
+                }
             }
             Action::Reference | Action::Attach => {
                 let i = selection

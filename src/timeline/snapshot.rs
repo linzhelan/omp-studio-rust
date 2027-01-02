@@ -2,6 +2,7 @@
 // workflow (MIT, see ../../LICENSE). Implemented independently for a bounded,
 // local Git worktree or conservatively verified ordinary folder; no Git index or branch changes are made.
 mod plain;
+pub(crate) mod storage;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{

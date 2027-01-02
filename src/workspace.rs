@@ -8,7 +8,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 #[cfg(not(windows))]
 use std::io::Write;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -26,6 +26,23 @@ pub struct FileList {
     pub paths: Vec<PathBuf>,
     pub directories: HashSet<PathBuf>,
     pub truncated: bool,
+    // One-level scans set this when ordering cannot be established for the
+    // complete eligible range. Search results do not use this flag.
+    pub scan_incomplete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectoryCursor {
+    is_file: bool, // Directories sort before files.
+    path: PathBuf,
+}
+impl DirectoryCursor {
+    pub(crate) fn new(path: PathBuf, directory: bool) -> Self {
+        Self {
+            is_file: !directory,
+            path,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -67,15 +84,53 @@ fn inside_directory(root: &Path, relative: &Path) -> Result<(PathBuf, PathBuf)> 
     Ok((root, target))
 }
 
-/// 仅加载当前目录一层；进入子目录后再读取内容，不预遍历整棵树。
-pub fn directory(root: &Path, relative: &Path) -> Result<FileList> {
+/// Scan one real directory only. Keep at most FILE_LIMIT + one transient key,
+/// in a heap ordered by the same (directory first, native path) key on every
+/// scan. Filesystem iteration order is not a stable pagination cursor.
+/// A scan that reaches the budget or has walk errors is explicitly incomplete;
+/// its bounded partial result must not be used to advance to another page.
+pub(crate) fn directory_page(
+    root: &Path,
+    relative: &Path,
+    after: Option<&DirectoryCursor>,
+) -> Result<FileList> {
+    directory_page_with_budget(root, relative, after, SCAN_LIMIT)
+}
+
+fn directory_page_with_budget(
+    root: &Path,
+    relative: &Path,
+    after: Option<&DirectoryCursor>,
+    scan_budget: usize,
+) -> Result<FileList> {
     let (root, target) = inside_directory(root, relative)?;
+    ensure!(
+        after.is_none_or(|key| key.path.parent() == Some(relative)
+            && key
+                .path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))),
+        "分页游标不在所选目录中"
+    );
     let mut result = FileList::default();
-    for entry in walk(&target, Some(1)).filter_map(Result::ok) {
+    let mut page = BinaryHeap::with_capacity(FILE_LIMIT);
+    for (n, entry) in walk(&target, Some(1)).enumerate() {
+        if n >= scan_budget {
+            result.scan_incomplete = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            result.scan_incomplete = true;
+            continue;
+        };
+        if entry.error().is_some() {
+            result.scan_incomplete = true;
+        }
         if entry.depth() == 0 {
             continue;
         }
         let Some(kind) = entry.file_type() else {
+            result.scan_incomplete = true;
             continue;
         };
         if !kind.is_dir() && !kind.is_file() {
@@ -84,23 +139,40 @@ pub fn directory(root: &Path, relative: &Path) -> Result<FileList> {
         let Ok(path) = entry.path().strip_prefix(&root) else {
             continue;
         };
-        if result.paths.len() >= FILE_LIMIT {
+        if path.parent() != Some(relative) {
+            continue;
+        }
+        let key = DirectoryCursor::new(path.to_owned(), kind.is_dir());
+        if after.is_some_and(|cursor| &key <= cursor) {
+            continue;
+        }
+        if page.len() < FILE_LIMIT {
+            page.push(key);
+        } else {
             result.truncated = true;
-            break;
+            if page.peek().is_some_and(|max| &key < max) {
+                *page.peek_mut().expect("nonempty bounded page") = key;
+            }
         }
-        if kind.is_dir() {
-            result.directories.insert(path.to_owned());
-        }
-        result.paths.push(path.to_owned());
     }
-    result.paths.sort_by(|a, b| {
-        result
-            .directories
-            .contains(b)
-            .cmp(&result.directories.contains(a))
-            .then_with(|| a.cmp(b))
-    });
+    // Recheck the real canonical directory path before accepting the scan.
+    // A disappeared or redirected directory is not a page.
+    ensure!(
+        inside_directory(&root, relative)?.1 == target,
+        "目录读取期间发生变化，请刷新"
+    );
+    for key in page.into_sorted_vec() {
+        if !key.is_file {
+            result.directories.insert(key.path.clone());
+        }
+        result.paths.push(key.path);
+    }
     Ok(result)
+}
+
+#[cfg(test)]
+pub(crate) fn directory(root: &Path, relative: &Path) -> Result<FileList> {
+    directory_page(root, relative, None)
 }
 
 /// 文件名搜索遍历完整的忽略规则树，而不是当前视图或前 500 个文件。
@@ -1416,6 +1488,51 @@ mod tests {
         assert_eq!(path, PathBuf::from("src/new.rs"));
         assert!(create_entry(p, Path::new("src"), "new.rs", false).is_err());
     }
+    #[test]
+    fn wide_directory_stable_pages_include_later_empty_dirs_and_files() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for n in (0..510).rev() {
+            fs::create_dir(root.join(format!("d{n:04}"))).unwrap();
+        }
+        for name in ["a.txt", "z.txt", "skipme"] {
+            fs::write(root.join(name), "fixture").unwrap();
+        }
+        fs::write(root.join(".ignore"), "skipme\n").unwrap();
+        fs::create_dir(root.join("node_modules")).unwrap();
+        fs::write(root.join("d0000/deeper.txt"), "fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("d0000"), root.join("link")).unwrap();
+
+        let first = directory_page(root, Path::new(""), None).unwrap();
+        assert_eq!(first.paths.len(), FILE_LIMIT);
+        assert!(first.truncated && !first.scan_incomplete);
+        assert_eq!(first.paths.first(), Some(&PathBuf::from("d0000")));
+        assert_eq!(first.paths.last(), Some(&PathBuf::from("d0499")));
+        assert!(first.paths.iter().all(|p| first.directories.contains(p)));
+        assert!(first == directory_page(root, Path::new(""), None).unwrap());
+
+        let last = first.paths.last().unwrap().clone();
+        let after = DirectoryCursor::new(last, true);
+        let second = directory_page(root, Path::new(""), Some(&after)).unwrap();
+        assert!(!second.truncated && !second.scan_incomplete);
+        assert_eq!(second.directories.len(), 10);
+        assert_eq!(second.paths.first(), Some(&PathBuf::from("d0500")));
+        assert_eq!(second.paths.last(), Some(&PathBuf::from("z.txt")));
+        assert!(second.paths.contains(&PathBuf::from("a.txt")));
+        assert!(second.paths.iter().all(|p| !first.paths.contains(p)));
+        for excluded in ["skipme", "node_modules", "link", "d0000/deeper.txt"] {
+            assert!(!second.paths.contains(&PathBuf::from(excluded)));
+        }
+        assert!(directory_page(root, Path::new("d0000"), Some(&after)).is_err());
+        let unsafe_cursor = DirectoryCursor::new(PathBuf::from("../outside"), true);
+        assert!(directory_page(root, Path::new(""), Some(&unsafe_cursor)).is_err());
+
+        let incomplete = directory_page_with_budget(root, Path::new(""), None, 12).unwrap();
+        assert!(incomplete.scan_incomplete);
+        assert!(incomplete.paths.len() < 12);
+    }
+
     #[test]
     fn search_is_not_limited_to_first_five_hundred_files() {
         let d = tempfile::tempdir().unwrap();

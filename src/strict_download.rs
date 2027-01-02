@@ -3,7 +3,9 @@
 //! ordinary Runtime fallback, or implicit installation. The separate settings
 //! confirmation may consume the verified artifact; Drop cleans only owned paths.
 #![allow(dead_code)] // settings integration follows reviewed Runtime promotion.
-use crate::rpc::strict_runtime::{self as strict, Manager, RuntimeInstallOutcome, RuntimeRelease};
+use crate::rpc::strict_runtime::{
+    self as strict, Manager, RuntimeInstallOutcome, RuntimeMode, RuntimeRelease,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,6 +32,7 @@ const BUF: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Spec {
+    mode: RuntimeMode,
     tag: String,
     name: String,
     source: String,
@@ -40,6 +43,7 @@ struct Spec {
 impl Spec {
     fn from_release(release: RuntimeRelease) -> Result<Self> {
         let spec = Self {
+            mode: release.mode(),
             tag: release.tag().into(),
             name: release.file_name().into(),
             source: release.source_commit().into(),
@@ -87,7 +91,7 @@ impl Spec {
         Ok(url)
     }
     fn still_reviewed(&self) -> Result<()> {
-        let current = strict::reviewed_runtime_release()
+        let current = strict::reviewed_runtime_release_for(self.mode)
             .ok_or_else(|| anyhow!("此平台尚无审核的专用 Runtime"))?;
         ensure!(
             *self == Self::from_release(current)?,
@@ -399,9 +403,47 @@ impl Drop for Staging {
 
 /// Ownership stays in settings state until its separate confirmation or
 /// cancellation. No public raw filesystem path or execution capability.
+// The only alternate authority is a disposable Windows test-only fixture.
+// A verified download carries its authority until separate install consent;
+// no production gate, alternate URL or arbitrary path can be substituted.
+enum DownloadAuthority {
+    Production,
+    #[cfg(all(test, windows))]
+    HostedV3(std::sync::Arc<strict::WindowsGuiFixture>),
+}
+impl DownloadAuthority {
+    fn revalidate(&self, spec: &Spec, home: &Path) -> Result<()> {
+        match self {
+            Self::Production => spec.still_reviewed(),
+            #[cfg(all(test, windows))]
+            Self::HostedV3(fixture) => {
+                let release = strict_result(fixture.authorize_direct_download())?;
+                ensure!(
+                    *spec == Spec::from_release(release)?
+                        && strict_result(strict::canonical_download_home(home))?
+                            == fixture.studio(),
+                    "fixture download identity changed"
+                );
+                Ok(())
+            }
+        }
+    }
+    fn install(&self, stage: &Staging, spec: &Spec) -> Result<RuntimeInstallOutcome> {
+        match self {
+            Self::Production => strict_result(Manager::install_verified_for(
+                &stage.home,
+                &stage.path,
+                spec.mode,
+            )),
+            #[cfg(all(test, windows))]
+            Self::HostedV3(fixture) => strict_result(fixture.install_downloaded(&stage.path)),
+        }
+    }
+}
 pub(crate) struct VerifiedDownload {
     spec: Spec,
     stage: Staging,
+    authority: DownloadAuthority,
 }
 impl VerifiedDownload {
     pub(crate) fn size(&self) -> u64 {
@@ -421,12 +463,9 @@ impl VerifiedDownload {
     /// delegates to the existing no-execution/no-overwrite strict manager.
     /// Consumes/cleans staging even on failure; no automatic install/retry.
     pub(crate) fn install_after_confirmation(mut self) -> Result<RuntimeInstallOutcome> {
-        self.spec.still_reviewed()?;
+        self.authority.revalidate(&self.spec, &self.stage.home)?;
         self.stage.verify_ready(&self.spec)?;
-        strict_result(Manager::install_verified(
-            &self.stage.home,
-            &self.stage.path,
-        ))
+        self.authority.install(&self.stage, &self.spec)
     }
 }
 
@@ -641,8 +680,39 @@ pub(crate) fn download(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<VerifiedDownload> {
+    download_authorized(
+        studio_home,
+        release,
+        DownloadAuthority::Production,
+        cancel,
+        progress,
+    )
+}
+#[cfg(all(test, windows))]
+pub(crate) fn download_v3_fixture(
+    fixture: std::sync::Arc<strict::WindowsGuiFixture>,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<VerifiedDownload> {
+    let release = strict_result(fixture.authorize_direct_download())?;
+    let home = fixture.studio().to_path_buf();
+    download_authorized(
+        &home,
+        release,
+        DownloadAuthority::HostedV3(fixture),
+        cancel,
+        progress,
+    )
+}
+fn download_authorized(
+    studio_home: &Path,
+    release: RuntimeRelease,
+    authority: DownloadAuthority,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<VerifiedDownload> {
     let spec = Spec::from_release(release)?;
-    spec.still_reviewed()?;
+    authority.revalidate(&spec, studio_home)?;
     cancelled(cancel)?;
     let exact = spec.exact_url()?;
     let mut stage = Staging::new(studio_home)?;
@@ -653,8 +723,12 @@ pub(crate) fn download(
     })?;
     stage.finish(&spec, cancel, started)?;
     bounded(cancel, started)?;
-    spec.still_reviewed()?;
-    Ok(VerifiedDownload { spec, stage })
+    authority.revalidate(&spec, &stage.home)?;
+    Ok(VerifiedDownload {
+        spec,
+        stage,
+        authority,
+    })
 }
 
 #[cfg(test)]
@@ -664,6 +738,7 @@ mod tests {
     fn spec(bytes: &[u8]) -> Spec {
         let tag = "experimental-omp-fixture";
         Spec {
+            mode: RuntimeMode::ReadWrite,
             tag: tag.into(),
             name: "omp-windows-x64.exe".into(),
             source: "a".repeat(40),
@@ -682,6 +757,17 @@ mod tests {
             start,
             reader: Box::new(Cursor::new(bytes.to_vec())),
         }
+    }
+    #[test]
+    fn strict_download_exact_public_v3_still_denies_production_before_staging() {
+        let (_temp, home) = fresh_home();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        let release = strict::exact_v3_release_for_unit_test();
+        assert_eq!(release.mode(), RuntimeMode::ExactEditV3);
+        assert!(download(&home, release, &cancel, &progress).is_err());
+        assert_eq!(progress.load(Ordering::Acquire), 0);
+        assert_eq!(fs::read_dir(home).unwrap().count(), 0);
     }
     #[test]
     fn strict_download_exact_pin_and_redirect_fence() {

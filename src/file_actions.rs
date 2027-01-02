@@ -1,9 +1,11 @@
 //! Project-scoped file action identity and checked reads. No GUI or external
 //! launch during validation; launch is explicitly requested by the user.
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     time::SystemTime,
 };
@@ -397,6 +399,410 @@ fn text_name(path: &Path) -> bool {
             | "patch"
     )
 }
+/// Explicit user-selected native editor. Only the canonical executable path
+/// and its verified digest are persisted; this is not a command template.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ExternalEditor {
+    pub path: PathBuf,
+    digest: [u8; 32],
+}
+
+const EDITOR_BINARY_LIMIT: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn trusted_editor_available() -> bool {
+    cfg!(any(windows, target_os = "linux"))
+}
+
+fn editor_below(path: &Path, root: &Path) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    // Canonical Windows paths may still differ in spelling. Compare complete
+    // components, not string prefixes (which would match sibling directories).
+    #[cfg(windows)]
+    {
+        let mut components = path.components();
+        root.components().all(|part| {
+            components.next().is_some_and(|current| {
+                part.as_os_str().to_string_lossy().to_lowercase()
+                    == current.as_os_str().to_string_lossy().to_lowercase()
+            })
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn editor_path_checked(path: &Path, projects: &[PathBuf]) -> Result<PathBuf> {
+    ensure!(
+        trusted_editor_available(),
+        "当前平台尚无经过身份校验的自选编辑器启动方式"
+    );
+    ensure!(
+        path.is_absolute()
+            && path
+                .components()
+                .all(|c| !matches!(c, Component::ParentDir)),
+        "必须选择编辑器的完整可执行文件路径"
+    );
+    let canonical = path.canonicalize().context("编辑器不存在")?;
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        ensure!(
+            matches!(canonical.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))),
+            "请选择本机磁盘中的编辑器"
+        );
+    }
+    // Reject aliases including original ancestors before trusting the
+    // canonical path. A user chooses the actual installed executable.
+    for current in path.ancestors().chain(canonical.ancestors()) {
+        let meta = fs::symlink_metadata(current)?;
+        ensure!(!reparse(&meta), "编辑器路径含链接或重解析点");
+    }
+    ensure!(
+        path.canonicalize()? == canonical && canonical.is_file(),
+        "编辑器路径已变化或不是普通文件"
+    );
+    for project in projects {
+        if project.as_os_str().is_empty() {
+            continue;
+        }
+        match project.canonicalize() {
+            Ok(root) => ensure!(
+                !editor_below(&canonical, &root),
+                "编辑器必须位于所有已打开项目之外"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(!editor_below(path, project), "不能选择项目中的编辑器");
+            }
+            Err(e) => return Err(e).context("无法确认项目与外部编辑器隔离"),
+        }
+    }
+    let name = canonical
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ensure!(
+        !matches!(
+            name.as_str(),
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "bash"
+                | "sh"
+                | "dash"
+                | "zsh"
+                | "fish"
+                | "wscript"
+                | "cscript"
+                | "rundll32"
+                | "mshta"
+                | "regsvr32"
+                | "python"
+                | "python3"
+                | "node"
+                | "bun"
+                | "perl"
+                | "ruby"
+                | "php"
+                | "osascript"
+                | "env"
+                | "xargs"
+                | "sudo"
+                | "busybox"
+                | "wsl"
+        ),
+        "请选择可信任的编辑器应用程序，而非命令解释器或通用执行器"
+    );
+    Ok(canonical)
+}
+
+fn open_editor_binary(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // Keep this verified handle open through CreateProcess. Refuse
+        // concurrent writes, deletion and replacement of the binary.
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let file = opts.open(path).context("无法安全打开选定的编辑器")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && !reparse(&meta) && (64..=EDITOR_BINARY_LIMIT).contains(&meta.len()),
+        "编辑器不是普通原生可执行文件或超过检查限制"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let bits = meta.permissions().mode();
+        ensure!(
+            bits & 0o111 != 0 && bits & 0o6022 == 0 && meta.nlink() == 1,
+            "编辑器必须可执行、单一硬链接且不可由其他用户写入，不允许提权程序"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        ensure!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) }
+                != 0
+                && unsafe { info.assume_init() }.nNumberOfLinks == 1,
+            "无法确认编辑器只有单一硬链接"
+        );
+    }
+    Ok(file)
+}
+
+fn native_editor_format(file: &mut File, path: &Path) -> Result<()> {
+    let mut head = [0_u8; 64];
+    file.read_exact(&mut head)?;
+    #[cfg(windows)]
+    {
+        ensure!(
+            path.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+                && &head[..2] == b"MZ",
+            "Windows 需要原生 EXE；不支持 BAT、CMD、快捷方式或脚本"
+        );
+        let pe = u32::from_le_bytes(head[60..64].try_into().unwrap()) as u64;
+        ensure!(
+            pe >= 64 && pe <= file.metadata()?.len().saturating_sub(24),
+            "无效 PE 文件"
+        );
+        file.seek(SeekFrom::Start(pe))?;
+        let mut coff = [0_u8; 24];
+        file.read_exact(&mut coff)?;
+        let machine = u16::from_le_bytes(coff[4..6].try_into().unwrap());
+        let flags = u16::from_le_bytes(coff[22..24].try_into().unwrap());
+        ensure!(
+            &coff[..4] == b"PE\0\0"
+                && matches!(machine, 0x14c | 0x8664 | 0xaa64)
+                && flags & 2 != 0
+                && flags & 0x2000 == 0,
+            "不是 Windows 原生应用程序"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = path;
+        let kind = if head[5] == 1 {
+            u16::from_le_bytes([head[16], head[17]])
+        } else {
+            u16::from_be_bytes([head[16], head[17]])
+        };
+        ensure!(
+            &head[..4] == b"\x7fELF"
+                && matches!(head[4], 1 | 2)
+                && matches!(head[5], 1 | 2)
+                && head[6] == 1
+                && matches!(kind, 2 | 3),
+            "Linux 需要原生 ELF 应用程序；不支持脚本"
+        );
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = path;
+        anyhow::bail!("当前平台不支持可信外部编辑器");
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn verify_editor_binary(path: &Path, projects: &[PathBuf]) -> Result<(File, Stamp, [u8; 32])> {
+    ensure!(
+        editor_path_checked(path, projects)? == path,
+        "编辑器安装路径已改变，请重新选择"
+    );
+    let mut file = open_editor_binary(path)?;
+    let before = stamp(&file, &file.metadata()?)?;
+    native_editor_format(&mut file, path)?;
+    let mut hasher = Sha256::new();
+    let mut read = 0;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        ensure!(read <= EDITOR_BINARY_LIMIT, "编辑器检查超出大小限制");
+        hasher.update(&buffer[..n]);
+    }
+    ensure!(
+        read == before.len
+            && stamp(&file, &file.metadata()?)? == before
+            && editor_path_checked(path, projects)? == path,
+        "编辑器检查期间发生改变，请重新选择"
+    );
+    // Reopen the current name to detect a replacement during hashing.
+    let current = open_editor_binary(path)?;
+    ensure!(
+        stamp(&current, &current.metadata()?)? == before,
+        "编辑器已被替换"
+    );
+    Ok((file, before, hasher.finalize().into()))
+}
+
+impl ExternalEditor {
+    pub(crate) fn select(path: &Path, projects: &[PathBuf]) -> Result<Self> {
+        let path = editor_path_checked(path, projects)?;
+        let (_, _, digest) = verify_editor_binary(&path, projects)?;
+        Ok(Self { path, digest })
+    }
+    pub(crate) fn fingerprint(&self) -> String {
+        self.digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Prepared on a worker, then launched only after rechecking the current
+/// selected row, project, dirty editor state and saved preference on the UI thread.
+pub(crate) struct PreparedEditor {
+    editor: ExternalEditor,
+    file: File,
+    id: Stamp,
+}
+
+#[cfg(windows)]
+fn lock_editor_parents(path: &Path) -> Result<Vec<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Do not allow a verified executable name to be redirected by renaming a
+    // parent directory between the final identity check and CreateProcess.
+    let mut parents = Vec::new();
+    for parent in path.ancestors().skip(1) {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(parent)
+            .context("无法锁定编辑器上级目录")?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_dir() && !reparse(&meta), "编辑器上级目录已改变");
+        parents.push(file);
+    }
+    Ok(parents)
+}
+
+impl PreparedEditor {
+    pub(crate) fn prepare(
+        editor: ExternalEditor,
+        target: &Target,
+        projects: &[PathBuf],
+    ) -> Result<Self> {
+        target.eligible_editor()?;
+        ensure!(
+            !editor_below(&editor.path, &target.root),
+            "编辑器不能位于当前项目内部"
+        );
+        let (file, id, digest) = verify_editor_binary(&editor.path, projects)?;
+        ensure!(
+            digest == editor.digest,
+            "外部编辑器版本或内容已改变，请在设置中重新选择并信任"
+        );
+        Ok(Self { editor, file, id })
+    }
+    fn command(&self, target: &Target, projects: &[PathBuf]) -> Result<std::process::Command> {
+        ensure!(
+            editor_path_checked(&self.editor.path, projects)? == self.editor.path
+                && !editor_below(&self.editor.path, &target.root),
+            "编辑器路径已改变"
+        );
+        ensure!(
+            stamp(&self.file, &self.file.metadata()?)? == self.id,
+            "编辑器已改变"
+        );
+        let current = open_editor_binary(&self.editor.path)?;
+        ensure!(
+            stamp(&current, &current.metadata()?)? == self.id,
+            "编辑器已被替换"
+        );
+        drop(target.opened()?);
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            use std::os::{fd::AsRawFd, unix::process::CommandExt};
+            // Execute the already-opened verified ELF, not a resolved name.
+            let mut command =
+                std::process::Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+            command.arg0(&self.editor.path);
+            command
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut command = std::process::Command::new(&self.editor.path);
+        // Never pass project-supplied command strings, argument templates,
+        // current working directories or inherited model credentials.
+        command
+            .arg(target.system_path())
+            .current_dir(self.editor.path.parent().context("编辑器目录不存在")?)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_clear();
+        for key in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "SystemRoot",
+            "WINDIR",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        Ok(command)
+    }
+    pub(crate) fn launch(self, target: &Target, projects: &[PathBuf]) -> Result<()> {
+        #[cfg(windows)]
+        let _parents = lock_editor_parents(&self.editor.path)?;
+        let mut child = self
+            .command(target, projects)?
+            .spawn()
+            .context("无法启动选定的外部编辑器")?;
+        // Do not wait for the editor on GPUI; reap the launched child.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+}
+
 pub(crate) fn editor_available() -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
@@ -496,6 +902,96 @@ mod tests {
         let t = Target::capture(&root, Path::new("file.txt"), false).unwrap();
         assert!(t.validate(&root.join("outside")).is_err());
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_native_editor_accepts_exact_file_arg_but_rejects_changed_trust() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let install = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let projects = vec![root.clone()];
+        let executable = install
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("synthetic editor");
+        fs::copy("/usr/bin/true", &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let configured = ExternalEditor::select(&executable, &projects).unwrap();
+        let roundtrip: ExternalEditor =
+            serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(roundtrip, configured);
+        assert_eq!(configured.fingerprint().len(), 64);
+        let relative = Path::new("你好 - space ; file.rs");
+        fs::write(root.join(relative), "fn main() {}").unwrap();
+        let target = Target::capture(&root, relative, false).unwrap();
+        let prepared = PreparedEditor::prepare(configured.clone(), &target, &projects).unwrap();
+        let mut command = prepared.command(&target, &projects).unwrap();
+        let target_path = target.system_path();
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![target_path.as_os_str()]
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            Some(configured.path.parent().unwrap())
+        );
+        assert!(command.status().unwrap().success()); // Harmless isolated native ELF.
+        let replacement = install.path().join("replacement");
+        fs::copy("/usr/bin/false", &replacement).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replacement, &executable).unwrap();
+        assert!(prepared.command(&target, &projects).is_err());
+        assert!(PreparedEditor::prepare(configured, &target, &projects).is_err());
+        let in_project = root.join("editor");
+        fs::copy("/usr/bin/true", &in_project).unwrap();
+        assert!(ExternalEditor::select(&in_project, &projects).is_err());
+        let script = install.path().join("editor-script");
+        fs::write(&script, "#!/bin/sh\nexit 0\n".repeat(10)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ExternalEditor::select(&script, &projects).is_err());
+        let link = install.path().join("editor-link");
+        symlink(&executable, &link).unwrap();
+        assert!(ExternalEditor::select(&link, &projects).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        let ancestor = outside.path().join("linked-install");
+        symlink(install.path(), &ancestor).unwrap();
+        assert!(ExternalEditor::select(&ancestor.join("synthetic editor"), &projects).is_err());
+        let hardlink = install.path().join("editor-hardlink");
+        fs::hard_link(&executable, &hardlink).unwrap();
+        assert!(ExternalEditor::select(&executable, &projects).is_err());
+        fs::remove_file(hardlink).unwrap();
+
+        let configured = ExternalEditor::select(&executable, &projects).unwrap();
+        let prepared = PreparedEditor::prepare(configured, &target, &projects).unwrap();
+        fs::write(root.join(relative), "changed").unwrap();
+        assert!(prepared.command(&target, &projects).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_editor_format_rejects_script_and_non_application_pe() {
+        let install = tempfile::tempdir().unwrap();
+        let base = install.path().canonicalize().unwrap();
+        let path = base.join("fixture.exe");
+        // Minimal synthetic PE signature and COFF fields. Never executed.
+        let mut bytes = vec![0u8; 88];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let chosen = ExternalEditor::select(&path, &[]).unwrap();
+        assert_eq!(chosen.fingerprint().len(), 64);
+        bytes[86..88].copy_from_slice(&0x2002u16.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(ExternalEditor::select(&path, &[]).is_err());
+        let script = base.join("fixture.cmd");
+        fs::write(&script, &bytes).unwrap();
+        assert!(ExternalEditor::select(&script, &[]).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_leaf_ancestor_and_executable_text_are_refused() {

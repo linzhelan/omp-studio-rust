@@ -9,6 +9,7 @@ use super::*;
 use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
 pub(super) use navigation::{verified_document, verify_editor};
 pub use snapshot::Snapshot;
+pub(crate) use snapshot::storage as snapshot_storage;
 use snapshot::{Change, Current, ReviewData, RevisionDirection, State};
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};

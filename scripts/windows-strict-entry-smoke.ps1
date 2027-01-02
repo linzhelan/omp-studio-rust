@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDir,
     [ValidateSet('Disabled','Enabled')][string]$ExpectedGate='Disabled',
     [string]$TemplateDir=(Join-Path $PSScriptRoot 'windows-strict-entry-fixtures'),
-    [switch]$DiscoveryOnly
+    [switch]$DiscoveryOnly,
+    [switch]$V3Review
 )
 $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'){throw 'Disposable GitHub-hosted Windows runner required'}
@@ -344,7 +345,7 @@ function Assert-NoTransientState{
         foreach($event in @(Get-Event -SourceIdentifier $row.id -ErrorAction SilentlyContinue)){
             if($row.kind -eq 'Error'){throw 'Owned directory observation failed'}
             $name=$event.SourceEventArgs.Name
-            if($row.scope -eq 'studio' -and ($name -in @('strict-managed-v1','strict-managed-v2','updates') -or $name -like '.strict-download-*')){throw 'Observed transient managed/download creation'}
+            if($row.scope -eq 'studio' -and ($name -in @('strict-managed-v1','strict-managed-v2','strict-managed-v3','updates') -or $name -like '.strict-download-*')){throw 'Observed transient managed/download creation'}
             if($row.scope -eq 'agent' -and ($name -like 'agent.db*' -or $name -eq 'sessions')){throw 'Observed transient native database/session creation'}
             if($row.scope -eq 'project' -and $name -eq '.omp'){throw 'Observed transient project OMP configuration creation'}
         }
@@ -354,7 +355,7 @@ function Assert-NoTransientState{
 function Assert-NoManagedState{
     Assert-NoTransientState
     if([StrictEntryNative]::ScopedVaultCount("sh.omp.studio.strict/profile-v2:*") -ne 0 -or [StrictEntryNative]::ScopedVaultCount("sh.omp.agent/credential-key*") -ne 0){throw 'Unexpected scoped OMP vault target; no value was read or deleted'}
-    foreach($n in @('strict-managed-v1','strict-managed-v2','updates')){
+    foreach($n in @('strict-managed-v1','strict-managed-v2','strict-managed-v3','updates')){
         if(Test-Path -LiteralPath (Join-Path $studio $n)){throw "Unexpected managed/download directory: $n"}
     }
     if(@(Get-ChildItem -LiteralPath $studio -Force|Where-Object{$_.Name -like '.strict-download-*'}).Count){throw 'Unexpected private download stage'}
@@ -407,13 +408,13 @@ try{
     $found=$null
     for($i=0;$i -le 14;$i++){
         if($i -eq 0){$frame=$top}else{Scroll-Owned $main $process.Id $mainTitle (-240);$frame=Capture-Owned $main $process.Id $mainTitle ('runtime-scroll-'+$i.ToString('00'))}
-        $text=if($ocr.available -and $ocr.language -like "zh*"){Get-Ocr $frame}else{@{available=$false;language="none";lines=@()}}
+        $text=if($ocr.available){Get-Ocr $frame}else{@{available=$false;language="none";lines=@()}}
         $disabledWarning=Find-Template $frame 'gate-disabled.png' 240 $w
         if($ExpectedGate -eq 'Enabled' -and ($disabledWarning -or (Find-Text $text '尚未启用图形化密钥录入与严格会话' 240 $w))){throw 'Disabled gate still visibly present in enabled expectation'}
         if($ExpectedGate -eq 'Disabled' -and $disabledWarning -and -not $gateObserved){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
         if(-not $gateObserved){
             $label=if($ExpectedGate -eq 'Disabled'){'尚未启用图形化密钥录入与严格会话'}else{'GUI 门禁已获准'}
-            if(Find-Text $text $label 240 $w){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
+            if((Find-Text $text $label 240 $w) -or ($ExpectedGate -eq 'Enabled' -and (Find-Text $text 'Strict GUI Ready' 240 $w))){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
         }
         $found=Find-Text $text '检查或安装专用运行时' 240 $w
         if(-not $found){$found=Find-Template $frame 'strict-entry.png' 240 $w}
@@ -421,7 +422,22 @@ try{
     }
     Assert-NoManagedState
     if(-not $found){throw 'Strict entry label not verified; screenshots only, no blind click'}
-    if($ExpectedGate -eq 'Disabled' -and -not $gateObserved){throw 'Disabled gate notice not verified; screenshots only, no click'}
+    if(-not $gateObserved){throw 'Expected gate notice not uniquely verified; screenshots only, no click'}
+    $v2Observed=$null -ne $found; $v3Observed=$false
+    if($V3Review){
+        $v3=$null
+        for($i=0;$i -le 8;$i++){
+            if($i -gt 0){Scroll-Owned $main $process.Id $mainTitle (-180)}
+            $frame=Capture-Owned $main $process.Id $mainTitle ('v3-settings-scroll-'+$i.ToString('00'))
+            $text=if($ocr.available){Get-Ocr $frame}else{@{available=$false;language='none';lines=@()}}
+            $v3=Find-Text $text 'Strict V3 Install' 240 $w
+            if(-not $v3){$v3=Find-Template $frame 'v3-entry.png' 240 $w}
+            if($v3){$v3Observed=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'v3-entry-settings.png');break}
+        }
+        if(-not $DiscoveryOnly -and -not $v3Observed){throw 'Distinct v3 label not uniquely verified; no blind click'}
+        $found=$v3
+        Assert-NoManagedState
+    }
     if(-not $DiscoveryOnly){
         Click-Image $main $process.Id $mainTitle $found
         $dialog=Wait-Window $process $dialogTitle 18;Focus-Owned $dialog $process.Id $dialogTitle;Start-Sleep -Milliseconds 500
@@ -442,7 +458,7 @@ try{
     Start-Sleep -Milliseconds 300
     Assert-NoManagedState
     if($probe.Count -ne 0){throw 'Observed unexpected proxy attempt'}
-    $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
+    $result=@{entry_opened=$entryObserved;v2_choice_observed=$v2Observed;v3_choice_observed=$v3Observed;v3_review=$V3Review.IsPresent;expected_gate=$ExpectedGate;visible_gate_notice_verified=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
     $result|ConvertTo-Json -Depth 4|Set-Content -Encoding utf8NoBOM (Join-Path $output 'strict-entry-results.json')
     Write-Host ('STRICT_ENTRY: '+($result|ConvertTo-Json -Compress))
     if(-not $DiscoveryOnly -and -not $entryObserved){throw 'Actual strict entry not verified'}

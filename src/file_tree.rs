@@ -1,5 +1,5 @@
 //! Bounded lazy expansion state shared by the file page and chat sidebar.
-use crate::workspace::FileList;
+use crate::workspace::{DirectoryCursor, FileList};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -9,11 +9,13 @@ pub const MAX_BRANCHES: usize = 32;
 const MAX_DEPTH: usize = 24;
 const MAX_ROWS: usize = 2000;
 const POLL_BATCH: usize = 3;
+const MAX_PAGE_HISTORY: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct Request {
     pub path: PathBuf,
     pub ticket: u64,
+    pub after: Option<DirectoryCursor>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,7 @@ struct Branch {
     loading: bool,
     list: Option<FileList>,
     error: Option<String>,
+    starts: Vec<DirectoryCursor>,
 }
 
 #[derive(Default)]
@@ -42,6 +45,14 @@ pub enum Reveal {
     Request(Request),
     Waiting,
     Done(PathBuf),
+}
+
+pub struct Pager {
+    pub ticket: u64,
+    pub page: usize,
+    pub previous: bool,
+    pub next: bool,
+    pub loading: bool,
 }
 
 pub struct Row {
@@ -85,6 +96,7 @@ impl FileTree {
         Request {
             path,
             ticket: self.next_ticket,
+            after: branch.starts.last().cloned(),
         }
     }
 
@@ -132,6 +144,57 @@ impl FileTree {
         self.branches.retain(|key, _| !key.starts_with(path));
     }
 
+    /// The visible page's navigation controls. No next cursor is issued from a
+    /// partial scan; its ordering is not trustworthy. Use explicit refresh to
+    /// retry, and previous to leave an empty or failed later page.
+    pub fn pager(&self, path: &Path) -> Option<Pager> {
+        let branch = self.branches.get(path)?;
+        let wide = !branch.starts.is_empty()
+            || branch
+                .list
+                .as_ref()
+                .is_some_and(|list| list.truncated || list.scan_incomplete);
+        if !wide {
+            return None;
+        }
+        Some(Pager {
+            ticket: branch.ticket,
+            page: branch.starts.len() + 1,
+            previous: !branch.loading && !branch.starts.is_empty(),
+            next: !branch.loading
+                && branch.starts.len() < MAX_PAGE_HISTORY
+                && branch.list.as_ref().is_some_and(|list| {
+                    list.truncated && !list.scan_incomplete && !list.paths.is_empty()
+                }),
+            loading: branch.loading,
+        })
+    }
+
+    /// Accept only the currently rendered branch revision. The page replaces
+    /// rather than appends rows, and changing pages collapses all descendants.
+    /// Previously visible context menus therefore cannot act on hidden rows.
+    pub fn switch_page(&mut self, path: &Path, ticket: u64, next: bool) -> Option<Request> {
+        let pager = self.pager(path)?;
+        if pager.ticket != ticket || (next && !pager.next) || (!next && !pager.previous) {
+            return None;
+        }
+        let branch = self.branches.get_mut(path)?;
+        if next {
+            let list = branch.list.as_ref()?;
+            let last = list.paths.last()?;
+            branch.starts.push(DirectoryCursor::new(
+                last.clone(),
+                list.directories.contains(last),
+            ));
+        } else {
+            branch.starts.pop()?;
+        }
+        branch.list = None;
+        self.branches
+            .retain(|p, _| p == path || !p.starts_with(path));
+        Some(self.request(path.to_owned(), false))
+    }
+
     /// Explicit refresh of all expanded branches, or one small round-robin
     /// batch for periodic background polling. Never list unopened descendants.
     pub fn refresh(&mut self, all: bool) -> Vec<Request> {
@@ -141,7 +204,15 @@ impl FileTree {
         let paths = self
             .branches
             .iter()
-            .filter(|(_, b)| !b.loading)
+            .filter(|(_, b)| {
+                !b.loading
+                    && (all
+                        || (b.starts.is_empty()
+                            && !b
+                                .list
+                                .as_ref()
+                                .is_some_and(|list| list.truncated || list.scan_incomplete)))
+            })
             .map(|(p, _)| p.clone())
             .collect::<Vec<_>>();
         if paths.is_empty() {
@@ -170,14 +241,26 @@ impl FileTree {
         let Some(branch) = self.branches.get_mut(&request.path) else {
             return false;
         };
-        if branch.ticket != request.ticket || !branch.loading {
+        if branch.ticket != request.ticket
+            || !branch.loading
+            || request.after.as_ref() != branch.starts.last()
+        {
             return false;
         }
+        // Pagers render a busy state during explicit refresh, unlike narrow
+        // branches whose existing rows remain unchanged. Even identical wide
+        // results must redraw to re-enable the navigation controls.
+        let pager_was_busy = !branch.starts.is_empty()
+            || branch
+                .list
+                .as_ref()
+                .is_some_and(|list| list.truncated || list.scan_incomplete);
         branch.loading = false;
-        let changed = match &result {
-            Ok(list) => branch.error.is_some() || branch.list.as_ref() != Some(list),
-            Err(error) => branch.list.is_some() || branch.error.as_ref() != Some(error),
-        };
+        let changed = pager_was_busy
+            || match &result {
+                Ok(list) => branch.error.is_some() || branch.list.as_ref() != Some(list),
+                Err(error) => branch.list.is_some() || branch.error.as_ref() != Some(error),
+            };
         match result {
             Ok(list) => {
                 branch.error = None;
@@ -227,8 +310,14 @@ impl FileTree {
             return Some("加载中…".into());
         }
         if let Some(list) = &branch.list {
-            if list.truncated {
-                return Some("仅部分结果".into());
+            if list.scan_incomplete {
+                return Some("目录扫描未完成，结果不完整；请刷新或搜索".into());
+            }
+            if list.truncated && branch.starts.len() >= MAX_PAGE_HISTORY {
+                return Some("已达分页上限，请搜索文件".into());
+            }
+            if list.paths.is_empty() && !branch.starts.is_empty() {
+                return Some("当前页已无结果，请返回上一页".into());
             }
             if list.paths.is_empty() {
                 return Some("空目录".into());
@@ -459,6 +548,7 @@ mod tests {
                 directories: paths.iter().cloned().collect(),
                 paths: paths.clone(),
                 truncated: false,
+                scan_incomplete: false,
             }),
         );
         for path in paths.iter().take(MAX_BRANCHES - 1) {
@@ -470,6 +560,7 @@ mod tests {
                     directories: Default::default(),
                     paths: listing,
                     truncated: false,
+                    scan_incomplete: false,
                 }),
             );
         }
@@ -486,6 +577,72 @@ mod tests {
             tree.expand(&paths[MAX_BRANCHES - 1]),
             Expand::Request(_)
         ));
+    }
+
+    #[test]
+    fn wide_page_switch_replaces_rows_and_rejects_stale_clicks_and_children() {
+        let d = tempfile::tempdir().unwrap();
+        for n in (0..505).rev() {
+            fs::create_dir(d.path().join(format!("d{n:04}"))).unwrap();
+        }
+        let root = Path::new("");
+        let mut tree = FileTree::default();
+        let first = request(tree.expand(root));
+        tree.complete(first, Ok(directory(d.path(), root).unwrap()));
+        assert_eq!(tree.rows().0.len(), 500);
+        let pager = tree.pager(root).unwrap();
+        assert_eq!(pager.page, 1);
+        assert!(pager.next && !pager.previous);
+        assert!(tree.refresh(false).is_empty()); // Wide branches refresh on demand.
+        let child = request(tree.expand(Path::new("d0000")));
+        let next = tree.switch_page(root, pager.ticket, true).unwrap();
+        assert!(tree.rows().0.is_empty());
+        assert!(!tree.expanded(Path::new("d0000")));
+        assert!(!tree.complete(child, Ok(FileList::default())));
+        assert!(tree.switch_page(root, pager.ticket, true).is_none());
+        let second = crate::workspace::directory_page(d.path(), root, next.after.as_ref()).unwrap();
+        tree.complete(next, Ok(second));
+        assert_eq!(tree.rows().0.len(), 5);
+        assert_eq!(tree.rows().0[0].path, PathBuf::from("d0500"));
+        assert!(matches!(tree.reveal(Path::new("d0000")), Reveal::Done(path) if path == root));
+
+        let pager = tree.pager(root).unwrap();
+        assert_eq!(pager.page, 2);
+        assert!(pager.previous && !pager.next);
+        assert!(tree.refresh(false).is_empty());
+        let poll = tree.refresh(true).pop().unwrap();
+        assert!(poll.after.is_some());
+        assert!(tree.switch_page(root, pager.ticket, false).is_none());
+        let fresh = crate::workspace::directory_page(d.path(), root, poll.after.as_ref()).unwrap();
+        assert!(tree.complete(poll, Ok(fresh))); // Same page still redraws after refresh.
+        let previous = tree
+            .switch_page(root, tree.pager(root).unwrap().ticket, false)
+            .unwrap();
+        assert!(previous.after.is_none());
+        tree.complete(previous, Ok(directory(d.path(), root).unwrap()));
+        assert_eq!(tree.rows().0.len(), 500);
+        assert_eq!(tree.pager(root).unwrap().page, 1);
+    }
+
+    #[test]
+    fn incomplete_page_has_no_next_cursor_and_does_not_poll() {
+        let mut tree = FileTree::default();
+        let root = Path::new("");
+        let request = request(tree.expand(root));
+        tree.complete(
+            request,
+            Ok(FileList {
+                paths: vec![PathBuf::from("partial.txt")],
+                directories: Default::default(),
+                truncated: true,
+                scan_incomplete: true,
+            }),
+        );
+        let pager = tree.pager(root).unwrap();
+        assert!(!pager.next && !pager.previous);
+        assert!(tree.root_detail().unwrap().contains("结果不完整"));
+        assert!(tree.switch_page(root, pager.ticket, true).is_none());
+        assert!(tree.refresh(false).is_empty());
     }
 
     #[test]

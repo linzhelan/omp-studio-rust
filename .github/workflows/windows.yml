@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       publish_preview:
-        description: "Publish a downloadable prerelease after all checks"
+        description: "Publish only after exact main SHA passes Linux and Windows checks"
         type: boolean
         default: false
   pull_request:
     branches: [main]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
@@ -54,6 +55,24 @@ jobs:
           $env:OMP_CODING_AGENT_DIR = $env:PI_CODING_AGENT_DIR
           cargo +stable test --locked native_studio_shortcuts_layout_probe -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Actual isolated Studio shortcut/layout probe failed' }
+      - name: Actual isolated Windows shell notification API acceptance
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ("omp-studio-notice-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_HOME = Join-Path $root studio
+          $env:PI_CODING_AGENT_DIR = Join-Path $root agent
+          $env:OMP_CODING_AGENT_DIR = $env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked system_notices::windows::tests::native_windows_notification_api_accepts_neutral_banner_and_removes_icon -- --exact --ignored --nocapture 2>&1 | Tee-Object -FilePath native-notification-proof.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path native-notification-proof.log -SimpleMatch 'test result: ok. 1 passed; 0 failed;')) { throw 'Native Windows notification acceptance did not pass.' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-notification-proof
+          path: native-notification-proof.log
+          if-no-files-found: ignore
       - name: Build release
         run: cargo +stable build --release --locked
       - name: Package portable application
@@ -78,8 +97,72 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
           $bin = python -c 'import json,sys; a=[x["executable"] for x in map(json.loads,open(sys.argv[1],encoding="utf-8")) if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="omp-studio" and x.get("profile",{}).get("test") and x.get("executable")];assert len(a)==1,a;print(a[0])' $build
           if ($LASTEXITCODE -ne 0 -or -not $bin) { throw 'Test executable missing' }
+          "STUDIO_TEST_BINARY=$bin" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
           python scripts/plugin-catalog-smoke.py $runtime --sha256 $sha --adapter-test-bin $bin
           if ($LASTEXITCODE -ne 0) { throw 'Actual Windows scoped plugin fixture failed' }
+      - name: Verify reviewed marker27 public assets for native v3 regression
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo=$env:GH_REPO
+          $job=gh api "repos/$repo/actions/jobs/164985045985" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53275237485' -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') { throw 'Exact promotion proof job not green' }
+          $tag='experimental-omp-v19.9.2-strict-phase17'
+          $ref=gh api "repos/$repo/git/ref/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $ref.object.type -ne 'commit' -or $ref.object.sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact public tag mismatch' }
+          $release=gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or "$($release.id)" -ne '507419953' -or $release.draft -or -not $release.prerelease -or $release.tag_name -ne $tag -or $release.target_commitish -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact public prerelease identity mismatch' }
+          $expected=@(
+            @{name='omp-windows-x64.exe';id='988649373';size=394761216;sha='043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae'},
+            @{name='windows-bundle-evidence.json';id='988650293';size=903;sha='62d36178d66cfcf7b8b357c9ddabb114e1018950b50c6ca35877f53f58095411'},
+            @{name='promotion-evidence.json';id='988650097';size=5683;sha='7ebf2606e30cad165ad77aeb4e98eab64bc5f85a88e72490874b5cbd4c1134b1'}
+          )
+          foreach ($f in $expected) {
+            $matches=@($release.assets | Where-Object {$_.name -eq $f.name -and "$($_.id)" -eq $f.id -and $_.state -eq 'uploaded' -and $_.size -eq $f.size -and $_.digest -eq ("sha256:"+$f.sha)})
+            if ($matches.Count -ne 1) { throw "Exact public asset metadata mismatch: $($f.name)" }
+          }
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          gh release download $tag --repo $repo --dir $root --pattern 'omp-windows-x64.exe' --pattern 'windows-bundle-evidence.json' --pattern 'promotion-evidence.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact public artifact download failed' }
+          foreach ($f in $expected) {
+            $file=Join-Path $root $f.name
+            if ((Get-Item -LiteralPath $file).Length -ne $f.size -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $f.sha) { throw "Exact downloaded public asset mismatch: $($f.name)" }
+          }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: github.ref == 'refs/heads/main'
+        with:
+          bun-version: 1.5.0
+      - name: Actual isolated Windows strict v3 edit and read-only verified review regression
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          STUDIO_DISPOSABLE_HOSTED_PROBE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
+          bun --no-env-file scripts/strict-gui-v3-edit-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" v3-edit-ui | Tee-Object v3-host-native.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path v3-host-native.log -SimpleMatch 'BUNDLED V3 EXACT EDIT GUI VERIFIED')) { exit 1 }
+          $label=@(Select-String -Path v3-host-native.log -SimpleMatch 'hosted v3 exact edit one-time native label: Approve Once / Deny')
+          if ($label.Count -ne 3) { throw 'Expected three exact one-time edit native labels' }
+          $receipt=@(Select-String -Path v3-host-native.log -SimpleMatch 'Native v3 download receipt hash verified before separate install')
+          if ($receipt.Count -ne 1) { throw 'Expected one independent receipt hash and separate-install assertion' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OMP-Studio-Windows-Strict-V3-Native-Regression
+          path: |
+            v3-host-native.log
+            strict-gui-proof/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Preserve verified portable package
         shell: pwsh
         run: |
@@ -117,6 +200,8 @@ jobs:
             }
             pwsh -NoProfile -File ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $root 'omp-studio.exe') -OutputDir (Join-Path $PWD 'windows-strict-entry-smoke') -ExpectedGate Enabled
             if ($LASTEXITCODE -ne 0) { throw 'Actual packaged strict-mode entry smoke failed' }
+            pwsh -NoProfile -File ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $root 'omp-studio.exe') -OutputDir (Join-Path $PWD 'windows-strict-v3-entry-smoke') -ExpectedGate Enabled -V3Review
+            if ($LASTEXITCODE -ne 0) { throw 'Actual packaged explicit v3 strict-mode entry smoke failed' }
           } finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
           }
@@ -124,11 +209,37 @@ jobs:
         if: always()
         with:
           name: OMP-Studio-Windows-Strict-Entry-smoke
-          path: windows-strict-entry-smoke/
+          path: |
+            windows-strict-entry-smoke/
+            windows-strict-v3-entry-smoke/
+          if-no-files-found: ignore
+      - name: Measure exact packaged candidate on disposable Windows desktop
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors=$null; $tokens=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/windows-candidate-performance.ps1),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { $errors | Format-List; throw 'Candidate performance script syntax failed' }
+          python scripts/test-windows-candidate-performance-contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate performance static contract failed' }
+          $zip = Get-Item release/OMP-Studio-Windows-x64.zip
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash
+          $appHash = (Get-FileHash -LiteralPath dist/omp-studio.exe -Algorithm SHA256).Hash
+          ./scripts/windows-candidate-performance.ps1 -Archive $zip.FullName -ExpectedSize $zip.Length -ExpectedSha256 $hash -ExpectedAppSha256 $appHash -ResultPath (Join-Path $PWD 'candidate-performance.json')
+          $result = Get-Content -LiteralPath candidate-performance.json -Raw | ConvertFrom-Json
+          if ($result.status -notin @('measured','inconclusive') -or $result.normal_exit.exit_code -ne 0 -or $result.forced_cleanup_termination -ne $false) { throw 'Invalid candidate performance result' }
+          if ($result.status -eq 'inconclusive') { Write-Warning 'Hosted foreground samples inconclusive; do not claim complete performance measurement.' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OMP-Studio-Windows-Candidate-Performance
+          path: candidate-performance.json
           if-no-files-found: ignore
       - name: Verify real upgrade from pinned previous preview
         timeout-minutes: 8
-        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         run: ./scripts/verify-windows-upgrade.ps1
       - name: Generate download checksums
@@ -143,11 +254,12 @@ jobs:
           path: release/
           if-no-files-found: error
   publish-preview:
-    if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_preview
     needs: desktop
     runs-on: windows-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -158,9 +270,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GH_EXPECTED_SHA: ${{ github.sha }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $head = gh api "repos/$env:GH_REPO/git/ref/heads/main" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:GH_EXPECTED_SHA) { throw 'Main has changed; release refused.' }
+          $runs = gh api --method GET "repos/$env:GH_REPO/actions/workflows/linux.yml/runs" -f branch=main -f head_sha=$env:GH_EXPECTED_SHA -f per_page=20
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify exact Linux build.' }
+          $linux = @((($runs -join "`n") | ConvertFrom-Json).workflow_runs | Where-Object {
+            $_.head_sha -eq $env:GH_EXPECTED_SHA -and $_.head_branch -eq 'main' -and $_.event -in @('push','workflow_dispatch')
+          } | Sort-Object created_at -Descending)
+          if ($linux.Count -eq 0 -or $linux[0].status -ne 'completed' -or $linux[0].conclusion -ne 'success') { throw 'Latest exact main Linux run is not successful; release refused.' }
+          Write-Host "Verified Linux run $($linux[0].id) for $env:GH_EXPECTED_SHA"
           $tag = "windows-preview-${{ github.sha }}".Substring(0,24)
           $files = @(Get-ChildItem release -File | ForEach-Object FullName)
           if ($files.Count -lt 3) { throw "Missing release packages" }
+          $head = gh api "repos/$env:GH_REPO/git/ref/heads/main" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:GH_EXPECTED_SHA) { throw 'Main changed during release verification.' }
           gh release create $tag @files --target "${{ github.sha }}" --title "OMP Studio Rust Windows Preview" --prerelease --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "GitHub release failed" }

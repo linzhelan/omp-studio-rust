@@ -182,3 +182,8 @@ cargo build --release --locked
 - [x] 根据用户参考重新设计极简主/独立对话输入框，[双平台真实窗口验收](COMPOSER-DESIGN.md) 已完成。
 - [x] 0.1.11 正式主分支完整 Windows/Linux、安装包、0.1.10 实际升级、发布文件完整流式校验。[正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d47743c8) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670471) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670495)。
 - [ ] 下一轮：独立严格 v3 精确编辑可复现运行时及独立生产选项审核；未通过前不改变当前生产 v2。
+
+### 0.1.12 最终候选（本地恢复后）
+- [ ] [最终完整门禁与发行](FINAL-RELEASE-GATE.md)：当前整合源码格式、部分预检通过；仍须完整本地五项、实际 Windows/Linux 原生验收、升级和发行完整校验。
+- [ ] 新版复杂原生审批、宽目录分页、可信外部 IDE、存储核对、可选系统通知及严格编辑只读审核重新整体验收。
+- [ ] 物理多 DPI/实际用户 IME、付费商业模型与原生协议不支持的能力如实列出，不降低权限检查或虚构结果；严格只读审核不是恢复写入。

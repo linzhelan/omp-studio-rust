@@ -1,6 +1,6 @@
 //! In-app, bounded background session notices. Never display tool arguments,
 //! prompts, approval content or credentials; only a session label and state.
-//! No native system notification is emitted, including when Studio is closed.
+//! Optional native notifications are a separate, privacy-limited companion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Completed,
@@ -32,7 +32,7 @@ impl Notices {
     pub fn rows(&self) -> &[Notice] {
         &self.rows
     }
-    pub fn push(&mut self, index: usize, id: &str, title: &str, kind: Kind) {
+    pub fn push(&mut self, index: usize, id: &str, title: &str, kind: Kind) -> bool {
         // Coalesce repeated notices of a kind; do not flood the workbench.
         self.rows.retain(|n| !(n.id == id && n.kind == kind));
         let title: String = title
@@ -57,6 +57,9 @@ impl Notices {
             let oldest = oldest_finished.unwrap_or(self.rows.len() - 1);
             self.rows.remove(oldest);
         }
+        // Only a retained in-app row may accompany a genuine state transition.
+        // A subsequent real completed turn may refresh an existing row.
+        self.rows.iter().any(|n| n.id == id && n.kind == kind)
     }
     pub fn resolved_input(&mut self, id: &str) {
         self.rows

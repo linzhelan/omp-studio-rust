@@ -13,6 +13,7 @@ struct Popout {
     error: String,
     reference_search: Option<PopoutReferenceSearch>,
     reference_running: bool,
+    approval_draft: Option<chat::ApprovalDraft>,
 }
 
 /// One bounded project metadata search belongs to this exact independent draft.
@@ -131,6 +132,7 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                     error: String::new(),
                     reference_search: None,
                     reference_running: false,
+                    approval_draft: None,
                 }
             });
             cx.new(|cx| Root::new(panel, w, cx))
@@ -565,15 +567,80 @@ impl Popout {
         }
         Some(d)
     }
-    fn answer(&mut self, id: &V, answer: V, cx: &mut Context<Self>) {
+    fn sync_approval_draft(
+        &mut self,
+        request: Option<&(V, rpc::UiRequestBinding)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((q, binding)) =
+            request.filter(|(q, _)| !matches!(string(&q["method"]), "confirm" | "select"))
+        else {
+            self.approval_draft = None;
+            return;
+        };
+        if self
+            .approval_draft
+            .as_ref()
+            .is_none_or(|draft| draft.binding() != binding)
+        {
+            self.approval_draft = Some(chat::ApprovalDraft::new(q, binding.clone(), w, cx));
+        }
+    }
+    fn approval_draft_mut(
+        &mut self,
+        binding: &rpc::UiRequestBinding,
+        cx: &App,
+    ) -> Result<&mut chat::ApprovalDraft> {
+        ensure!(
+            self.studio
+                .read(cx)
+                .agents
+                .get(&self.session)
+                .is_some_and(|a| a.state.matches_request(binding)),
+            "请求已取消、替换或处理"
+        );
+        let draft = self.approval_draft.as_mut().context("请求已取消")?;
+        ensure!(draft.binding() == binding, "交互草稿已失效");
+        Ok(draft)
+    }
+    fn submit_approval(
+        &mut self,
+        binding: &rpc::UiRequestBinding,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| {
+            let draft = self.approval_draft_mut(binding, cx)?;
+            draft.ensure_committed(w, cx)?;
+            draft.answer(cx)
+        })();
+        match result {
+            Ok(answer) => self.answer(binding, answer, cx),
+            Err(e) => {
+                self.error = format!("{e:#}");
+                cx.notify();
+            }
+        }
+    }
+    fn answer(&mut self, binding: &rpc::UiRequestBinding, answer: V, cx: &mut Context<Self>) {
         let i = self.session;
         let result: Result<()> = self.studio.update(cx, |s, cx| {
-            s.reply(i, id, answer)?;
+            s.reply(i, binding, answer)?;
             cx.notify();
             Ok(())
         });
         match result {
-            Ok(()) => self.error.clear(),
+            Ok(()) => {
+                self.error.clear();
+                if self
+                    .approval_draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.binding() == binding)
+                {
+                    self.approval_draft = None;
+                }
+            }
             Err(e) => self.error = format!("{e:#}"),
         }
         cx.notify();
@@ -844,8 +911,7 @@ impl Popout {
             .child(label.into())
             .on_click(cx.listener(move |p, _, w, cx| f(p, w, cx)))
     }
-    fn question(&self, q: &V, cx: &Context<Self>) -> Div {
-        let id = q["id"].clone();
+    fn question(&self, q: &V, binding: &rpc::UiRequestBinding, cx: &Context<Self>) -> Div {
         let mut d = card()
             .p_3()
             .border_color(rgb(BLUE))
@@ -859,10 +925,15 @@ impl Popout {
         if let Some(path) = q["planFilePath"].as_str() {
             d = d.child(hint(format!("待批准计划：{path}")));
         }
+        if q["timeout"].as_u64().is_some() {
+            d = d.child(hint(
+                "超时由 OMP 管理（可能采用原生默认值）；Studio 不代为提交。",
+            ));
+        }
         match string(&q["method"]) {
             "confirm" => {
-                let accepted = id.clone();
-                let refused = id.clone();
+                let accepted = binding.clone();
+                let refused = binding.clone();
                 d = d.child(
                     row()
                         .child(Self::action(cx, "pop-accept", "同意", move |p, _, cx| {
@@ -878,8 +949,8 @@ impl Popout {
                     let Some(value) = opt.as_str().map(str::to_owned) else {
                         continue;
                     };
-                    let target = id.clone();
-                    let label = value.clone();
+                    let target = binding.clone();
+                    let label = chat::select_caption(q, n, &value);
                     let desc = q["optionDetails"]
                         .get(n)
                         .and_then(|v| v["description"].as_str())
@@ -891,23 +962,55 @@ impl Popout {
                     };
                     d = d.child(Self::action(
                         cx,
-                        format!("pop-choice-{n}"),
+                        format!("pop-choice-{}-{n}", binding.id()),
                         label,
                         move |p, _, cx| p.answer(&target, json!({"value":value}), cx),
                     ));
                 }
             }
             _ => {
-                d = d.child(hint(
-                    "请在主窗口填写完整表单或文字回答。此窗口不会自动提交默认值。",
-                ))
+                if let Some(draft) = self
+                    .approval_draft
+                    .as_ref()
+                    .filter(|d| d.binding() == binding)
+                {
+                    let request = binding.clone();
+                    let (body, supported) = draft.render_body(
+                        &format!("pop-approval-{}", binding.id()),
+                        cx,
+                        move |p, field, value, cx| {
+                            match p
+                                .approval_draft_mut(&request, cx)
+                                .and_then(|d| d.toggle(field, value))
+                            {
+                                Ok(()) => p.error.clear(),
+                                Err(e) => p.error = format!("{e:#}"),
+                            }
+                            cx.notify();
+                        },
+                    );
+                    d = d.child(body);
+                    if supported {
+                        let request = binding.clone();
+                        d = d.child(Self::action_style(
+                            cx,
+                            format!("pop-approval-submit-{}", binding.id()),
+                            "提交回答",
+                            move |p, w, cx| p.submit_approval(&request, w, cx),
+                            true,
+                        ));
+                    }
+                } else {
+                    d = d.child(hint("等待交互面板初始化"));
+                }
             }
         }
+        let request = binding.clone();
         d.child(Self::action(
             cx,
             "pop-cancel",
             "取消请求",
-            move |p, _, cx| p.answer(&id, json!({"cancelled":true}), cx),
+            move |p, _, cx| p.answer(&request, json!({"cancelled":true}), cx),
         ))
     }
 }
@@ -992,7 +1095,11 @@ impl Render for Popout {
                     Vec::new()
                 },
                 live.is_some_and(|l| l.busy),
-                live.and_then(|l| l.requests.front().cloned()),
+                live.and_then(|l| {
+                    let q = l.requests.front()?;
+                    let binding = l.request_binding(q["id"].as_str()?)?;
+                    Some((q.clone(), binding))
+                }),
                 studio.chat_mode.get(&i).copied().unwrap_or(false),
                 session.readonly,
                 session.follow_runtime_approval,
@@ -1019,6 +1126,7 @@ impl Render for Popout {
                 following,
             )
         };
+        self.sync_approval_draft(request.as_ref(), w, cx);
         let first = if range.is_empty() { 0 } else { range.start + 1 };
         let navigation = row()
             .gap_2()
@@ -1188,8 +1296,8 @@ impl Render for Popout {
                         )),
                 );
             }
-            if let Some(q) = &request {
-                msgs = msgs.child(self.question(q, cx));
+            if let Some((q, binding)) = &request {
+                msgs = msgs.child(self.question(q, binding, cx));
             }
         }
         let live_notice = (!tail && (busy || request.is_some())).then(|| {
@@ -1399,3 +1507,7 @@ impl Render for Popout {
             )
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "popout_approval_native_tests.rs"]
+mod approval_native_tests;

@@ -79,3 +79,27 @@ IDLE {"seconds":15.095,"cpu_percent_one_logical_core":0.725,"memory_end":{"priva
 SCREENSHOT own foreground window: {Width=1024, Height=728} bytes=50964
 EXIT {"exit_code":0,"close_ms":38.8}
 ```
+
+## 下一候选版：本地确切 ZIP 测量入口（尚未实机运行）
+
+保留上述 0.1.5 固定发行版脚本以便复核历史数据。新入口 `scripts/windows-candidate-performance.ps1` 不下载、不安装、不发布，只接受最终构建已经生成的本地 ZIP、外部传入的字节数和 SHA-256、以及预期构建 EXE 的 SHA-256；校验同一个只读文件句柄并仅提取打包脚本定义的六个固定成员，确认实际执行的程序与构建 EXE 一致，并验证内置 OMP 当前固定版本。这个校验只绑定本次输入构建产物；如果调用方直接从本地文件计算预期 SHA，不是独立的发布来源证明。
+
+仅当实际最终 Windows GitHub-hosted 一次性运行器可用、完整门禁已执行时，可以在打包之后单独运行这一候选脚本（**目前未接入自动发布门禁**，无需额外远端构建）。示例：
+
+```powershell
+$zip = Get-Item -LiteralPath release/OMP-Studio-Windows-x64.zip
+$zipSha = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash
+$exeSha = (Get-FileHash -LiteralPath dist/omp-studio.exe -Algorithm SHA256).Hash
+./scripts/windows-candidate-performance.ps1 -Archive $zip.FullName `
+    -ExpectedSize $zip.Length -ExpectedSha256 $zipSha -ExpectedAppSha256 $exeSha `
+    -ResultPath (Join-Path $env:RUNNER_TEMP 'candidate-performance.json')
+# Retain the JSON as a distinct evidence artifact; do not upload the fixture profile.
+```
+
+使用一次性空白配置、关闭更新/后台系统通知、清空继承环境并只保留必要系统变量，且验证针对两个提取 EXE 的本机出站防火墙阻断规则。此探针没有打开项目、配置模型、发送真实请求、安装 Runtime 或输入任何凭据。只在该一次性运行器工作；清理自己创建的测试进程、规则、隔离目录。不是用户电脑的沙箱，也不对任意恶意运行时作安全性证明。
+
+JSON 记录精确 SHA、大小、构建提交/运行 ID、主机、首次可见且非最小化的本进程 HWND、实际 DPI、DPI awareness、前台/失焦空闲 CPU 与三种不同内存指标、WM_CLOSE 至实际退出码 0 的时长。首次可见窗口不保证完成首帧绘制；空闲统计只测 Studio 主进程，不是子进程总量，不证明真实 AI 工作负载、GPU 或用户硬件。每组空闲测量前至少稳定 5 秒、采样 15 秒过程中持续检查前景窗口和 Studio HWND 状态；焦点取不到或被其他窗口抢走时只记录 `inconclusive` 与原因，不填造 CPU/内存数据。只有 JSON 顶层 `status=measured` 且两个阶段均为 `measured` 才算完整性能采样；`inconclusive` 即使脚本正常结束也不是完整验收。启动、身份、正常关闭失败则记录失败，强制清理从来不计作正常关闭成功。
+
+原有安装后 `scripts/windows-ui-smoke.ps1` 已按当前实际 HWND DPI 请求不同窗口尺寸、核对响应及记录截图；`native_studio_shortcuts_layout_probe` 则在真实 GPUI 窗口内验证拖拽、窄窗口压缩/恢复和快捷键、合成中文标记输入。两者均**没有**实际修改物理屏幕缩放、模拟第二台监视器、或验证实际中文输入法。候选性能记录也只报告本次监视器实际 DPI，不代替真实 Windows 多 DPI、物理输入法或硬件 GPU 检测。
+
+目前本地静态检查 `python scripts/test-windows-candidate-performance-contract.py` 四项通过，验证打包成员、固定 Runtime pin、校验/隔离先于执行、正常关闭及不确定采样标记等约束。当前环境没有 PowerShell 或 Windows 桌面，因此脚本语法/实际 Win32、防火墙、采样和 JSON 证据仍待一次性 Windows 运行器验证；不存在候选版性能实测值。

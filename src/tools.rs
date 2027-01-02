@@ -3,7 +3,7 @@ use super::*;
 mod file_menu;
 use file_menu::Origin;
 use workspace::{
-    commit_detail, compare_refs, compare_text, create_entry, diff, directory, find_files, git,
+    commit_detail, compare_refs, compare_text, create_entry, diff, directory_page, find_files, git,
     push_current, search_content, terminal_key, validate_branch,
     worktrees::{self, Worktree},
 };
@@ -33,7 +33,7 @@ impl Studio {
                     .into_iter()
                     .map(|request| {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            directory(&project, &request.path)
+                            directory_page(&project, &request.path, request.after.as_ref())
                         }))
                         .map_err(|_| "目录读取异常中止".to_owned())
                         .and_then(|result| result.map_err(|err| format!("{err:#}")));
@@ -157,6 +157,9 @@ impl Studio {
             file_tree::Reveal::Waiting => false,
             file_tree::Reveal::Done(path) => {
                 self.file_reveal = None;
+                if path != target {
+                    self.info("目标目录不在当前可展开的树页内，请翻页、刷新或折叠部分目录");
+                }
                 self.file_dir = path;
                 true
             }
@@ -1115,6 +1118,85 @@ impl Studio {
         );
     }
 
+    fn tree_page_controls(
+        &self,
+        cx: &C,
+        dir: &Path,
+        compact: bool,
+        depth: usize,
+    ) -> Option<AnyElement> {
+        use std::hash::{Hash, Hasher};
+        let pager = self.file_tree.pager(dir)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut hasher);
+        let id = format!(
+            "{}-tree-page-{:x}",
+            if compact { "side" } else { "full" },
+            hasher.finish()
+        );
+        let mut controls = row()
+            .gap_1()
+            .flex_wrap()
+            .pl(px(3.
+                + depth.min(if compact { 8 } else { 14 }) as f32
+                    * if compact { 10. } else { 14. }))
+            .py_1()
+            .child(hint(format!("第 {} 页", pager.page)));
+        if pager.loading {
+            return Some(controls.child(hint("加载中…")).into_any_element());
+        }
+        for (next, available, label) in [
+            (false, pager.previous, "上一页"),
+            (true, pager.next, "下一页"),
+        ] {
+            if !available {
+                continue;
+            }
+            let project = self.project.clone();
+            let dir = dir.to_owned();
+            let ticket = pager.ticket;
+            controls = controls.child(
+                click(cx, format!("{id}-{next}"), move |s, _, cx| {
+                    ensure!(s.project == project, "项目已切换，请重新选择");
+                    if compact {
+                        ensure!(
+                            s.store.layout.right_visible && !s.store.layout.right_changes,
+                            "文件侧栏已切换，请重新选择"
+                        );
+                    } else {
+                        ensure!(
+                            s.page == Files
+                                && !s.content_search
+                                && s.val("filter", cx).trim().is_empty(),
+                            "文件树已切换，请重新选择"
+                        );
+                    }
+                    ensure!(
+                        dir.as_os_str().is_empty()
+                            || s.file_tree
+                                .rows()
+                                .0
+                                .iter()
+                                .any(|row| row.directory && row.expanded && row.path == dir),
+                        "目录已不在当前树中，请重新选择"
+                    );
+                    let request = s
+                        .file_tree
+                        .switch_page(&dir, ticket, next)
+                        .context("分页已变化，请重新选择")?;
+                    s.file_reveal = None;
+                    s.file_dir = s.file_tree.closest_open(&s.file_dir);
+                    s.read_tree_requests(vec![request]);
+                    Ok(())
+                })
+                .px_1()
+                .py_1()
+                .child(text(label).text_size(px(12.)).text_color(rgb(BLUE))),
+            );
+        }
+        Some(controls.child(hint("需手动刷新")).into_any_element())
+    }
+
     /// Shared lazy tree renderer. The chat sidebar previews files; the full
     /// file page opens the existing editor tab (or starts a new independent one).
     pub fn tree_items(&self, cx: &C, compact: bool) -> Vec<AnyElement> {
@@ -1123,6 +1205,9 @@ impl Studio {
         let mut items = Vec::new();
         if let Some(detail) = self.file_tree.root_detail() {
             items.push(hint(detail).p_2().into_any_element());
+        }
+        if let Some(pager) = self.tree_page_controls(cx, Path::new(""), compact, 0) {
+            items.push(pager);
         }
         let dirty_docs: HashSet<_> = self.dirty_documents(cx).into_iter().collect();
         let git: HashMap<_, _> = self
@@ -1154,6 +1239,7 @@ impl Studio {
                 hasher.finish()
             );
             let menu_path = path.clone();
+            let pager_path = path.clone();
             let item = click(cx, id.clone(), move |s, w, cx| {
                 if is_dir {
                     s.toggle_tree_dir(&path)
@@ -1203,6 +1289,13 @@ impl Studio {
                 Origin::Tree { compact },
                 cx,
             ));
+            if is_dir
+                && expanded
+                && let Some(pager) =
+                    self.tree_page_controls(cx, &pager_path, compact, row.depth + 1)
+            {
+                items.push(pager);
+            }
         }
         if truncated {
             items.push(

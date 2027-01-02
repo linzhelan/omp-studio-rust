@@ -26,6 +26,7 @@ mod settings;
 mod strict_download;
 mod strict_route_presets;
 mod strict_session_ui;
+mod system_notices;
 mod terminal_quote;
 mod timeline;
 mod tools;
@@ -113,6 +114,7 @@ struct Studio {
     popout_windows: HashMap<String, AnyWindowHandle>,
     export_windows: HashMap<String, AnyWindowHandle>,
     background_notices: background_notices::Notices,
+    system_notices: system_notices::SystemNotices,
     fields: HashMap<String, Field>,
     status: String,
     error: bool,
@@ -243,6 +245,10 @@ impl Studio {
         let period = store.usage_days;
         let (tx, rx) = mpsc::channel();
         let media_budget = store.image_budget();
+        let system_notices = system_notices::SystemNotices::new(
+            w,
+            save_enabled && store.background_system_notifications,
+        );
         let mut app = Self {
             store,
             project,
@@ -264,6 +270,7 @@ impl Studio {
             popout_windows: HashMap::new(),
             export_windows: HashMap::new(),
             background_notices: background_notices::Notices::default(),
+            system_notices,
             fields: HashMap::new(),
             collapsed,
             tx,
@@ -483,6 +490,7 @@ impl Studio {
                     }
                     studio.keep_draft(cx);
                     studio.stop_update_watch_on_close();
+                    studio.system_notices.shutdown();
                     studio.cancel_runtime_operation_on_close();
                     studio.flush_save();
                     true
@@ -632,6 +640,12 @@ impl Studio {
             }
             redraw = true;
         }
+        let system_enabled = self.system_notices.enabled();
+        let system_active = if self.system_notices.application_foreground() {
+            cx.active_window()
+        } else {
+            None
+        };
         for i in self.agents.keys().copied().collect::<Vec<_>>() {
             if let Some(changed) = self.poll_mcp_restart(i) {
                 redraw |= changed;
@@ -641,7 +655,20 @@ impl Studio {
             let was_busy = self.agents[&i].state.busy;
             let was_failed = self.agents[&i].state.turn_failed;
             let had_input = !self.agents[&i].state.requests.is_empty();
-            let background = self.page != Chat || self.session != Some(i);
+            // In-app offscreen semantics stay the same when opt-in is off.
+            // With opt-in on, a minimized/unfocused main window is also
+            // background. An active independent window for this exact
+            // session suppresses the complementary OS notification.
+            let id = &self.store.sessions[i].id;
+            let system_background = system_notices::is_background_view(
+                system_active,
+                self.main_window,
+                self.page == Chat && self.session == Some(i),
+                self.popout_windows.get(id).copied(),
+            );
+            let background = self.page != Chat
+                || self.session != Some(i)
+                || (system_enabled && system_background);
             // A request may already be waiting when the user navigates away.
             // Show it while offscreen, without repeatedly evicting notices if
             // the bounded list is completely full.
@@ -653,12 +680,19 @@ impl Studio {
                         n.id == session.id && n.kind == background_notices::Kind::NeedsInput
                     })
                 {
-                    self.background_notices.push(
+                    if self.background_notices.push(
                         i,
                         &session.id,
                         &session.title,
                         background_notices::Kind::NeedsInput,
-                    );
+                    ) {
+                        self.system_notices.observe(
+                            i,
+                            &session.id,
+                            background_notices::Kind::NeedsInput,
+                            system_background,
+                        );
+                    }
                     redraw = true;
                 }
             }
@@ -680,30 +714,52 @@ impl Studio {
                     use background_notices::Kind;
                     if had_input && !waiting {
                         self.background_notices.resolved_input(&session.id);
+                        self.system_notices.resolved_input(i, &session.id);
                     }
                     if background && !session.deleted && !session.archived {
                         if !had_input && waiting {
-                            self.background_notices.push(
+                            if self.background_notices.push(
                                 i,
                                 &session.id,
                                 &session.title,
                                 Kind::NeedsInput,
-                            );
+                            ) {
+                                self.system_notices.observe(
+                                    i,
+                                    &session.id,
+                                    Kind::NeedsInput,
+                                    system_background,
+                                );
+                            }
                         }
                         if settled > before {
-                            self.background_notices.push(
+                            if self.background_notices.push(
                                 i,
                                 &session.id,
                                 &session.title,
                                 Kind::Completed,
-                            );
+                            ) {
+                                self.system_notices.observe(
+                                    i,
+                                    &session.id,
+                                    Kind::Completed,
+                                    system_background,
+                                );
+                            }
                         } else if failed && !was_failed {
-                            self.background_notices.push(
+                            if self.background_notices.push(
                                 i,
                                 &session.id,
                                 &session.title,
                                 Kind::Interrupted,
-                            );
+                            ) {
+                                self.system_notices.observe(
+                                    i,
+                                    &session.id,
+                                    Kind::Interrupted,
+                                    system_background,
+                                );
+                            }
                         }
                     }
                     if self.follow_transcript(i) {
@@ -735,13 +791,21 @@ impl Studio {
                 Err(e) => {
                     let session = &self.store.sessions[i];
                     self.background_notices.resolved_input(&session.id);
+                    self.system_notices.resolved_input(i, &session.id);
                     if background && was_busy && !session.deleted && !session.archived {
-                        self.background_notices.push(
+                        if self.background_notices.push(
                             i,
                             &session.id,
                             &session.title,
                             background_notices::Kind::Interrupted,
-                        );
+                        ) {
+                            self.system_notices.observe(
+                                i,
+                                &session.id,
+                                background_notices::Kind::Interrupted,
+                                system_background,
+                            );
+                        }
                     }
                     self.invalidate_snapshot(i, "运行时退出或连接中断，无法安全确认任务完成");
                     self.store.sessions[i].add("错误", format!("{e:#}"));
@@ -770,6 +834,38 @@ impl Studio {
                 })
         });
         redraw |= self.background_notices.rows().len() != prev;
+        // Forget resolved/deleted approval identities independently of the
+        // bounded in-app rows, and dispatch at most one current, neutral
+        // OS notice per interval. No old rows are replayed on enabling.
+        let sessions = &self.store.sessions;
+        let agents = &self.agents;
+        self.system_notices.prune_waiting(|index, id| {
+            sessions
+                .get(index)
+                .is_some_and(|s| s.id == id && !s.deleted && !s.archived)
+                && agents
+                    .get(&index)
+                    .is_some_and(|a| !a.state.requests.is_empty())
+        });
+        let focus = if self.system_notices.application_foreground() {
+            cx.active_window()
+        } else {
+            None
+        };
+        let main_window = self.main_window;
+        let page = self.page;
+        let selected = self.session;
+        let popouts = &self.popout_windows;
+        redraw |= self
+            .system_notices
+            .poll(self.background_notices.rows(), |index, id| {
+                system_notices::is_background_view(
+                    focus,
+                    main_window,
+                    page == Chat && selected == Some(index),
+                    popouts.get(id).copied(),
+                )
+            });
         // Markdown parses asynchronously and can grow the mounted tail even after
         // the last RPC event. Correct the viewport only if the reader was following.
         redraw |= self.correct_transcript_scroll(cx);
@@ -1301,7 +1397,8 @@ impl Studio {
     }
 
     fn project_io_busy(&self, root: &Path) -> bool {
-        self.project_io.keys().any(|p| Self::paths_overlap(p, root))
+        self.settings_panel.snapshot_cleanup_running()
+            || self.project_io.keys().any(|p| Self::paths_overlap(p, root))
     }
 
     fn begin_project_io(&mut self, root: &Path, phase: &'static str) -> Result<u64> {

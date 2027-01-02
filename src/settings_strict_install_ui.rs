@@ -3,7 +3,8 @@
 //! changes ordinary Studio runtime settings.
 use super::*;
 use crate::rpc::strict_runtime::{
-    self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeRelease,
+    self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeMode,
+    RuntimeRelease,
 };
 use crate::strict_download::{self, VerifiedDownload};
 use std::sync::{
@@ -70,7 +71,15 @@ pub(super) fn open_install(
     project: PathBuf,
     cx: &mut App,
 ) -> std::result::Result<(), Failure> {
-    let release = strict::reviewed_runtime_release().ok_or(Failure::Disabled)?;
+    open_install_for(RuntimeMode::ReadWrite, studio, project, cx)
+}
+pub(super) fn open_install_for(
+    mode: RuntimeMode,
+    studio: PathBuf,
+    project: PathBuf,
+    cx: &mut App,
+) -> std::result::Result<(), Failure> {
+    let release = strict::reviewed_runtime_release_for(mode).ok_or(Failure::Disabled)?;
     let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
     cx.open_window(
         WindowOptions {
@@ -98,11 +107,11 @@ pub(super) fn open_install(
     Ok(())
 }
 #[cfg(all(test, windows))]
-fn open_install_fixture(
+pub(super) fn open_install_fixture(
     fixture: std::sync::Arc<strict::WindowsGuiFixture>,
     cx: &mut App,
 ) -> std::result::Result<(), Failure> {
-    let release = strict::reviewed_runtime_release().ok_or(Failure::Disabled)?;
+    let release = fixture.release();
     let studio = fixture.studio().to_path_buf();
     let project = fixture.project().to_path_buf();
     let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
@@ -161,9 +170,22 @@ impl InstallDialog {
             fixture.record(stage, 0);
         }
     }
+    fn selected_release(&self) -> Option<RuntimeRelease> {
+        #[cfg(all(test, windows))]
+        if let Some(fixture) = &self.fixture {
+            return Some(fixture.release());
+        }
+        strict::reviewed_runtime_release_for(self.release.mode())
+    }
+    fn can_download(&self) -> bool {
+        // Only the selected fixed pin is eligible. Hosted v3 gets a separate
+        // compile-time test authority at the explicit action, not at render.
+        self.same_release()
+    }
     fn same_release(&self) -> bool {
-        strict::reviewed_runtime_release().is_some_and(|r| {
-            r.tag() == self.release.tag()
+        self.selected_release().is_some_and(|r| {
+            r.mode() == self.release.mode()
+                && r.tag() == self.release.tag()
                 && r.file_name() == self.release.file_name()
                 && r.size() == self.release.size()
                 && r.sha256() == self.release.sha256()
@@ -178,9 +200,16 @@ impl InstallDialog {
         }
         self.stage = Stage::Checking;
         let studio = self.studio.clone();
+        let mode = self.release.mode();
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Manager::installed_state(&studio)
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture {
+                    return fixture.installed_state();
+                }
+                Manager::installed_state_for(&studio, mode)
             }))
             .unwrap_or(RuntimeInstallState::Rejected)
         });
@@ -245,10 +274,21 @@ impl InstallDialog {
             return;
         };
         let studio = self.studio.clone();
+        let mode = self.release.mode();
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let outcome = Manager::install_verified(&studio, &source)?;
-                if Manager::installed_state(&studio) != RuntimeInstallState::Verified {
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture {
+                    let outcome = fixture.install_selected(&source)?;
+                    if fixture.installed_state() != RuntimeInstallState::Verified {
+                        return Err(Failure::Identity);
+                    }
+                    return Ok(outcome);
+                }
+                let outcome = Manager::install_verified_for(&studio, &source, mode)?;
+                if Manager::installed_state_for(&studio, mode) != RuntimeInstallState::Verified {
                     return Err(Failure::Identity);
                 }
                 Ok(outcome)
@@ -273,7 +313,7 @@ impl InstallDialog {
         cx.notify();
     }
     fn download(&mut self, cx: &mut Context<Self>) {
-        if !self.stage.can_pick() || !self.same_release() {
+        if !self.stage.can_pick() || !self.can_download() {
             return;
         }
         // Explicit UI action only. The helper accepts the reviewed release,
@@ -286,9 +326,15 @@ impl InstallDialog {
         };
         let studio = self.studio.clone();
         let release = self.release;
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task_cancel = cancel.clone();
         let task = cx.background_executor().spawn(async move {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture.filter(|f| f.edit_flow()) {
+                    return strict_download::download_v3_fixture(fixture, &task_cancel, &progress);
+                }
                 strict_download::download(&studio, release, &task_cancel, &progress)
             }))
             .ok()
@@ -378,12 +424,22 @@ impl InstallDialog {
             return;
         };
         let studio = self.studio.clone();
+        let mode = self.release.mode();
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let outcome = artifact
                     .install_after_confirmation()
                     .map_err(|_| Failure::Unconfirmed)?;
-                if Manager::installed_state(&studio) != RuntimeInstallState::Verified {
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture.filter(|f| f.edit_flow()) {
+                    if fixture.installed_state() != RuntimeInstallState::Verified {
+                        return Err(Failure::Identity);
+                    }
+                    return Ok(outcome);
+                }
+                if Manager::installed_state_for(&studio, mode) != RuntimeInstallState::Verified {
                     return Err(Failure::Identity);
                 }
                 Ok(outcome)
@@ -422,10 +478,15 @@ impl InstallDialog {
             }
             return;
         }
-        if !strict_gui::release_available() {
+        if !strict_gui::release_available_for(self.release.mode()) {
             return;
         }
-        match strict_gui::open_production(self.studio.clone(), self.project.clone(), cx) {
+        match strict_gui::open_production_for(
+            self.release.mode(),
+            self.studio.clone(),
+            self.project.clone(),
+            cx,
+        ) {
             Ok(()) => w.remove_window(),
             Err(e) => {
                 self.stage = Stage::Error(e);
@@ -473,6 +534,7 @@ impl Render for InstallDialog {
         self.report_stage();
         let mut root=col().size_full().min_h_0().p_5().gap_3().bg(white())
             .child(title("独立实验运行时 · 验证安装"))
+            .when(self.release.mode()==RuntimeMode::ExactEditV3, |d|d.child(pill("v3 精确编辑 · 独立安装与配置，不替换 v2")))
             .child(hint("这是独立的固定实验 OMP 资产，不是正式主程序更新。未签名；精确摘要核验不等于代码签名。不要求自行安装开发工具。"));
         if self.hosted_fixture() {
             root = root.child(pill("真实发布 Windows 实验 OMP · hosted 专用合成测试"));
@@ -495,10 +557,10 @@ impl Render for InstallDialog {
                 .child(text("尚未安装该专用运行时").text_color(rgb(DIM)))
                 .child(hint(format!("可明确点击下载约 {:.0} MiB 的固定文件，只下载数据并校验；稍后仍须单独确认安装。不会自动联网或启动，不改动普通 OMP。也可从发行页手动下载。系统安全警告不能被摘要核验替代。",self.release.size() as f64/1048576.)))
                 .child(row().flex_wrap().gap_2()
-                    .child(action(cx,"strict-download","下载固定文件（联网）",true,|s,_,cx|s.download(cx)))
-                    .child(action(cx,"strict-open-release","打开官方实验发行页",false,|s,_,cx|{
-                        if s.same_release(){cx.open_url(s.release.release_url());}
-                    }))
+                    .when(self.can_download(),|d|d.child(action(cx,"strict-download","下载固定文件（联网）",true,|s,_,cx|s.download(cx)))
+                        .child(action(cx,"strict-open-release","打开官方实验发行页",false,|s,_,cx|{
+                            if s.can_download(){cx.open_url(s.release.release_url());}
+                        })))
                     .child(action(cx,"strict-select-local","选择已下载的 EXE",false,|s,w,cx|s.choose(w,cx)))),
             Stage::State(RuntimeInstallState::Rejected)=>content=content
                 .child(text("现有路径或文件身份未通过核验，不能使用或覆盖。").text_color(rgb(RED)))
@@ -551,7 +613,7 @@ impl Render for InstallDialog {
         }
         if self.stage.verified() {
             content=content.child(hint("文件已验证不代表 OS vault、密钥录入或模型连接已经可用。现阶段只支持专用 adapter 实际核验的凭据状态；未完成的首次系统凭据库初始化不自动修改普通 OMP 凭据槽。"));
-            if self.hosted_fixture() || strict_gui::release_available() {
+            if self.hosted_fixture() || strict_gui::release_available_for(self.release.mode()) {
                 if self.project.as_os_str().is_empty() {
                     content = content.child(hint(
                         "先在主工作台选择本地项目，再回来明确配置独立严格凭据。",

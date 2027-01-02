@@ -8,6 +8,8 @@ mod mcp_trace;
 mod native;
 #[path = "settings_probe.rs"]
 pub(crate) mod probe;
+#[path = "settings_storage.rs"]
+mod storage;
 #[path = "settings_strict_gui.rs"]
 mod strict_gui;
 #[path = "settings_strict_install_ui.rs"]
@@ -163,9 +165,12 @@ impl SettingsLayout {
 }
 #[derive(Default)]
 pub struct Panel {
+    storage: storage::Panel,
     updates: updates::Panel,
     section: Section,
     scope: Scope,
+    external_editor_busy: bool,
+    external_editor_review: Option<EditorReview>,
     inventory: Option<Inventory>,
     busy: bool,
     attempted: bool,
@@ -230,6 +235,11 @@ pub struct Panel {
     auth_login_unresolved: bool,
     runtime_restore_pending: Option<String>,
     pending_runtime_field: Option<String>,
+}
+struct EditorReview {
+    editor: crate::file_actions::ExternalEditor,
+    projects: Vec<PathBuf>,
+    previous: Option<crate::file_actions::ExternalEditor>,
 }
 #[derive(Clone)]
 struct ProviderContext {
@@ -1341,6 +1351,186 @@ impl Studio {
                 ))
             })
     }
+    fn choose_external_editor(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled, "本地工作台设置为只读，不能保存");
+        ensure!(
+            crate::file_actions::trusted_editor_available(),
+            "此平台尚不支持自选外部 IDE"
+        );
+        ensure!(
+            !self.settings_panel.external_editor_busy,
+            "正在验证编辑器，请稍候"
+        );
+        self.settings_panel.external_editor_review = None;
+        self.settings_panel.external_editor_busy = true;
+        let projects = self.editor_project_roots();
+        let previous = self.store.external_editor.clone();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择已安装并信任的原生编辑器可执行文件".into()),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(w, async move |weak, cx| {
+            let selected = paths.await;
+            let result = match selected {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                    let path = paths[0].clone();
+                    let roots = projects.clone();
+                    executor
+                        .spawn(async move {
+                            crate::file_actions::ExternalEditor::select(&path, &roots).map(Some)
+                        })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err(anyhow::anyhow!("未能选择一份原生编辑器程序")),
+            };
+            let _ = weak.update_in(cx, |s, _, cx| {
+                s.settings_panel.external_editor_busy = false;
+                if !s.save_enabled
+                    || s.page != Settings
+                    || s.settings_panel.section != Section::General
+                    || s.editor_project_roots() != projects
+                    || s.store.external_editor != previous
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Some(editor)) => {
+                        s.settings_panel.external_editor_review = Some(EditorReview {
+                            editor,
+                            projects,
+                            previous,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => s.report(Err(error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+    fn confirm_external_editor(
+        &mut self,
+        expected: &crate::file_actions::ExternalEditor,
+    ) -> Result<()> {
+        ensure!(self.save_enabled, "本地工作台设置为只读，不能保存");
+        ensure!(
+            self.page == Settings
+                && self.settings_panel.section == Section::General
+                && crate::file_actions::trusted_editor_available(),
+            "工作台或当前平台已改变，请重新选择"
+        );
+        let review = self
+            .settings_panel
+            .external_editor_review
+            .as_ref()
+            .context("请先选择并验证编辑器")?;
+        ensure!(
+            &review.editor == expected
+                && review.projects == self.editor_project_roots()
+                && review.previous == self.store.external_editor,
+            "编辑器或项目范围已改变，请重新选择"
+        );
+        self.store.external_editor = Some(expected.clone());
+        self.settings_panel.external_editor_review = None;
+        self.dirty = true;
+        self.save();
+        self.info("已保存可信外部 IDE 设置，不会自动执行");
+        Ok(())
+    }
+    fn external_editor_settings(&self, cx: &C) -> Div {
+        let available = crate::file_actions::trusted_editor_available();
+        let configured = self.store.external_editor.as_ref();
+        let busy = self.settings_panel.external_editor_busy;
+        let mut panel = card()
+            .child(section_title(
+                "可信外部 IDE",
+                "可选已安装的原生编辑器。只传入一个已验证项目文本文件的绝对路径，不接受命令、脚本或项目内程序；只有手动从文件菜单选择才启动。",
+            ))
+            .child(hint(
+                "编辑器更新后必须重新选择并信任；程序自身的插件、配置和行为由用户信任，不是沙箱。",
+            ));
+        if let Some(editor) = configured {
+            panel = panel
+                .child(text(editor.path.display().to_string()))
+                .child(hint(format!("SHA-256: {}", editor.fingerprint())));
+        } else {
+            panel = panel.child(hint("未设置自选编辑器；保留原有系统文本编辑动作可用性。"));
+        }
+        if !available {
+            panel = panel.child(note(
+                "当前平台未提供可验证程序身份的自选 IDE 启动方式。",
+                DIM,
+            ));
+        }
+        if busy {
+            return panel.child(pill("正在后台验证所选程序…"));
+        }
+        if let Some(review) = self.settings_panel.external_editor_review.as_ref() {
+            let expected = review.editor.clone();
+            panel = panel
+                .child(note(
+                    "核对以下实际路径和 SHA-256 后，明确确认信任此原生程序。",
+                    BLUE,
+                ))
+                .child(text(review.editor.path.display().to_string()))
+                .child(hint(format!("SHA-256: {}", review.editor.fingerprint())))
+                .child(
+                    settings_row()
+                        .when(self.save_enabled && available, |row| {
+                            row.child(action(
+                                cx,
+                                "editor-trust-confirm",
+                                "信任并启用",
+                                move |s, _, _| s.confirm_external_editor(&expected),
+                            ))
+                        })
+                        .child(action(cx, "editor-trust-cancel", "取消", |s, _, _| {
+                            s.settings_panel.external_editor_review = None;
+                            Ok(())
+                        })),
+                );
+        } else if self.save_enabled {
+            panel = panel.child(
+                settings_row()
+                    .when(available, |row| {
+                        row.child(action(
+                            cx,
+                            "editor-trust-picker",
+                            "选择原生编辑器",
+                            |s, w, cx| s.choose_external_editor(w, cx),
+                        ))
+                    })
+                    .when(configured.is_some(), |row| {
+                        let expected = configured.cloned();
+                        row.child(action(
+                            cx,
+                            "editor-trust-clear",
+                            "清除自选编辑器",
+                            move |s, _, _| {
+                                ensure!(
+                                    s.save_enabled && s.store.external_editor == expected,
+                                    "编辑器设置已改变或不可保存"
+                                );
+                                s.store.external_editor = None;
+                                s.settings_panel.external_editor_review = None;
+                                s.dirty = true;
+                                s.save();
+                                Ok(())
+                            },
+                        ))
+                    }),
+            );
+        }
+        panel
+    }
+
     fn general_settings(&self, cx: &C) -> Div {
         col()
             .gap_4()
@@ -1368,6 +1558,44 @@ impl Studio {
                             |s, on| s.store.onboarding_dismissed = !on,
                         ))
                     }),
+            )
+            .child(
+                card()
+                    .child(section_title(
+                        "后台会话通知",
+                        "应用内提醒始终可用；本机系统通知为可选补充，只发送固定状态文字，不包含会话名称、提示词、路径、审批内容或密钥。",
+                    ))
+                    .when(self.system_notices.supported(), |d| {
+                        d.child(preference_switch(
+                            cx,
+                            "background-system-notifications",
+                            "Windows 本机系统通知",
+                            "后台任务完成、中止或等待用户操作时，可请求 Windows 显示通知。短时间多个事件会合并；关闭应用后不会继续发送。",
+                            self.store.background_system_notifications,
+                            |s, on| {
+                                s.store.background_system_notifications = on;
+                                s.system_notices.set_enabled(on);
+                                if on {
+                                    // Existing unresolved input pre-dates this opt-in.
+                                    // Remember it without emitting a new OS alert.
+                                    for (&index, agent) in &s.agents {
+                                        if !agent.state.requests.is_empty()
+                                            && let Some(session) = s.store.sessions.get(index)
+                                        {
+                                            s.system_notices.observe(
+                                                index,
+                                                &session.id,
+                                                crate::background_notices::Kind::NeedsInput,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                }
+                            },
+                        ))
+                    })
+                    .child(hint(self.system_notices.status_label()))
+                    .child(hint("系统免打扰与通知设置可能抑制横幅；收到或未收到系统横幅都可在应用内查看真实状态。")),
             )
             .child(
                 card()
@@ -1405,6 +1633,7 @@ impl Studio {
                             .child(jump(cx, "会话历史", I::Undo2, History)),
                     ),
             )
+            .child(self.external_editor_settings(cx))
     }
 
     fn appearance_settings(&self, cx: &C) -> Div {
@@ -1790,6 +2019,7 @@ impl Studio {
             .child(card().child(section_title("代码快照","在本机记录任务前的代码，用于审查和安全恢复。"))
                 .child(preference_switch(cx,"storage-checkpoints","自动创建任务快照","关闭只影响未来任务，现有快照与项目文件不会删除。",self.store.checkpoints,|s,on|s.store.checkpoints=on))
                 .child(note("数据目录可能包含项目文件和历史敏感内容。请自行备份并谨慎共享。",DIM)))
+            .child(self.snapshot_storage_card(cx))
     }
     fn start_model_test(&mut self) -> Result<()> {
         ensure!(

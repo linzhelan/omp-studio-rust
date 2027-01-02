@@ -1,0 +1,94 @@
+name: Phase22 v3 gate review targeted preflight and native discovery (no release)
+on:
+  push:
+    branches: [phase22-v3-production-review]
+    paths: [".github/workflows/phase22-v3-review-targeted.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: phase22-targeted-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    if: github.ref == 'refs/heads/phase22-v3-production-review'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            iproute2 util-linux
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Exact source formatting
+        run: cargo +stable fmt --check
+      - name: Validate packaged native smoke script syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors=$null; $tokens=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/windows-strict-entry-smoke.ps1),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { $errors | Format-List; exit 1 }
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Protected both-mode chooser and cross-mode refusal
+        run: cargo +stable test --locked strict_profile_chooser
+      - name: Strict download mode contract
+        run: cargo +stable test --locked strict_download
+      - name: Strict edit exact protocol mode gates
+        run: cargo +stable test --locked edit_mode_tests
+      - name: Strict onboarding route/gate tests
+        run: cargo +stable test --locked settings::strict_gui::tests
+      - name: Exact production gate tests (test binary remains disabled)
+        run: cargo +stable test --locked public_v3_asset_pin_is_distinct_but_app_gates_remain_disabled
+      - name: Build non-test Windows release
+        if: runner.os == 'Windows'
+        run: cargo +stable build --release --locked
+      - name: Package non-test Windows release
+        if: runner.os == 'Windows'
+        run: ./scripts/package.ps1
+      - name: Observe distinct native choices without clicking installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ('omp-strict-entry-package-' + [Guid]::NewGuid().ToString('N'))
+          try {
+            Expand-Archive -LiteralPath (Resolve-Path release/OMP-Studio-Windows-x64.zip).Path -DestinationPath $root
+            foreach ($name in @('omp-studio.exe', 'omp.exe')) {
+              if ((Get-FileHash (Join-Path $root $name) -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path dist $name) -Algorithm SHA256).Hash) { throw "Extracted package mismatch: $name" }
+            }
+            pwsh -NoProfile -File ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $root 'omp-studio.exe') -OutputDir (Join-Path $PWD 'phase22-native-discovery') -ExpectedGate Enabled -V3Review -DiscoveryOnly
+            if ($LASTEXITCODE -ne 0) { throw 'Actual packaged strict-mode discovery failed' }
+          } finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Windows'
+        with:
+          name: phase22-native-discovery
+          path: phase22-native-discovery/
+          if-no-files-found: ignore
+          retention-days: 7

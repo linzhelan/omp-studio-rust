@@ -3959,7 +3959,7 @@ dependencies = [
 
 [[package]]
 name = "omp-studio"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "base64",
@@ -3976,6 +3976,7 @@ dependencies = [
  "markdown",
  "markup5ever_rcdom",
  "portable-pty",
+ "raw-window-handle",
  "regex",
  "semver",
  "serde",

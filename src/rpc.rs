@@ -222,6 +222,18 @@ enum Phase {
     Running,
 }
 
+/// Host-local correlation token for a single arrival of a runtime dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UiRequestBinding {
+    id: String,
+    arrival: uuid::Uuid,
+}
+impl UiRequestBinding {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 #[derive(Default)]
 pub struct Live {
     pub ready: bool,
@@ -230,6 +242,8 @@ pub struct Live {
     pub partial_images: Vec<(u64, InlineImage)>,
     pub thinking: String,
     pub requests: VecDeque<V>,
+    request_arrivals: HashMap<String, uuid::Uuid>,
+    pub structured_ask: bool,
     pub workers: Vec<V>,
     hub: workers::Hub,
     pub models: Vec<String>,
@@ -645,6 +659,13 @@ impl Agent {
     /// Replies are bound to the exact currently visible request, never dequeued by position.
     /// Runtime validation remains authoritative; cancellation never sets timedOut (which
     /// would accept defaults for asks/forms). No host-side remembered approvals.
+    pub(crate) fn respond_bound(&mut self, binding: &UiRequestBinding, value: V) -> Result<()> {
+        ensure!(
+            self.state.matches_request(binding),
+            "该交互请求已取消、替换或处理"
+        );
+        self.respond(&json!(binding.id()), value)
+    }
     pub fn respond(&mut self, id: &V, value: V) -> Result<()> {
         let id_str = id
             .as_str()
@@ -659,6 +680,7 @@ impl Agent {
         let response = validate_answer(request, id_str, value)?;
         self.write(&response)?;
         self.state.requests.retain(|r| r["id"] != *id);
+        self.state.request_arrivals.remove(id_str);
         self.state.recompute_busy();
         Ok(())
     }
@@ -826,6 +848,8 @@ impl Agent {
                         self.phase = Phase::Running;
                         self.state.ready = true;
                         self.state.last_status = "OMP 已连接".into();
+                        // Optional official v19.9.2 whole extension ask-dialog opt-in.
+                        self.control(json!({"type":"set_ask_dialog","enabled":true}))?;
                         self.control(json!({"type":"set_subagent_subscription","level":"events"}))?;
                         self.control(json!({"type":"get_available_commands"}))?;
                         self.control(json!({"type":"get_session_stats"}))?;
@@ -880,6 +904,7 @@ impl Agent {
         self.state.ready = false;
         self.state.busy = false;
         self.state.requests.clear();
+        self.state.request_arrivals.clear();
         self.state.open_urls.clear();
         self.waiting.clear();
         let diagnostics = self
@@ -1721,6 +1746,18 @@ impl Live {
         }
         self.apply_with_budget(s, v, &mut budget)
     }
+    pub(crate) fn request_binding(&self, id: &str) -> Option<UiRequestBinding> {
+        if !self.requests.iter().any(|r| r["id"].as_str() == Some(id)) {
+            return None;
+        }
+        Some(UiRequestBinding {
+            id: id.to_owned(),
+            arrival: *self.request_arrivals.get(id)?,
+        })
+    }
+    pub(crate) fn matches_request(&self, binding: &UiRequestBinding) -> bool {
+        self.request_binding(binding.id()).as_ref() == Some(binding)
+    }
     pub fn apply_with_budget(&mut self, s: &mut Session, v: V, budget: &mut Budget) -> Option<V> {
         self.worker_parent_event(&v);
         let d = &v["data"];
@@ -1741,7 +1778,12 @@ impl Live {
                     // Unknown/stale response, not authoritative for a current action.
                     return None;
                 }
-                if v["success"] != true {
+                if cmd == "set_ask_dialog" {
+                    self.structured_ask = v["success"] == true && d["enabled"] == true;
+                    if !self.structured_ask {
+                        self.log("OMP 使用兼容的 select/editor 交互模式".into());
+                    }
+                } else if v["success"] != true {
                     if matches!(cmd, "prompt" | "abort_and_prompt") {
                         self.prompts.remove(id);
                         self.turn_failed = true;
@@ -2167,7 +2209,12 @@ impl Live {
             }
             "subagent_event" => self.worker_event(&v["payload"]),
             "extension_ui_request" => match string(&v["method"]) {
-                "cancel" => self.requests.retain(|r| r["id"] != v["targetId"]),
+                "cancel" => {
+                    self.requests.retain(|r| r["id"] != v["targetId"]);
+                    if let Some(id) = v["targetId"].as_str() {
+                        self.request_arrivals.remove(id);
+                    }
+                }
                 "notify" => self.last_status = short(string(&v["message"]), 2000),
                 "setStatus" => self.last_status = short(string(&v["statusText"]), 2000),
                 "open_url" => {
@@ -2181,6 +2228,8 @@ impl Live {
                     if v["id"].as_str().is_some_and(|id| !id.is_empty())
                         && !self.requests.iter().any(|r| r["id"] == v["id"])
                     {
+                        let id = string(&v["id"]).to_owned();
+                        self.request_arrivals.insert(id, uuid::Uuid::new_v4());
                         self.requests.push_back(v);
                         self.last_status = "等待用户交互".into();
                     }
@@ -2454,6 +2503,42 @@ mod tests {
         );
         assert_eq!(l.requests[0]["id"], "a");
         assert_eq!(l.requests.len(), 1);
+    }
+    #[test]
+    fn dialog_arrival_binding_rejects_cancelled_reused_and_other_connection_ids() {
+        let mut live = Live::default();
+        let mut s = session();
+        let select = json!({"type":"extension_ui_request","method":"select","id":"reuse","options":["once","deny"]});
+        live.apply(&mut s, select.clone());
+        let first = live.request_binding("reuse").unwrap();
+        live.apply(&mut s, select.clone());
+        assert_eq!(live.request_binding("reuse").as_ref(), Some(&first));
+        live.apply(
+            &mut s,
+            json!({"type":"extension_ui_request","method":"cancel","targetId":"reuse"}),
+        );
+        assert!(!live.matches_request(&first));
+        live.apply(&mut s, select.clone());
+        let second = live.request_binding("reuse").unwrap();
+        assert_ne!(first, second);
+        assert!(!live.matches_request(&first));
+        assert!(live.matches_request(&second));
+        let mut other = Live::default();
+        other.apply(&mut s, select);
+        assert!(!other.matches_request(&second));
+        assert!(live.matches_request(&second));
+    }
+    #[test]
+    fn optional_native_ask_capability_falls_back_without_turn_failure() {
+        let mut live = Live::default();
+        let mut s = session();
+        let command = json!({"type":"set_ask_dialog","enabled":true});
+        live.record_command("old", &command, false);
+        live.apply(&mut s,json!({"type":"response","id":"old","command":"set_ask_dialog","success":false,"error":"unsupported"}));
+        assert!(!live.structured_ask && !live.turn_failed && s.messages.is_empty());
+        live.record_command("new", &command, false);
+        live.apply(&mut s,json!({"type":"response","id":"new","command":"set_ask_dialog","success":true,"data":{"enabled":true}}));
+        assert!(live.structured_ask && !live.turn_failed && s.messages.is_empty());
     }
     #[test]
     fn exact_ask_shape_and_no_secret_input() {

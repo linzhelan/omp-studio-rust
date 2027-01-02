@@ -365,14 +365,15 @@ enum ApprovalSpec {
     Unsupported(String),
 }
 pub struct ApprovalDraft {
+    binding: rpc::UiRequestBinding,
     spec: ApprovalSpec,
     inputs: HashMap<String, Field>,
     choices: HashMap<String, Vec<String>>,
     other: HashMap<String, Field>,
 }
-fn native_input(
+fn native_input<T: 'static>(
     w: &mut Window,
-    cx: &mut C,
+    cx: &mut Context<T>,
     initial: String,
     placeholder: String,
     multi: bool,
@@ -403,9 +404,13 @@ fn parse_ask(q: &V) -> Result<Vec<AskQuestion>> {
             let options = q["options"].as_array().context("缺少选项")?;
             ensure!(options.len() <= 100, "选项过多");
             let mut labels = HashSet::new();
+            let recommended = q["recommended"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok());
             let options = options
                 .iter()
-                .map(|o| {
+                .enumerate()
+                .map(|(index, o)| {
                     let value = o["label"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -413,7 +418,12 @@ fn parse_ask(q: &V) -> Result<Vec<AskQuestion>> {
                     ensure!(labels.insert(value), "选项标签重复");
                     let desc = string(&o["description"]);
                     let preview = string(&o["preview"]);
-                    let label = [value, desc, preview]
+                    let suggested = if recommended == Some(index) {
+                        "OMP 建议（未自动选择）"
+                    } else {
+                        ""
+                    };
+                    let label = [value, desc, preview, suggested]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
@@ -427,7 +437,10 @@ fn parse_ask(q: &V) -> Result<Vec<AskQuestion>> {
                 .collect::<Result<Vec<_>>>()?;
             Ok(AskQuestion {
                 id: id.into(),
-                title: title.into(),
+                title: q["header"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map_or_else(|| title.to_owned(), |h| format!("{h} · {title}")),
                 options,
                 multi: q["multi"] == true,
             })
@@ -435,7 +448,15 @@ fn parse_ask(q: &V) -> Result<Vec<AskQuestion>> {
         .collect()
 }
 impl ApprovalDraft {
-    fn new(q: &V, w: &mut Window, cx: &mut C) -> Self {
+    pub(crate) fn binding(&self) -> &rpc::UiRequestBinding {
+        &self.binding
+    }
+    pub(crate) fn new<T: 'static>(
+        q: &V,
+        binding: rpc::UiRequestBinding,
+        w: &mut Window,
+        cx: &mut Context<T>,
+    ) -> Self {
         let spec = match string(&q["method"]) {
             "input" | "editor" if q["secret"] != true => ApprovalSpec::Value,
             "form" => match approval::parse_form(string(&q["html"])) {
@@ -451,6 +472,7 @@ impl ApprovalDraft {
             ),
         };
         let mut draft = Self {
+            binding,
             spec,
             inputs: HashMap::new(),
             choices: HashMap::new(),
@@ -515,7 +537,32 @@ impl ApprovalDraft {
         }
         draft
     }
-    fn toggle(&mut self, field: &str, value: &str, multi: bool) -> Result<()> {
+    pub(crate) fn toggle(&mut self, field: &str, value: &str) -> Result<()> {
+        let (options, multi) = match &self.spec {
+            ApprovalSpec::Html(form) => {
+                let f = form
+                    .fields
+                    .iter()
+                    .find(|f| f.name == field)
+                    .context("回答字段已失效")?;
+                let FieldKind::Choice(c) = &f.kind else {
+                    anyhow::bail!("此字段不是选择项")
+                };
+                (&c.options, c.is_multiple())
+            }
+            ApprovalSpec::Ask(questions) => {
+                let q = questions
+                    .iter()
+                    .find(|q| q.id == field)
+                    .context("回答字段已失效")?;
+                (&q.options, q.multi)
+            }
+            _ => anyhow::bail!("当前请求没有选择项"),
+        };
+        ensure!(
+            options.iter().any(|o| o.value == value),
+            "选项不属于当前字段"
+        );
         let selected = self.choices.get_mut(field).context("回答字段已失效")?;
         if let Some(i) = selected.iter().position(|v| v == value) {
             selected.remove(i);
@@ -539,7 +586,24 @@ impl ApprovalDraft {
             .map(|f| f.read(cx).value().to_string())
             .unwrap_or_default()
     }
-    fn answer(&self, cx: &App) -> Result<V> {
+    #[cfg(all(test, unix))]
+    pub(crate) fn probe_field(&self, name: &str, other: bool) -> Option<Field> {
+        if other {
+            self.other.get(name).cloned()
+        } else {
+            self.inputs.get(name).cloned()
+        }
+    }
+    pub(crate) fn ensure_committed(&self, w: &mut Window, cx: &mut App) -> Result<()> {
+        for field in self.inputs.values().chain(self.other.values()) {
+            ensure!(
+                !composer_is_composing(field, w, cx),
+                "请先完成回答输入法组合"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn answer(&self, cx: &App) -> Result<V> {
         match &self.spec {
             ApprovalSpec::Value => {
                 let value = Self::entered(&self.inputs, "value", cx);
@@ -589,6 +653,151 @@ impl ApprovalDraft {
             }
             ApprovalSpec::Unsupported(reason) => anyhow::bail!("{reason}"),
         }
+    }
+    /// Render inert native controls in either GPUI window.
+    pub(crate) fn render_body<T: 'static>(
+        &self,
+        prefix: &str,
+        cx: &Context<T>,
+        toggle: impl Fn(&mut T, &str, &str, &mut Context<T>) + Clone + 'static,
+    ) -> (Div, bool) {
+        let mut body = col().gap_2();
+        match &self.spec {
+            ApprovalSpec::Value => {
+                if let Some(field) = self.inputs.get("value") {
+                    body = body.child(Input::new(field));
+                }
+            }
+            ApprovalSpec::Html(form) => {
+                body = body.child(text(&form.description));
+                for f in &form.fields {
+                    match &f.kind {
+                        FieldKind::Text(_) => {
+                            if let Some(input) = self.inputs.get(&f.name) {
+                                body = body.child(
+                                    col()
+                                        .gap_1()
+                                        .child(text(format!(
+                                            "{}{}",
+                                            f.label,
+                                            if f.required { " *" } else { "" }
+                                        )))
+                                        .child(Input::new(input)),
+                                );
+                            }
+                        }
+                        FieldKind::Choice(c) => {
+                            body = body.child(self.render_choices(
+                                prefix,
+                                &f.name,
+                                &f.label,
+                                f.required,
+                                &c.options,
+                                c.is_multiple(),
+                                cx,
+                                toggle.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            ApprovalSpec::Ask(questions) => {
+                for q in questions {
+                    body = body.child(self.render_choices(
+                        prefix,
+                        &q.id,
+                        &q.title,
+                        false,
+                        &q.options,
+                        q.multi,
+                        cx,
+                        toggle.clone(),
+                    ));
+                }
+            }
+            ApprovalSpec::Unsupported(message) => {
+                return (
+                    body.child(text(message).text_color(rgb(RED)))
+                        .child(hint("请取消请求；不会代为填写或提交默认值。")),
+                    false,
+                );
+            }
+        }
+        (body, true)
+    }
+    fn render_choices<T: 'static>(
+        &self,
+        prefix: &str,
+        field: &str,
+        label: &str,
+        required: bool,
+        options: &[FormOption],
+        multi: bool,
+        cx: &Context<T>,
+        toggle: impl Fn(&mut T, &str, &str, &mut Context<T>) + Clone + 'static,
+    ) -> Div {
+        let mut view = col()
+            .gap_2()
+            .child(text(format!("{label}{}", if required { " *" } else { "" })));
+        for (n, opt) in options.iter().enumerate() {
+            let active = self.chosen(field).contains(&opt.value);
+            let control_id = format!("{prefix}-{field}-{n}");
+            let (field, value) = (field.to_owned(), opt.value.clone());
+            let toggle = toggle.clone();
+            view = view.child(
+                row()
+                    .id(SharedString::from(control_id))
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if active { BLUE } else { LINE }))
+                    .p_2()
+                    .hover(|d| d.bg(rgb(TINT)))
+                    .when(active, |d| d.bg(rgb(TINT)))
+                    .child(text(if active {
+                        "✓"
+                    } else if multi {
+                        "□"
+                    } else {
+                        "○"
+                    }))
+                    .child(text(&opt.label).flex_1().min_w_0())
+                    .on_click(cx.listener(move |owner, _, _, cx| {
+                        toggle(owner, &field, &value, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some(other) = self.other.get(field) {
+            view = view
+                .child(hint(if multi {
+                    "还可填写其他回答"
+                } else {
+                    "填入其他回答后将使用该答案代替选项"
+                }))
+                .child(Input::new(other));
+        }
+        view
+    }
+}
+/// Markers represent the runtime's own checked state, not a new wire method.
+pub(crate) fn select_caption(q: &V, index: usize, label: &str) -> String {
+    let count = q["markableCount"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or_else(|| q["options"].as_array().map_or(0, Vec::len));
+    if index >= count {
+        return label.to_owned();
+    }
+    match string(&q["selectionMarker"]) {
+        "checkbox" => {
+            let checked = q["checkedIndices"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(index as u64)));
+            format!("{} {label}", if checked { "☑" } else { "☐" })
+        }
+        "radio" => format!("○ {label}"),
+        _ => label.to_owned(),
     }
 }
 impl Studio {
@@ -1401,109 +1610,81 @@ impl Studio {
     }
     fn sync_approval_drafts(&mut self, i: usize, w: &mut Window, cx: &mut C) {
         let agents = &self.agents;
-        self.chat_approvals.retain(|(session, id), _| {
-            agents.get(session).is_some_and(|a| {
-                a.state
-                    .requests
-                    .iter()
-                    .any(|q| q["id"].as_str() == Some(id.as_str()))
-            })
+        self.chat_approvals.retain(|(session, id), draft| {
+            draft.binding().id() == id
+                && agents
+                    .get(session)
+                    .is_some_and(|a| a.state.matches_request(draft.binding()))
         });
-        let Some(q) = self
-            .agents
-            .get(&i)
-            .and_then(|a| a.state.requests.front())
-            .cloned()
-        else {
+        let Some((q, binding)) = self.agents.get(&i).and_then(|a| {
+            let q = a.state.requests.front()?;
+            let binding = a.state.request_binding(q["id"].as_str()?)?;
+            Some((q.clone(), binding))
+        }) else {
             return;
         };
         if matches!(string(&q["method"]), "confirm" | "select") {
             return;
         }
-        let Some(id) = q["id"].as_str() else { return };
-        let key = (i, id.to_owned());
-        if !self.chat_approvals.contains_key(&key) {
-            self.chat_approvals
-                .insert(key, ApprovalDraft::new(&q, w, cx));
-        }
+        let key = (i, binding.id().to_owned());
+        self.chat_approvals
+            .entry(key)
+            .or_insert_with(|| ApprovalDraft::new(&q, binding, w, cx));
     }
-    pub(crate) fn reply(&mut self, i: usize, id: &V, value: V) -> Result<()> {
+    pub(crate) fn reply(
+        &mut self,
+        i: usize,
+        binding: &rpc::UiRequestBinding,
+        value: V,
+    ) -> Result<()> {
+        let session = self.store.sessions.get(i).context("会话已关闭")?;
         ensure!(
-            !self.project_io_busy(&self.store.sessions[i].project),
+            !self.project_io_busy(&session.project),
             "等待项目快照操作完成"
         );
         let a = self.agents.get_mut(&i).context("连接已关闭")?;
-        a.respond(id, value)?;
-        if let Some(id) = id.as_str() {
-            self.chat_approvals.remove(&(i, id.to_owned()));
-        }
+        a.respond_bound(binding, value)?;
+        self.chat_approvals.remove(&(i, binding.id().to_owned()));
         Ok(())
     }
-    fn submit_form(&mut self, i: usize, id: &V, cx: &App) -> Result<()> {
-        let key = (i, id.as_str().context("请求编号无效")?.to_owned());
-        let answer = self
-            .chat_approvals
-            .get(&key)
-            .context("请求已取消")?
-            .answer(cx)?;
-        self.reply(i, id, answer)
-    }
-    fn choices_view(
-        &self,
+    fn approval_draft_mut(
+        &mut self,
         i: usize,
-        key: &(usize, String),
-        field: &str,
-        label: &str,
-        required: bool,
-        options: &[FormOption],
-        multi: bool,
-        draft: &ApprovalDraft,
-        cx: &C,
-    ) -> Div {
-        let mut view = col()
-            .gap_2()
-            .child(text(format!("{label}{}", if required { " *" } else { "" })));
-        for (n, opt) in options.iter().enumerate() {
-            let active = draft.chosen(field).contains(&opt.value);
-            let (id, field, value) = (key.1.clone(), field.to_owned(), opt.value.clone());
-            let control_id = format!("choice-{i}-{id}-{field}-{n}");
-            view = view.child(
-                click(cx, control_id, move |s, _, _| {
-                    let key = (i, id.clone());
-                    ensure!(
-                        s.agents.get(&i).is_some_and(|a| a
-                            .state
-                            .requests
-                            .iter()
-                            .any(|q| q["id"] == id.as_str())),
-                        "请求已取消"
-                    );
-                    s.chat_approvals
-                        .get_mut(&key)
-                        .context("请求已取消")?
-                        .toggle(&field, &value, multi)
-                })
-                .border_1()
-                .border_color(rgb(if active { BLUE } else { LINE }))
-                .p_2()
-                .when(active, |d| d.bg(rgb(TINT)))
-                .child(text(if active { "✓" } else { "○" }))
-                .child(text(&opt.label).flex_1()),
-            );
-        }
-        if let Some(other) = draft.other.get(field) {
-            view = view
-                .child(hint(if multi {
-                    "还可填写其他回答"
-                } else {
-                    "填入其他回答后将使用该答案代替选项"
-                }))
-                .child(Input::new(other));
-        }
-        view
+        binding: &rpc::UiRequestBinding,
+    ) -> Result<&mut ApprovalDraft> {
+        ensure!(
+            self.agents
+                .get(&i)
+                .is_some_and(|a| a.state.matches_request(binding)),
+            "请求已取消、替换或处理"
+        );
+        let draft = self
+            .chat_approvals
+            .get_mut(&(i, binding.id().to_owned()))
+            .context("请求已取消")?;
+        ensure!(draft.binding() == binding, "交互草稿已失效");
+        Ok(draft)
+    }
+    fn submit_form(
+        &mut self,
+        i: usize,
+        binding: &rpc::UiRequestBinding,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        let draft = self.approval_draft_mut(i, binding)?;
+        draft.ensure_committed(w, cx)?;
+        let answer = draft.answer(cx)?;
+        self.reply(i, binding, answer)
     }
     fn question(&self, i: usize, q: &V, cx: &C) -> Div {
-        let id = q["id"].clone();
+        let Some(binding) = self
+            .agents
+            .get(&i)
+            .and_then(|a| a.state.request_binding(q["id"].as_str()?))
+        else {
+            return card().child(hint("交互请求已取消或身份未核验；未提交回答。"));
+        };
         let mut d = card()
             .border_color(rgb(BLUE))
             .child(pill(if q["approval"] == true {
@@ -1516,10 +1697,15 @@ impl Studio {
         if let Some(path) = q["planFilePath"].as_str() {
             d = d.child(hint(format!("待批准的计划：{path}")));
         }
+        if q["timeout"].as_u64().is_some() {
+            d = d.child(hint(
+                "超时由 OMP 管理（可能采用原生默认值）；Studio 不代为提交。",
+            ));
+        }
         match string(&q["method"]) {
             "confirm" => {
-                let approve = id.clone();
-                let refuse = id.clone();
+                let approve = binding.clone();
+                let refuse = binding.clone();
                 d = d.child(
                     row()
                         .child(btn(cx, "同意", I::Check, move |s, _, _| {
@@ -1534,23 +1720,18 @@ impl Studio {
                 for (n, opt) in q["options"].as_array().into_iter().flatten().enumerate() {
                     let Some(label) = opt.as_str() else { continue };
                     let value = label.to_owned();
-                    let request = id.clone();
-                    let checked = q["checkedIndices"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(n as u64)));
+                    let request = binding.clone();
                     let desc = q["optionDetails"]
                         .get(n)
                         .and_then(|v| v["description"].as_str())
                         .unwrap_or("");
-                    let caption = if checked {
-                        format!("✓ {label}")
-                    } else {
-                        label.to_owned()
-                    };
+                    let caption = select_caption(q, n, label);
                     d = d.child(
-                        click(cx, format!("select-{i}-{request}-{n}"), move |s, _, _| {
-                            s.reply(i, &request, json!({"value":value}))
-                        })
+                        click(
+                            cx,
+                            format!("select-{i}-{}-{n}", request.id()),
+                            move |s, _, _| s.reply(i, &request, json!({"value":value})),
+                        )
                         .border_1()
                         .border_color(rgb(LINE))
                         .p_2()
@@ -1566,78 +1747,32 @@ impl Studio {
                 }
             }
             _ => {
-                let key = (i, id.as_str().unwrap_or("").to_owned());
-                if let Some(draft) = self.chat_approvals.get(&key) {
-                    let mut supported = true;
-                    match &draft.spec {
-                        ApprovalSpec::Value => {
-                            if let Some(field) = draft.inputs.get("value") {
-                                d = d.child(Input::new(field));
-                            }
-                        }
-                        ApprovalSpec::Html(form) => {
-                            d = d.child(text(&form.description));
-                            for f in &form.fields {
-                                match &f.kind {
-                                    FieldKind::Text(_) => {
-                                        if let Some(input) = draft.inputs.get(&f.name) {
-                                            d = d.child(
-                                                col()
-                                                    .gap_1()
-                                                    .child(text(format!(
-                                                        "{}{}",
-                                                        f.label,
-                                                        if f.required { " *" } else { "" }
-                                                    )))
-                                                    .child(Input::new(input)),
-                                            );
-                                        }
-                                    }
-                                    FieldKind::Choice(c) => {
-                                        d = d.child(self.choices_view(
-                                            i,
-                                            &key,
-                                            &f.name,
-                                            &f.label,
-                                            f.required,
-                                            &c.options,
-                                            c.is_multiple(),
-                                            draft,
-                                            cx,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        ApprovalSpec::Ask(questions) => {
-                            for question in questions {
-                                d = d.child(self.choices_view(
-                                    i,
-                                    &key,
-                                    &question.id,
-                                    &question.title,
-                                    false,
-                                    &question.options,
-                                    question.multi,
-                                    draft,
-                                    cx,
-                                ));
-                            }
-                        }
-                        ApprovalSpec::Unsupported(message) => {
-                            supported = false;
-                            d = d
-                                .child(text(message).text_color(rgb(RED)))
-                                .child(hint("请取消请求；不会代为填写或提交默认值。"));
-                        }
-                    }
+                let key = (i, binding.id().to_owned());
+                if let Some(draft) = self
+                    .chat_approvals
+                    .get(&key)
+                    .filter(|d| d.binding() == &binding)
+                {
+                    let request = binding.clone();
+                    let (body, supported) = draft.render_body(
+                        &format!("main-approval-{i}-{}", binding.id()),
+                        cx,
+                        move |s, field, value, cx| {
+                            let result = s
+                                .approval_draft_mut(i, &request)
+                                .and_then(|d| d.toggle(field, value));
+                            s.report(result);
+                            cx.notify();
+                        },
+                    );
+                    d = d.child(body);
                     if supported {
-                        let request = id.clone();
+                        let request = binding.clone();
                         d = d.child(primary_btn(
                             cx,
                             "提交回答",
                             I::ArrowUp,
-                            move |s, _, cx| s.submit_form(i, &request, cx),
+                            move |s, w, cx| s.submit_form(i, &request, w, cx),
                         ));
                     }
                 } else {
@@ -1646,7 +1781,7 @@ impl Studio {
             }
         }
         d.child(btn(cx, "取消请求", I::Close, move |s, _, _| {
-            s.reply(i, &id, json!({"cancelled":true}))
+            s.reply(i, &binding, json!({"cancelled":true}))
         }))
     }
     pub(crate) fn toggle_composer_readonly(&mut self, i: usize) -> Result<()> {
@@ -3479,6 +3614,22 @@ pub fn markdown(id: String, content: String, w: &mut Window, cx: &mut App) -> Te
 mod tests {
     use super::{may_mutate_project, message_matches, prompt_history};
 
+    #[test]
+    fn native_select_markers_are_presentation_and_ask_recommendation_is_not_selected() {
+        let q = serde_json::json!({"options":["One","Two","Done"],"selectionMarker":"checkbox","checkedIndices":[0,2],"markableCount":2});
+        assert_eq!(super::select_caption(&q, 0, "One"), "☑ One");
+        assert_eq!(super::select_caption(&q, 1, "Two"), "☐ Two");
+        assert_eq!(super::select_caption(&q, 2, "Done"), "Done");
+        let q = serde_json::json!({"options":["One"],"selectionMarker":"radio","initialIndex":0});
+        assert_eq!(super::select_caption(&q, 0, "One"), "○ One");
+        let q = serde_json::json!({"questions":[{"id":"q","question":"Choose","header":"Group","multi":true,"recommended":1,"options":[{"label":"A"},{"label":"B"}]}]});
+        let parsed = super::parse_ask(&q).unwrap();
+        assert_eq!(parsed[0].title, "Group · Choose");
+        assert!(parsed[0].multi);
+        assert!(parsed[0].options.iter().all(|o| !o.selected));
+        assert!(parsed[0].options[1].label.contains("建议（未自动选择）"));
+        assert_eq!(parsed[0].options[1].value, "B");
+    }
     #[test]
     fn plain_readonly_chat_needs_no_git_snapshot() {
         assert!(!may_mutate_project(true, "hello @src/main.rs"));

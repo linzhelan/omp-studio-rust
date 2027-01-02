@@ -102,6 +102,8 @@ fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub struct Store {
     pub checkpoints: bool,
     pub restore_session_on_startup: bool,
+    /// Opt-in local Windows system notices; in-app notices are always available.
+    pub background_system_notifications: bool,
     /// Hide the optional first-run guidance on Home without affecting setup.
     pub onboarding_dismissed: bool,
     pub update_watch: crate::update_watch::Preferences,
@@ -110,6 +112,8 @@ pub struct Store {
     pub runtime: String,
     /// Previous explicit runtime setting; an empty string means automatic/bundled.
     pub previous_runtime: Option<String>,
+    /// User-reviewed installed native executable; no shell command or secret.
+    pub(crate) external_editor: Option<crate::file_actions::ExternalEditor>,
     pub model: String,
     pub thinking: String,
     pub readonly: bool,
@@ -130,12 +134,14 @@ impl Default for Store {
         Self {
             checkpoints: true,
             restore_session_on_startup: true,
+            background_system_notifications: false,
             onboarding_dismissed: false,
             update_watch: crate::update_watch::Preferences::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
             runtime: String::new(),
             previous_runtime: None,
+            external_editor: None,
             model: String::new(),
             thinking: String::new(),
             readonly: true,
@@ -1071,6 +1077,21 @@ mod tests {
         assert_ne!(session.messages.revision(), iterated);
         assert_eq!(session.messages.len(), 1);
         assert_eq!(session.updated, updated);
+    }
+    #[test]
+    fn system_notification_preference_defaults_off_and_round_trips() {
+        let mut store = Store::default();
+        assert!(!store.background_system_notifications);
+        let mut old = serde_json::to_value(&store).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("background_system_notifications");
+        let restored: Store = serde_json::from_value(old).unwrap();
+        assert!(!restored.background_system_notifications);
+        store.background_system_notifications = true;
+        let restored: Store =
+            serde_json::from_value(serde_json::to_value(&store).unwrap()).unwrap();
+        assert!(restored.background_system_notifications);
     }
     #[test]
     fn history() {

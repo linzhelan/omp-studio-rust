@@ -303,3 +303,46 @@ GUI tests to the new exact capability/pin.
 Until such evidence exists, present these as proposals only. The currently
 reviewed strict v2 runtime remains file read/write only; no claim of complete
 AI coding capability or OS-level isolation.
+
+### Local final-candidate read-only review receipt (not restore)
+
+Strict v3's successful edit result is a **metadata receipt**: native
+`studio-strict-literal-edit-v1` in both content and details supplies relative
+path, before/after SHA-256 and byte lengths. The host checks the actual
+authorized call and equality with its preview. This is not an authenticated
+postpublication file identity or a live path/vault authority. A matching
+hash alone cannot establish that the exact approved file is still the same
+object (for example, a same-content replacement), and the approved model
+`strict_edit` tool is not a user-authenticated restore operation. Reissuing a
+model prompt or directly writing through the host would not reuse the
+native path/ignore, live vault, identity and one-use publication checks.
+The ordinary mode's persistent snapshot workflow is available when a
+snapshot was actually captured before the relevant ordinary-mode operation;
+it is not a retroactive backup of a strict session.
+
+The local candidate therefore adds a **read-only latest confirmed review
+receipt**, not Undo/Restore. Only after explicit one-time approval and the
+matching verified native result (same host-observed tool-call ID and exact
+preview) is the previously rendered complete escaped JSON eligible to be
+redisplayed. It is hidden by default until explicitly expanded in the ready
+session, shows original fragment/hash metadata only, and never becomes a
+model prompt, clipboard action, or a new filesystem write. It is not a
+fresh disk read and cannot indicate whether another process changed the
+file. No full preimage or persistent snapshot is kept. The bounded JSON
+holder zeroizes on drop; temporary UI rendering copies and process memory
+are not claimed to be isolated or comprehensively erased. A new task,
+new tool approval/result, refusal, failed/stopped/closed session or explicit
+clear drops the receipt; there is no recovery or review after restart.
+No native protocol permission, credential handling or file write path has
+changed. The proposed authenticated native user recovery capability remains
+unsupported pending separate native interface/identity and actual publication
+verification.
+
+Local static formatting and two focused receipt tests cover exact successful
+correlation, stale call ID, mismatching metadata and empty/oversized input.
+The same source module was compiled and run offline with the locked
+zeroize 1.9.2 and a matching synthetic metadata struct in a separate target;
+full app compile and Windows actual UI click/verification remain pending.
+The existing hosted synthetic v3 GUI fixture adds explicit assertions for
+success-only review, hidden default, and clearing on a later task; the
+extended fixture has not yet run on a Windows desktop.

@@ -25,7 +25,7 @@ jobs:
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
             libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-            iproute2 util-linux
+            iproute2 util-linux xvfb xauth
       - name: Prepare Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@v4
@@ -65,6 +65,33 @@ jobs:
           with open(sys.argv[2], "a") as out:
               out.write("STUDIO_STOCK_TEST_BINARY=" + paths.pop() + "\n")
           PY
+      - name: Actual isolated GPUI approval and detached-window forms
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d "$RUNNER_TEMP/studio-approvals-XXXXXXXX")"
+          mkdir -m 700 "$fixture/home" "$fixture/runtime"
+          sudo /usr/bin/unshare --net --pid --fork --mount-proc --kill-child=SIGKILL -- /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" \
+                OMP_STUDIO_APPROVAL_TEST_ROOT="$3" OMP_STUDIO_HOME="$3/studio" \
+                PI_CODING_AGENT_DIR="$3/agent" OMP_CODING_AGENT_DIR="$3/agent" \
+                /usr/bin/xvfb-run -a -s "-screen 0 1280x900x24 -nolisten tcp" \
+                "$4" popout::approval_native_tests::local_native_detached_approval_dialogs \
+                  --exact --ignored --nocapture
+          ' _ "$(id -u)" "$(id -g)" "$fixture" "$STUDIO_STOCK_TEST_BINARY" \
+            2>&1 | tee native-approval-proof.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' native-approval-proof.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-approval-proof
+          path: native-approval-proof.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Download and verify official v19.9.2 Linux x64
         shell: bash
         run: |
