@@ -614,6 +614,10 @@ impl Studio {
                 .any(|j| *j != i && self.store.sessions.get(*j).is_some_and(|s| &s.id == id)),
             "该原生会话已由其他连接占用"
         );
+        ensure!(
+            self.agents.contains_key(&i) || !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成，再连接新会话"
+        );
         if let std::collections::hash_map::Entry::Vacant(e) = self.agents.entry(i) {
             e.insert(Agent::start(&self.store.runtime, &self.store.sessions[i])?);
         }
@@ -623,6 +627,7 @@ impl Studio {
         self.dispatch(i, text, true)
     }
     pub fn dispatch(&mut self, i: usize, text: String, include_files: bool) -> Result<()> {
+        ensure!(!self.settings_panel.provider_write_active(), "请等待当前服务商配置写入完成；草稿保留");
         ensure!(self.save_enabled, "历史记录目前只读，不能发送或更改会话");
         ensure!(
             self.store
@@ -1660,6 +1665,7 @@ impl Studio {
                 let m = id.to_owned();
                 choices = choices.child(
                     click(cx, format!("model-{id}"), move |s, _, _| {
+                        ensure!(!s.settings_panel.provider_write_active(), "请等待当前服务商配置写入完成");
                         let (p, model) = m.split_once('/').context("模型名无效")?;
                         s.agent(i)?
                             .send(json!({"type":"set_model","provider":p,"modelId":model}))?;
