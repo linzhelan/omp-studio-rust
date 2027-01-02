@@ -31,17 +31,8 @@ jobs:
           key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-studio-v1-
-      - name: Format authored source
-        run: cargo +stable fmt
-      - name: Preserve formatted source for exact integration
-        uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: formatted-popout-source
-          path: |
-            src/popout.rs
-            src/chat.rs
-            src/composer_native_tests.rs
+      - name: Formatting
+        run: cargo +stable fmt --check
       - name: Check targets
         run: cargo +stable check --all-targets --locked
       - name: Test ordinary reference validation

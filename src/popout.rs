@@ -152,9 +152,11 @@ impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let token = chat::composer::current(&self.input, cx);
-        if self.reference_search.as_ref().is_some_and(|search| {
-            token.as_ref() != Some(&search.token)
-        }) {
+        if self
+            .reference_search
+            .as_ref()
+            .is_some_and(|search| token.as_ref() != Some(&search.token))
+        {
             // Invalidate immediately when the text no longer contains the
             // searched token. An old worker may finish, but cannot attach
             // its result to a later request.
@@ -267,7 +269,10 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(!composer_is_composing(&self.input, w, cx), "请先完成输入法组合");
+        ensure!(
+            !composer_is_composing(&self.input, w, cx),
+            "请先完成输入法组合"
+        );
         let chat::completion::Trigger::Mention { query, .. } = &expected.trigger else {
             anyhow::bail!("当前不是文件引用");
         };
@@ -309,7 +314,10 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(!composer_is_composing(&self.input, w, cx), "请先完成输入法组合");
+        ensure!(
+            !composer_is_composing(&self.input, w, cx),
+            "请先完成输入法组合"
+        );
         let (id, project) = self.reference_binding(expected, cx)?;
         ensure!(
             self.reference_search.as_ref().is_some_and(|search| {
@@ -318,7 +326,9 @@ impl Popout {
                     && &search.token == expected
                     && search.result.as_ref().is_some_and(|result| {
                         result.as_ref().is_ok_and(|r| {
-                            r.entries.iter().any(|c| c.path == candidate.path && c.directory == candidate.directory)
+                            r.entries.iter().any(|c| {
+                                c.path == candidate.path && c.directory == candidate.directory
+                            })
                         })
                     })
             }),
@@ -369,10 +379,13 @@ impl Popout {
             return Ok(false);
         }
         let (id, project) = self.reference_binding(&token, cx)?;
-        let first = self.reference_search.as_ref().filter(|search| {
-            search.id == id && search.project == project && search.token == token
-        }).and_then(|search| search.result.as_ref().and_then(|r| r.as_ref().ok()))
-            .and_then(|r| r.entries.first()).cloned();
+        let first = self
+            .reference_search
+            .as_ref()
+            .filter(|search| search.id == id && search.project == project && search.token == token)
+            .and_then(|search| search.result.as_ref().and_then(|r| r.as_ref().ok()))
+            .and_then(|r| r.entries.first())
+            .cloned();
         if let Some(candidate) = first {
             self.choose_reference(&token, &candidate, w, cx)?;
         } else if !self.reference_running {
@@ -412,9 +425,7 @@ impl Popout {
         }));
         if picks.is_empty() {
             if mention {
-                d = d.child(hint(
-                    "无匹配的本会话原生 Agent；可查找项目路径。",
-                ));
+                d = d.child(hint("无匹配的本会话原生 Agent；可查找项目路径。"));
             } else if !connected {
                 d = d.child(Self::action(
                     cx,
@@ -471,7 +482,9 @@ impl Popout {
                     &search.id == id && &search.project == project && search.token == token
                 })
             });
-            d = d.child(hint("路径引用只填入 OMP @ token；不自动发送或传输完整文件。"));
+            d = d.child(hint(
+                "路径引用只填入 OMP @ token；不自动发送或传输完整文件。",
+            ));
             if self.reference_running {
                 d = d.child(hint("正在后台搜索项目路径…"));
             } else {
@@ -493,17 +506,33 @@ impl Popout {
                         d = d.child(hint("没有匹配的项目文件或文件夹"));
                     }
                     Ok(result) => {
-                        let mut files = col().gap_1().max_h(px(150.))
-                            .id("pop-file-results").overflow_y_scroll();
+                        let mut files = col()
+                            .gap_1()
+                            .max_h(px(150.))
+                            .id("pop-file-results")
+                            .overflow_y_scroll();
                         for (n, candidate) in result.entries.iter().take(12).cloned().enumerate() {
                             let expect = token.clone();
-                            let label = format!("{} · {}", if candidate.directory {"文件夹"} else {"文件"}, candidate.path.display());
-                            files = files.child(Self::action(cx, format!("pop-file-{n}"), label, move |p, w, cx| {
-                                if let Err(e) = p.choose_reference(&expect, &candidate, w, cx) {
-                                    p.error = format!("{e:#}");
-                                    cx.notify();
-                                }
-                            }));
+                            let label = format!(
+                                "{} · {}",
+                                if candidate.directory {
+                                    "文件夹"
+                                } else {
+                                    "文件"
+                                },
+                                candidate.path.display()
+                            );
+                            files = files.child(Self::action(
+                                cx,
+                                format!("pop-file-{n}"),
+                                label,
+                                move |p, w, cx| {
+                                    if let Err(e) = p.choose_reference(&expect, &candidate, w, cx) {
+                                        p.error = format!("{e:#}");
+                                        cx.notify();
+                                    }
+                                },
+                            ));
                         }
                         d = d.child(files);
                         if result.truncated || result.entries.len() > 12 {
