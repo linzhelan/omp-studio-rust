@@ -32,6 +32,10 @@ mod strict_acl;
 #[cfg(windows)]
 #[path = "strict_lease.rs"]
 mod strict_lease;
+#[path = "strict_profile_chooser.rs"]
+mod strict_profile_chooser;
+#[allow(unused_imports)]
+pub(crate) use strict_profile_chooser::{ProfileChoiceReview, ProfileChooser, ProfileSummary};
 const MAX_OUTPUT: usize = 8192;
 const MAX_SECRET: usize = 8192;
 const MAX_IMPORT: usize = 16384;
@@ -2041,7 +2045,14 @@ pub(crate) fn record_windows_gui_control(id: &str, x: f32, y: f32) {
     let Some((root, stage)) = GUI_CONTROL_CONTEXT.get() else {
         return;
     };
-    if !id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    let chooser_button = id
+        .strip_prefix("strict-profile-pick-")
+        .is_some_and(|suffix| {
+            suffix
+                .parse::<usize>()
+                .is_ok_and(|index| index < 64 && suffix == index.to_string())
+        });
+    if !(id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') || chooser_button)
         || !x.is_finite()
         || !y.is_finite()
         || !(0.0..=8192.0).contains(&x)
