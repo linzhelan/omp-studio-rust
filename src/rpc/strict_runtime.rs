@@ -1144,6 +1144,14 @@ impl Profile {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+            // Child-only restrictive permissions for runtime-created paths.
+            // umask is async-signal-safe; never change the Studio process umask.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
         }
         #[cfg(windows)]
         {

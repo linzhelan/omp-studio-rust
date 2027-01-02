@@ -128,6 +128,7 @@ if a[:2] == ["auth", "bootstrap"]:
     assert len(a)==5 and a[2:4]==["--require-encryption","--studio-strict-id"]
     assert profile is None and len(a[4])==64 and not db.exists()
     db.write_text(a[4])
+    pathlib.Path(os.environ["HOME"],".omp").mkdir()
     print("Fresh empty encrypted-ready credential database initialized; no vault key was changed.",file=sys.stderr)
     sys.exit(0)
 assert profile is not None and db.read_text().startswith(profile)
@@ -584,9 +585,35 @@ fn run_actual_bundled_adapter() {
             .expect("explicit loopback route"),
         )
         .expect("dedicated profile review");
-    let profile = review
-        .confirm_bootstrap()
-        .expect("bundled encrypted bootstrap and exact status");
+    #[cfg(target_os = "linux")]
+    let profile_root = studio
+        .join(ROOT_NAME)
+        .join("profiles")
+        .join(review.profile_id());
+    let boot = review.confirm_bootstrap();
+    #[cfg(target_os = "linux")]
+    if boot.is_err() {
+        use std::os::unix::fs::PermissionsExt;
+        // Safe diagnostics: only metadata for fixture-owned known directory
+        // names, no raw messages, paths, credentials or file contents.
+        for name in [
+            "agent",
+            "home",
+            "home/.omp",
+            "config",
+            "cache",
+            "data",
+            "tmp",
+            "natives",
+            "sterile",
+        ] {
+            let mode = fs::symlink_metadata(profile_root.join(name))
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            eprintln!("fixture directory {name}: mode={mode:?}");
+        }
+    }
+    let profile = boot.expect("bundled encrypted bootstrap and exact status");
     println!("actual strict adapter bootstrap/status verified");
     let mut entry = profile
         .review_import()
