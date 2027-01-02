@@ -1,0 +1,17 @@
+name: Published Windows performance probe
+on:
+  push:
+    branches: [phase9-windows-performance]
+    paths: [scripts/windows-performance.ps1, .github/workflows/windows-performance.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  released-app:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure verified release in isolated native disposal profile
+        shell: pwsh
+        run: ./scripts/windows-performance.ps1 -Workspace "$env:RUNNER_TEMP"
