@@ -229,7 +229,7 @@ pub struct Panel {
     accounts: Vec<probe::Account>,
     confirm_logout: Option<probe::Account>,
     account_status: String,
-    auth_enable_pending: Option<(PathBuf, PathBuf)>,
+    auth_enable_pending: Option<native::AuthPreferenceReview>,
     auth_login_pending: Option<login::Intent>,
     auth_login_wait: Option<Arc<AtomicBool>>,
     auth_login_unresolved: bool,
@@ -672,6 +672,11 @@ impl Studio {
                 match result {
                     Ok(inv) => {
                         let queried = inv.online_catalog;
+                        s.settings_panel.mcp_history.observe_inventory(
+                            &inv,
+                            &s.runtime_path,
+                            &s.version,
+                        );
                         s.settings_panel.inventory = Some(inv);
                         // Offline inventory status is visible within settings. Avoid
                         // shifting every navigation row when the background read completes.
@@ -684,6 +689,7 @@ impl Studio {
                         }
                     }
                     Err(err) => {
+                        s.settings_panel.mcp_history.invalidate_context(&p, &r);
                         s.settings_panel.inventory = None;
                         s.report(Err(err));
                     }
@@ -739,6 +745,11 @@ impl Studio {
                 s.settings_panel.busy = false;
                 s.settings_panel.provider_write = None;
                 if s.project != p || s.store.runtime != r {
+                    // A successful write may have changed an unselected project's
+                    // MCP definitions; do not resurrect its old observations.
+                    if result.is_ok() {
+                        s.settings_panel.mcp_history.invalidate_context(&p, &r);
+                    }
                     s.settings_panel.attempted = false;
                     match result {
                         Ok(()) => s.info(message),
@@ -752,9 +763,15 @@ impl Studio {
                         s.settings_panel.preview = None;
                         s.settings_panel.skill_editing = false;
                         if let Some(Ok(i)) = inventory {
+                            s.settings_panel.mcp_history.observe_inventory(
+                                &i,
+                                &s.runtime_path,
+                                &s.version,
+                            );
                             s.settings_panel.inventory = Some(i);
                             s.info(message);
                         } else {
+                            s.settings_panel.mcp_history.invalidate_context(&p, &r);
                             s.settings_panel.inventory = None;
                             s.info(format!("{message}；请刷新目录确认"));
                         }
@@ -2573,16 +2590,15 @@ impl Studio {
             "配置已改变，请刷新"
         );
         let posture = inv.auth_posture.as_ref().context("无法确认加密偏好")?;
-        ensure!(
-            posture.can_enable,
-            "当前有环境覆盖、已请求加密或配置不可安全修改"
+        self.settings_panel.auth_enable_pending = Some(
+            posture
+                .review()
+                .context("当前有环境覆盖、已请求加密或配置不可安全修改")?,
         );
-        self.settings_panel.auth_enable_pending =
-            Some((inv.agent.clone(), posture.config_file.clone()));
         Ok(())
     }
     fn apply_local_encryption_preference(&mut self) -> Result<()> {
-        let (agent, path) = self
+        let review = self
             .settings_panel
             .auth_enable_pending
             .take()
@@ -2595,16 +2611,17 @@ impl Studio {
         ensure!(
             inv.project == self.project
                 && inv.runtime == self.store.runtime
-                && inv.agent == agent
                 && inv
                     .auth_posture
                     .as_ref()
-                    .is_some_and(|p| p.can_enable && p.config_file == path),
+                    .and_then(native::AuthPosture::review)
+                    .as_ref()
+                    == Some(&review),
             "配置范围或加密偏好已改变，请重新确认"
         );
         self.settings_work(
             "已保存 auth.encrypt=true 加密偏好；未检查实际存储、未迁移任何凭据",
-            move |a, p| native::enable_preference(a, p),
+            move |a, p| native::enable_preference(a, p, &review),
         )
     }
     fn auth_security_card(&self, cx: &C) -> Div {
@@ -2636,10 +2653,12 @@ impl Studio {
                 "尚未安全读取本地加密偏好。即使 OMP 能登录，也不能据此证明其存储安全。",
             ));
         }
-        if let Some((_, path)) = &state.auth_enable_pending {
+        if let Some(review) = &state.auth_enable_pending {
+            let path = review.config_file();
             card=card.child(div().border_1().border_color(rgb(LINE)).rounded_md().p_3().flex().flex_col().gap_2()
                 .child(title("确认修改加密偏好？"))
                 .child(hint(format!("只将 {} 的 auth.encrypt 设为布尔值 true，保留其他键。YAML 格式及注释会重新序列化。",path.display())))
+                .child(hint("确认仅对本次读取的配置版本有效；若配置、项目或凭据服务状态改变，请刷新后重新审核。"))
                 .child(hint("不会读取、导入、迁移或重新加密已有凭据；未来 OMP 写入时仍可能回退到未加密存储。"))
                 .child(settings_row().child(action(cx,"auth-pref-cancel","取消",|s,_,_|{s.settings_panel.auth_enable_pending=None;Ok(())}))
                     .child(action(cx,"auth-pref-confirm","确认仅保存偏好",|s,_,_|s.apply_local_encryption_preference()))));
@@ -3430,11 +3449,20 @@ impl Studio {
                 }
                 s.settings_panel.active_mcp = None;
                 s.settings_panel.mcp_active_identity = None;
-                s.settings_panel.mcp_history.record(mcp_trace::Attempt {
-                    identity: identity.clone(),
+                s.settings_panel.mcp_history.record(mcp_trace::Attempt::new(
+                    identity.clone(),
                     at,
                     diagnostic,
-                });
+                ));
+                // A refresh may have observed newer definitions while the
+                // worker completed. Reconcile again before presenting status.
+                if let Some(inv) = s.settings_panel.inventory.as_ref() {
+                    s.settings_panel.mcp_history.observe_inventory(
+                        inv,
+                        &s.runtime_path,
+                        &s.version,
+                    );
+                }
                 if s.mcp_identity(&done_target).as_ref() == Some(&identity)
                     && s.settings_panel.scope == identity.scope()
                 {
@@ -3462,13 +3490,17 @@ impl Studio {
                     s.settings_panel.mcp_history_selection = None;
                     Ok(())
                 })))
-            .child(hint("同一原生配置指纹的最近 3 次结果，仅保存在本次 Studio 运行内。记录只含安全阶段、时间、结果和工具名；不保存原始 RPC、服务 stderr、地址、参数或认证值。共享 daemon 与其他会话是否在线仍未知。"));
+            .child(hint("同一服务的最近 3 次结果，仅保存在本次 Studio 运行内。配置变化后的旧记录标为失效，不作为当前配置的证据；共享 daemon 与其他会话是否在线仍未知。记录不保存原始 RPC、服务 stderr、地址、参数或认证值。"));
         for (i, attempt) in reports.iter().enumerate() {
             let diagnostic = &attempt.diagnostic;
-            let color = match diagnostic.outcome {
-                mcp_trace::Outcome::Verified => GREEN,
-                mcp_trace::Outcome::Cancelled => DIM,
-                _ => RED,
+            let color = if attempt.superseded() {
+                DIM
+            } else {
+                match diagnostic.outcome {
+                    mcp_trace::Outcome::Verified => GREEN,
+                    mcp_trace::Outcome::Cancelled => DIM,
+                    _ => RED,
+                }
             };
             let mut entry = col()
                 .gap_1()
@@ -3477,10 +3509,15 @@ impl Studio {
                 .border_color(rgb(LINE))
                 .child(
                     text(format!(
-                        "{} · {} · {} 毫秒",
+                        "{} · {} · {} 毫秒{}",
                         attempt.at,
                         diagnostic.outcome.label(),
-                        diagnostic.elapsed_ms
+                        diagnostic.elapsed_ms,
+                        if attempt.superseded() {
+                            " · 旧记录，配置变化或无法复核"
+                        } else {
+                            ""
+                        }
                     ))
                     .text_color(rgb(color)),
                 );
@@ -3505,7 +3542,8 @@ impl Studio {
                     "本次 OMP 确认工具数：{count}；不是当前连接状态。"
                 )));
             }
-            if i == 0 && diagnostic.outcome == mcp_trace::Outcome::Verified {
+            if i == 0 && !attempt.superseded() && diagnostic.outcome == mcp_trace::Outcome::Verified
+            {
                 for tool in &diagnostic.tools {
                     entry = entry.child(hint(format!("• {tool}")));
                 }
@@ -3982,7 +4020,7 @@ impl Studio {
                         color,
                     )
                 } else if stale {
-                    ("配置已改变；旧测试不适用，请重新测试".into(), RED)
+                    ("旧测试不适用（配置变化或无法复核）；请重新测试".into(), RED)
                 } else {
                     ("此配置尚无独立测试记录".into(), DIM)
                 };
@@ -4016,17 +4054,20 @@ impl Studio {
                                 )
                                 .child(hint(summary.0).text_color(rgb(summary.1))),
                         )
-                        .when_some(identity.clone().filter(|_| latest.is_some()), |d, key| {
-                            d.child(action(
-                                cx,
-                                format!("mcp-history-{}-{n}", scope.label()),
-                                "测试记录",
-                                move |s, _, _| {
-                                    s.settings_panel.mcp_history_selection = Some(key.clone());
-                                    Ok(())
-                                },
-                            ))
-                        })
+                        .when_some(
+                            identity.clone().filter(|_| latest.is_some() || stale),
+                            |d, key| {
+                                d.child(action(
+                                    cx,
+                                    format!("mcp-history-{}-{n}", scope.label()),
+                                    "测试记录",
+                                    move |s, _, _| {
+                                        s.settings_panel.mcp_history_selection = Some(key.clone());
+                                        Ok(())
+                                    },
+                                ))
+                            },
+                        )
                         .when(enabled && state.active_mcp.is_none(), |d| {
                             d.child(action(
                                 cx,

@@ -7,6 +7,7 @@ pub(super) struct Hub {
     revision: u64,
     revisions: HashMap<String, u64>,
     instances: HashMap<String, u64>,
+    bindings: HashMap<String, uuid::Uuid>,
     pub(super) offsets: HashMap<String, u64>,
     pub(super) notes: HashMap<String, String>,
     pub(super) errors: HashMap<String, String>,
@@ -16,7 +17,7 @@ pub(super) struct Hub {
     parent_order: VecDeque<String>,
     pub(super) parent_todos: Option<V>,
     pub(super) subscription: Option<bool>,
-    pub(super) confirm_stop: Option<String>,
+    confirm_stop: Option<(String, Instant)>,
 }
 const RETAIN_INACTIVE: usize = 100;
 const MAX_PROGRESS_DEPTH: usize = 2;
@@ -335,16 +336,66 @@ impl Live {
     pub fn worker_roster_pending(&self) -> bool {
         self.pending.values().any(|p| p.command == "get_subagents")
     }
-    pub fn worker_confirming(&self, id: &str) -> bool {
-        self.hub.confirm_stop.as_deref() == Some(id)
+    /// Host-local identity of one observed worker lifecycle, including across reconnects.
+    pub(crate) fn worker_binding(&self, id: &str) -> Option<uuid::Uuid> {
+        self.hub.bindings.get(id).copied()
     }
-    pub fn worker_arm_stop(&mut self, id: &str) -> bool {
+    pub(crate) fn ensure_worker_binding(
+        &self,
+        id: &str,
+        binding: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        ensure!(
+            binding.is_some() && self.worker_binding(id) == binding,
+            "Agent 已替换或连接已变化，操作未发送"
+        );
+        Ok(())
+    }
+    pub(crate) fn worker_pending_label(&self, id: &str) -> &'static str {
+        let pending = self.pending.values().find(|p| {
+            p.reference == id
+                && matches!(
+                    p.command.as_str(),
+                    "get_subagent_messages" | "cancel_subagent" | "steer_subagent"
+                )
+        });
+        match pending {
+            Some(p) if p.sent.elapsed() >= Duration::from_secs(60) => {
+                "响应超时，结果未知；不会自动重发"
+            }
+            Some(p) => match p.command.as_str() {
+                "get_subagent_messages" => "等待原生记录",
+                "cancel_subagent" => "等待停止确认",
+                "steer_subagent" => "等待补充要求确认",
+                _ => "等待 OMP 响应",
+            },
+            None => "等待 OMP 响应",
+        }
+    }
+    pub fn worker_confirming(&self, id: &str) -> bool {
+        self.hub
+            .confirm_stop
+            .as_ref()
+            .is_some_and(|(target, armed)| {
+                target == id && armed.elapsed() < Duration::from_secs(30)
+            })
+    }
+    pub fn worker_arm_stop(&mut self, id: &str) -> Result<bool> {
+        ensure!(
+            self.ready
+                && !self.worker_busy(id)
+                && self
+                    .workers
+                    .iter()
+                    .any(|w| worker_id(w) == Some(id) && running(w)),
+            "连接不可用或该 Agent 已不在可停止的运行状态"
+        );
         if self.worker_confirming(id) {
             self.hub.confirm_stop = None;
-            true
+            Ok(true)
         } else {
-            self.hub.confirm_stop = Some(id.to_owned());
-            false
+            self.hub.confirm_stop = Some((id.to_owned(), Instant::now()));
+            Ok(false)
         }
     }
     pub fn worker_clear_confirmation(&mut self) {
@@ -405,6 +456,7 @@ impl Live {
     fn new_worker_instance(&mut self, id: &str) {
         self.bump_worker(id);
         self.hub.instances.insert(id.into(), self.hub.revision);
+        self.hub.bindings.insert(id.into(), uuid::Uuid::new_v4());
     }
     fn forget_worker_details(&mut self, id: &str) {
         self.worker_messages.remove(id);
@@ -436,6 +488,7 @@ impl Live {
             self.workers.retain(|w| worker_id(w) != Some(&id));
             self.hub.revisions.remove(&id);
             self.hub.instances.remove(&id);
+            self.hub.bindings.remove(&id);
             self.forget_worker_details(&id);
         }
     }
@@ -466,9 +519,10 @@ impl Live {
                 self.forget_worker_details(id);
                 self.new_worker_instance(id);
                 self.workers[i] = row;
-            } else if status == "started" && terminal(old) {
+            } else if status == "started" && !running(old) {
                 // A new lifecycle may reuse the same scoped ID. Reset old observations.
                 self.forget_worker_details(id);
+                self.new_worker_instance(id);
                 self.workers[i] = row;
             } else {
                 let dst = &mut self.workers[i];
@@ -530,6 +584,9 @@ impl Live {
             w["status"] = progress["status"].clone();
         }
         w["progress"] = project_progress(progress, 0);
+        if !running(w) && self.worker_confirming(id) {
+            self.worker_clear_confirmation();
+        }
         self.bump_worker(id);
         self.prune_workers();
         true
@@ -589,6 +646,9 @@ impl Live {
             {
                 // Absence only establishes not listed; it does not prove success/failure.
                 w["status"] = json!("not_listed");
+            }
+            if self.worker_confirming(&id) {
+                self.worker_clear_confirmation();
             }
             if let Some(output) = self.hub.output.get_mut(&id) {
                 output.stop();
@@ -810,6 +870,65 @@ mod tests {
     use super::*;
     fn start(id: &str, parent: &str) -> V {
         json!({"id":id,"index":0,"agent":"same","status":"started","parentToolCallId":parent})
+    }
+    #[test]
+    fn stale_worker_control_binding_is_rejected_after_same_owner_restart_or_reconnect() {
+        let mut s = Live::default();
+        s.worker_lifecycle(&start("A", "x"));
+        let old = s.worker_binding("A");
+        let instance = s.worker_instance("A");
+        assert!(s.ensure_worker_binding("A", old).is_ok());
+        s.record_command(
+            "old-ack",
+            &json!({"type":"cancel_subagent","subagentId":"A"}),
+            false,
+        );
+        let stale = s.pending.remove("old-ack").unwrap();
+        s.worker_lifecycle(&json!({"id":"A","status":"completed","parentToolCallId":"x"}));
+        s.worker_lifecycle(&start("A", "x"));
+        assert_ne!(s.worker_instance("A"), instance);
+        assert!(s.ensure_worker_binding("A", old).is_err());
+        let current = s.worker_binding("A");
+        assert!(s.ensure_worker_binding("A", current).is_ok());
+        s.worker_response(&stale, &json!({"cancelled":true}));
+        s.worker_failure(&stale, "stale failure");
+        assert!(s.worker_note("A").is_none());
+        let mut other = Live::default();
+        other.worker_lifecycle(&start("A", "x"));
+        assert!(other.ensure_worker_binding("A", current).is_err());
+        assert!(other.ensure_worker_binding("missing", None).is_err());
+    }
+    #[test]
+    fn expired_control_stays_blocked_until_runtime_response() {
+        let mut s = Live::default();
+        s.ready = true;
+        s.worker_lifecycle(&start("A", "x"));
+        let cmd = json!({"type":"cancel_subagent","subagentId":"A"});
+        s.record_command("wait", &cmd, false);
+        assert_eq!(s.worker_pending_label("A"), "等待停止确认");
+        s.pending.get_mut("wait").unwrap().sent = Instant::now() - Duration::from_secs(61);
+        assert!(s.worker_pending_label("A").contains("结果未知"));
+        assert!(s.worker_busy("A"));
+        assert!(s.validate_worker_command(&cmd).is_err());
+        assert!(s.worker_arm_stop("A").is_err());
+        let p = s.pending.remove("wait").unwrap();
+        s.worker_response(&p, &json!({"cancelled":false}));
+        assert!(!s.worker_busy("A"));
+        assert!(s.worker_note("A").unwrap().contains("未取消"));
+    }
+    #[test]
+    fn stop_confirmation_expires_and_missing_roster_clears_it() {
+        let mut s = Live::default();
+        s.ready = true;
+        s.worker_lifecycle(&start("A", "x"));
+        assert!(!s.worker_arm_stop("A").unwrap());
+        assert!(s.worker_confirming("A"));
+        s.hub.confirm_stop = Some(("A".into(), Instant::now() - Duration::from_secs(31)));
+        assert!(!s.worker_confirming("A"));
+        assert!(!s.worker_arm_stop("A").unwrap()); // expired click only arms, never submits
+        s.merge_worker_roster(&json!([]), s.worker_revision());
+        assert!(!s.worker_confirming("A"));
+        assert!(s.worker_arm_stop("A").is_err());
     }
     #[test]
     fn progress_correlates_exact_id_and_owner_and_terminal_survives_refresh() {

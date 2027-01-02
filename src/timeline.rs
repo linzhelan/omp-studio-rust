@@ -1014,7 +1014,7 @@ impl Studio {
                 .p_3()
                 .child(
                     row()
-                        .child(title(format!("{files} 个文件变更")))
+                        .child(title(format!("{files} 项已观察到的变更")))
                         .child(text(format!("+{adds}")).text_color(rgb(GREEN)))
                         .child(text(format!("-{dels}")).text_color(rgb(RED)))
                         .child(spacer())
@@ -1197,6 +1197,9 @@ impl Studio {
                 Current::Restored if self.save_enabled => ("已是任务前内容 · 可重新应用", DIM),
                 Current::Ready | Current::Restored => ("仅查看：历史只读", DIM),
                 Current::Conflict => ("当前磁盘已改变，拒绝覆盖", RED),
+                Current::ReadOnly if !change.before.restorable() || !change.after.restorable() => {
+                    ("仅查看 · 不可恢复", DIM)
+                }
                 Current::ReadOnly => ("仅查看", DIM),
             };
             let mut header = row();
@@ -1234,6 +1237,9 @@ impl Studio {
             item = item
                 .child(header)
                 .child(text(label).text_size(px(12.)).text_color(rgb(color)));
+            if let Some(summary) = change.metadata_summary() {
+                item = item.child(hint(summary));
+            }
             let p = path.clone();
             let expanded = review.patch_path.as_ref() == Some(path);
             let mut actions = row().flex_wrap().child(
@@ -1291,8 +1297,10 @@ impl Studio {
                     .child("打开当前文件")
                     .child(icon(I::ArrowRight)),
                 );
-            } else if matches!(change.after, State::Missing)
-                || matches!(change.before, State::Missing)
+            } else if change.before.restorable()
+                && change.after.restorable()
+                && (matches!(change.after, State::Missing)
+                    || matches!(change.before, State::Missing))
             {
                 actions = actions.child(hint("当前文件不存在时，可重新应用或恢复已记录版本"));
             }

@@ -1,7 +1,7 @@
 //! Bounded, in-memory diagnostic evidence. These are observations of explicit
 //! temporary tests, never live service or shared-daemon state. No raw output,
 //! endpoint/command, secret/config fields, or arbitrary errors are retained.
-use super::native::{McpRow, Scope};
+use super::native::{Inventory, McpRow, Scope};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -195,6 +195,20 @@ pub struct Attempt {
     pub identity: Identity,
     pub at: String,
     pub diagnostic: Diagnostic,
+    superseded: bool,
+}
+impl Attempt {
+    pub fn new(identity: Identity, at: String, diagnostic: Diagnostic) -> Self {
+        Self {
+            identity,
+            at,
+            diagnostic,
+            superseded: false,
+        }
+    }
+    pub fn superseded(&self) -> bool {
+        self.superseded
+    }
 }
 #[derive(Default)]
 pub struct History {
@@ -202,24 +216,73 @@ pub struct History {
 }
 impl History {
     pub fn record(&mut self, attempt: Attempt) {
+        for prior in &mut self.attempts {
+            if prior.identity.same_service(&attempt.identity) && prior.identity != attempt.identity
+            {
+                prior.superseded = true;
+            }
+        }
         while self.attempts.len() >= MAX_HISTORY {
             self.attempts.pop_back();
         }
         self.attempts.push_front(attempt);
     }
+    /// Reconcile observations on every successful native inventory refresh.
+    /// Once observed changed/deleted, old evidence never becomes current
+    /// again merely because the same definition is restored later.
+    pub fn observe_inventory(
+        &mut self,
+        inventory: &Inventory,
+        runtime_path: &str,
+        runtime_version: &str,
+    ) {
+        let current: Vec<_> = inventory
+            .mcps
+            .iter()
+            .map(|row| {
+                Identity::for_row(
+                    &inventory.project,
+                    &inventory.agent,
+                    &inventory.runtime,
+                    runtime_path,
+                    runtime_version,
+                    row,
+                )
+            })
+            .collect();
+        for attempt in &mut self.attempts {
+            let key = &attempt.identity;
+            if key.project == inventory.project
+                && key.agent == inventory.agent
+                && key.runtime == inventory.runtime
+                && !current.contains(key)
+            {
+                attempt.superseded = true;
+            }
+        }
+    }
+    pub fn invalidate_context(&mut self, project: &Path, runtime: &str) {
+        for attempt in &mut self.attempts {
+            if attempt.identity.project == project && attempt.identity.runtime == runtime {
+                attempt.superseded = true;
+            }
+        }
+    }
     pub fn latest(&self, key: &Identity) -> Option<&Attempt> {
-        self.attempts.iter().find(|a| &a.identity == key)
+        self.attempts
+            .iter()
+            .find(|a| &a.identity == key && !a.superseded)
     }
     pub fn stale(&self, key: &Identity) -> bool {
         self.attempts
             .iter()
-            .any(|a| a.identity.same_service(key) && &a.identity != key)
+            .any(|a| a.identity.same_service(key) && (a.superseded || &a.identity != key))
             && self.latest(key).is_none()
     }
     pub fn recent<'a>(&'a self, key: &'a Identity) -> impl Iterator<Item = &'a Attempt> {
         self.attempts
             .iter()
-            .filter(move |a| &a.identity == key)
+            .filter(move |a| a.identity.same_service(key))
             .take(MAX_PER_VIEW)
     }
     pub fn is_empty(&self) -> bool {
@@ -249,14 +312,14 @@ mod tests {
         progress.pass();
         progress.enter(Stage::Connection);
         progress.pass();
-        Attempt {
-            identity: key,
-            at: "synthetic-time".into(),
-            diagnostic: progress.finish(
+        Attempt::new(
+            key,
+            "synthetic-time".into(),
+            progress.finish(
                 Some((2, vec!["safe-tool".into(), "secret=http://private".into()])),
                 false,
             ),
-        }
+        )
     }
     #[test]
     fn history_is_context_scoped_stale_and_bounded() {
@@ -283,6 +346,33 @@ mod tests {
         assert!(h.latest(&key).is_none());
         h.clear();
         assert!(h.latest(&two).is_none());
+    }
+    #[test]
+    fn observed_removal_and_revision_reversion_never_resurrect_success() {
+        let key = identity("one", Scope::User, 1);
+        let changed = identity("one", Scope::User, 2);
+        let unrelated = identity("two", Scope::Project, 1);
+        let mut history = History::default();
+        history.record(attempt(key.clone()));
+        history.record(attempt(unrelated.clone()));
+        history.record(attempt(changed.clone()));
+        assert!(history.latest(&key).is_none() && history.stale(&key));
+        assert!(history.latest(&unrelated).is_some());
+        assert!(history.recent(&key).any(|a| a.superseded()));
+        let inventory = Inventory {
+            project: key.project.clone(),
+            agent: key.agent.clone(),
+            runtime: key.runtime.clone(),
+            ..Default::default()
+        };
+        history.observe_inventory(&inventory, &key.runtime_path, &key.runtime_version);
+        assert!(history.latest(&changed).is_none() && history.stale(&changed));
+        history.record(attempt(key.clone()));
+        assert!(history.latest(&key).is_some() && !history.stale(&key));
+        assert!(history.recent(&key).skip(1).all(Attempt::superseded));
+        history.invalidate_context(&key.project, &key.runtime);
+        assert!(history.latest(&key).is_none());
+        assert!(history.stale(&key));
     }
     #[test]
     fn cancellation_and_failed_postcheck_never_preserve_tools() {

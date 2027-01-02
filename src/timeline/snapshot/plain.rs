@@ -352,6 +352,32 @@ fn verify_handle(root: &Path, path: &Path, original: &File, directory: bool) -> 
 // against the original path and no external-volume or hard-linked files are
 // read. The caller's byte reservation is never exceeded.
 fn read_plain(root: &Path, path: &Path, volume: u64, allowed: u64) -> Result<State> {
+    read_plain_mode(root, path, volume, allowed, false)
+}
+pub(super) fn capture_volume(root: &Path) -> Result<u64> {
+    same_root(root)?;
+    Ok(identity(&open_nofollow(root, true)?)?.volume)
+}
+pub(super) fn read_current(root: &Path, path: &Path) -> Result<State> {
+    ensure!(!sensitive(path), "{SENSITIVE_REASON}");
+    read_plain(root, path, capture_volume(root)?, MAX_TEXT)
+}
+pub(super) fn capture_observation(
+    root: &Path,
+    path: &Path,
+    volume: u64,
+    allowed: u64,
+) -> Result<State> {
+    ensure!(!sensitive(path), "{SENSITIVE_REASON}");
+    read_plain_mode(root, path, volume, allowed, true)
+}
+fn read_plain_mode(
+    root: &Path,
+    path: &Path,
+    volume: u64,
+    allowed: u64,
+    observation: bool,
+) -> Result<State> {
     let full = checked_target(root, path)?;
     let original = match fs::symlink_metadata(&full) {
         Ok(meta) => meta,
@@ -360,7 +386,8 @@ fn read_plain(root: &Path, path: &Path, volume: u64, allowed: u64) -> Result<Sta
     };
     ensure!(!is_link(&original) && original.is_file(), "不是普通文件");
     ensure!(
-        original.len() <= allowed && original.len() <= MAX_TEXT,
+        (observation && original.len() > MAX_TEXT)
+            || (original.len() <= allowed && original.len() <= MAX_TEXT),
         "文件超过快照读取范围"
     );
     #[cfg(unix)]
@@ -382,6 +409,22 @@ fn read_plain(root: &Path, path: &Path, volume: u64, allowed: u64) -> Result<Sta
         "文件在打开时改变"
     );
     verify_handle(root, path, &file, false)?;
+    if observation && original.len() > MAX_TEXT {
+        // Never read oversized content; the same handle/path checks as text
+        // are required before recording metadata, including hardlink checks.
+        ensure!(
+            same_file_meta(&original, &file.metadata()?)
+                && same_file_meta(&original, &fs::symlink_metadata(&full)?),
+            "文件在检查期间改变"
+        );
+        verify_handle(root, path, &file, false)?;
+        return Ok(State::observed_only(
+            "文件超过 2 MB（只记录元数据）",
+            &original,
+            (info.volume, info.file),
+            None,
+        ));
+    }
     let mut bytes = Vec::new();
     (&file).take(allowed + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -394,6 +437,16 @@ fn read_plain(root: &Path, path: &Path, volume: u64, allowed: u64) -> Result<Sta
             && same_file_meta(&original, &fs::symlink_metadata(&full)?),
         "读取时文件改变"
     );
+    if observation && (std::str::from_utf8(&bytes).is_err() || bytes.contains(&0)) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&bytes).into();
+        return Ok(State::observed_only(
+            "二进制或非 UTF-8 文件（只记录摘要）",
+            &original,
+            (info.volume, info.file),
+            Some(digest),
+        ));
+    }
     let contents = String::from_utf8(bytes).context("不是 UTF-8 文本")?;
     ensure!(!contents.contains('\0'), "二进制文件");
     Ok(State::Text {
@@ -622,14 +675,19 @@ impl Scan<'_> {
             if directory {
                 self.dir(&path, depth + 1)?;
             } else {
-                if meta.len() > MAX_TEXT {
-                    self.manifest
-                        .entries
-                        .insert(path, State::unknown("文件超过 2 MB"));
-                    continue;
+                if meta.len() <= MAX_TEXT {
+                    self.budget.reserve(meta.len())?;
                 }
-                self.budget.reserve(meta.len())?;
-                let state = match read_plain(self.root, &path, self.volume, meta.len()) {
+                let state = match capture_observation(
+                    self.root,
+                    &path,
+                    self.volume,
+                    if meta.len() <= MAX_TEXT {
+                        meta.len()
+                    } else {
+                        0
+                    },
+                ) {
                     Ok(State::Missing) => State::unknown("文件在扫描过程中消失"),
                     Ok(state) => state,
                     Err(error) => State::unknown(format!("{error:#}")),

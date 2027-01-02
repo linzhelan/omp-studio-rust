@@ -78,14 +78,33 @@ impl Mode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum State {
-    Text { contents: String, mode: Mode },
+    Text {
+        contents: String,
+        mode: Mode,
+    },
     Missing,
-    Unknown { reason: String },
+    Unknown {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observation: Option<Observation>,
+    },
+}
+/// Read-only observation of an eligible ordinary file. No byte content is
+/// retained; a digest is available only for binary files already read within
+/// the original text-read allowance. Large files are metadata-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    bytes: u64,
+    modified: Option<(u64, u32)>,
+    mode: Mode,
+    identity: (u64, u64),
+    digest: Option<[u8; 32]>,
 }
 impl State {
     fn unknown(reason: impl Into<String>) -> Self {
         Self::Unknown {
             reason: reason.into(),
+            observation: None,
         }
     }
     pub fn text(&self) -> Option<&str> {
@@ -97,9 +116,58 @@ impl State {
     pub fn restorable(&self) -> bool {
         !matches!(self, Self::Unknown { .. })
     }
+    fn observed_only(
+        reason: &str,
+        meta: &Metadata,
+        identity: (u64, u64),
+        digest: Option<[u8; 32]>,
+    ) -> Self {
+        Self::Unknown {
+            reason: reason.into(),
+            observation: Some(Observation {
+                bytes: meta.len(),
+                modified: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|t| (t.as_secs(), t.subsec_nanos())),
+                mode: Mode::from_meta(meta),
+                identity,
+                digest,
+            }),
+        }
+    }
+    fn observation(&self) -> Option<&Observation> {
+        match self {
+            Self::Unknown { observation, .. } => observation.as_ref(),
+            _ => None,
+        }
+    }
+    fn review_description(&self) -> String {
+        if let Some(info) = self.observation() {
+            format!(
+                "{} · {} 字节 · {} · 不可恢复",
+                self.unknown_reason().unwrap_or("未记录内容"),
+                info.bytes,
+                if info.digest.is_some() {
+                    "已记录有界二进制摘要"
+                } else {
+                    "仅元数据，不代表内容相同"
+                }
+            )
+        } else {
+            self.unknown_reason()
+                .unwrap_or(if matches!(self, Self::Missing) {
+                    "不存在"
+                } else {
+                    "已记录文本"
+                })
+                .to_owned()
+        }
+    }
     pub fn unknown_reason(&self) -> Option<&str> {
         match self {
-            Self::Unknown { reason } => Some(reason),
+            Self::Unknown { reason, .. } => Some(reason),
             _ => None,
         }
     }
@@ -280,46 +348,11 @@ fn checked_target(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 fn read_state(root: &Path, path: &Path) -> Result<State> {
-    ensure!(!sensitive(path), "{SENSITIVE_REASON}");
-    let full = checked_target(root, path)?;
-    let meta = match fs::symlink_metadata(&full) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::Missing),
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(!is_link(&meta) && meta.is_file(), "不是普通文件");
-    ensure!(meta.len() <= MAX_TEXT, "文件超过 2 MB");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            meta.permissions().mode() & 0o7000 == 0,
-            "文件具有特殊权限，不读取或恢复"
-        );
-    }
-    let mut bytes = Vec::new();
-    File::open(&full)?
-        .take(MAX_TEXT + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_TEXT, "读取时文件超出限制");
-    checked_target(root, path)?;
-    let after = fs::symlink_metadata(&full)?;
-    ensure!(
-        !is_link(&after)
-            && after.is_file()
-            && meta.len() == after.len()
-            && meta.len() == bytes.len() as u64
-            && meta.modified().ok() == after.modified().ok()
-            && Mode::from_meta(&meta) == Mode::from_meta(&after),
-        "文件在读取过程中发生变化"
-    );
-    let contents = String::from_utf8(bytes).context("不是 UTF-8 文本")?;
-    ensure!(!contents.contains('\0'), "二进制文件");
-    Ok(State::Text {
-        contents,
-        mode: Mode::from_meta(&meta),
-    })
+    // Git snapshots use the same non-link, same-volume, single-link handle
+    // validation as ordinary-folder snapshots. Recovery never records metadata.
+    plain::read_current(root, path)
 }
+
 fn observed(root: &Path, path: &Path) -> State {
     read_state(root, path).unwrap_or_else(|e| State::unknown(format!("{e:#}")))
 }
@@ -413,7 +446,11 @@ fn parse_paths(raw: Vec<u8>) -> Result<BTreeSet<PathBuf>> {
         })
         .collect()
 }
-fn capture_git_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -> Result<Manifest> {
+fn capture_git_manifest(
+    root: &Path,
+    extra: impl IntoIterator<Item = PathBuf>,
+    prior_ignored: &[PathBuf],
+) -> Result<Manifest> {
     same_root(root)?;
     let prefix = bounded_git(root, &["rev-parse", "--show-prefix"])?;
     ensure!(
@@ -451,13 +488,38 @@ fn capture_git_manifest(root: &Path, extra: impl IntoIterator<Item = PathBuf>) -
     )
     .and_then(parse_paths);
     let new_paths_known = ignored.is_ok();
-    let ignored = ignored.unwrap_or_default().into_iter().collect();
+    let ignored: Vec<_> = ignored.unwrap_or_default().into_iter().collect();
+    let excluded: BTreeSet<_> = ignored
+        .iter()
+        .chain(prior_ignored)
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .collect();
     let mut entries = BTreeMap::new();
     let mut bytes = 0usize;
+    let volume = plain::capture_volume(root)?;
     for path in paths {
-        let state = observed(root, &path);
-        bytes += state.text().map(str::len).unwrap_or(0);
-        ensure!(bytes <= MAX_MANIFEST, "快照超出 32 MB 文本限制");
+        let state = if sensitive(&path) {
+            State::unknown(SENSITIVE_REASON)
+        } else if path
+            .ancestors()
+            .any(|p| excluded.contains(&p.to_string_lossy().to_lowercase()))
+        {
+            State::unknown("此前或当前被忽略，不记录内容")
+        } else {
+            plain::capture_observation(root, &path, volume, MAX_TEXT)
+                .unwrap_or_else(|e| State::unknown(format!("{e:#}")))
+        };
+        bytes += state
+            .text()
+            .map(str::len)
+            .or_else(|| {
+                state
+                    .observation()
+                    .filter(|item| item.digest.is_some())
+                    .map(|item| item.bytes as usize)
+            })
+            .unwrap_or(0);
+        ensure!(bytes <= MAX_MANIFEST, "快照超出 32 MB 内容读取限制");
         entries.insert(path, state);
     }
     Ok(Manifest {
@@ -627,7 +689,7 @@ impl Snapshot {
         let dir = store_dir(dir)?;
         ensure!(!dir.starts_with(&root), "快照目录必须位于项目之外");
         let (version, before) = match plain::kind(&root)? {
-            plain::Kind::Git => (1, capture_git_manifest(&root, [])?),
+            plain::Kind::Git => (1, capture_git_manifest(&root, [], &[])?),
             plain::Kind::Plain => (2, plain::manifest(&root, &[])?),
         };
         let snap = Self {
@@ -752,7 +814,11 @@ impl Snapshot {
                 kind == plain::Kind::Git,
                 "Git 工作树在任务期间改变，不能自动恢复"
             );
-            capture_git_manifest(&self.project, self.before.entries.keys().cloned())
+            capture_git_manifest(
+                &self.project,
+                self.before.entries.keys().cloned(),
+                &self.before.ignored,
+            )
         }
     }
     pub fn finish(root: &Path, dir: &Path, id: &str) -> Result<()> {
@@ -821,8 +887,22 @@ impl Change {
             (State::Missing, State::Text { .. }) => "新增",
             (State::Text { .. }, State::Missing) => "删除",
             (State::Text { .. }, State::Text { .. }) => "修改",
+            (State::Missing, after) if after.observation().is_some() => "新增（仅查看）",
+            (before, State::Missing) if before.observation().is_some() => "删除（仅查看）",
+            (before, after) if before.observation().is_some() || after.observation().is_some() => {
+                "元数据/摘要变化"
+            }
             _ => "范围变化/未记录",
         }
+    }
+    pub fn metadata_summary(&self) -> Option<String> {
+        (self.before.observation().is_some() || self.after.observation().is_some()).then(|| {
+            format!(
+                "任务前：{}；任务后：{}",
+                self.before.review_description(),
+                self.after.review_description()
+            )
+        })
     }
     pub fn refresh(&mut self, project: &Path, completed: bool) {
         self.current = if !completed || !self.before.restorable() || !self.after.restorable() {
@@ -912,8 +992,8 @@ pub fn patch(change: &Change) -> Result<String> {
     if !change.before.restorable() || !change.after.restorable() {
         return Ok(format!(
             "无法生成完整差异。任务前：{}；任务后：{}",
-            change.before.unknown_reason().unwrap_or("已记录"),
-            change.after.unknown_reason().unwrap_or("已记录")
+            change.before.review_description(),
+            change.after.review_description()
         ));
     }
     let (_, raw) = native_diff(
@@ -1045,6 +1125,9 @@ impl ReviewData {
             .collect();
         let mut changes = vec![];
         for path in paths {
+            if !valid(&path) || sensitive(&path) {
+                continue;
+            }
             let before_state = snap.before.state(&path);
             let after_state = after.state(&path);
             if before_state == after_state
@@ -1102,8 +1185,19 @@ impl ReviewData {
             )
         };
         if snap.version == 2 {
-            notice.push_str(" 普通目录快照仅覆盖安全的非忽略 UTF-8 文本；忽略规则、隐私/隐藏目录、链接和非普通文件不参与恢复。");
+            notice.push_str(" 普通目录忽略规则、隐私/隐藏目录、链接和非普通文件不参与恢复。");
         }
+        let unknown_count = snap
+            .before
+            .entries
+            .iter()
+            .chain(after.entries.iter())
+            .filter(|(p, st)| valid(p) && !sensitive(p) && !st.restorable())
+            .count();
+        if unknown_count > 0 {
+            notice.push_str(&format!(" 前后共有 {unknown_count} 项非完整文本记录（同一路径可能计两次）。二进制摘要或大文件元数据仅供查看；相同元数据不证明内容未改变。未记录范围不能判断变更，也不能恢复。"));
+        }
+
         if let Some(error) = scope_error {
             notice.push_str(&format!(" 当前目录无法安全验证，仅供查看：{error}"));
         }
@@ -1792,6 +1886,74 @@ mod tests {
         crate::workspace::git(&root, &["init"]).unwrap();
         (temp, root, store)
     }
+    fn assert_nontext_observations(temp: &tempfile::TempDir, root: &Path, store: &Path) {
+        fs::write(root.join("binary.dat"), b"A\0B").unwrap();
+        fs::write(root.join("untouched.dat"), b"UNCHANGED\0DATA").unwrap();
+        fs::write(root.join("removed.dat"), b"R\0M").unwrap();
+        let large = File::create(root.join("large.dat")).unwrap();
+        large.set_len(MAX_TEXT + 1).unwrap();
+        fs::write(root.join(".env"), "SYNTHETIC_PRIVATE_TEST").unwrap();
+        let id = Snapshot::capture(root, store).unwrap();
+        fs::write(root.join("binary.dat"), b"C\0D").unwrap(); // same length; digest differs
+        fs::write(root.join("new.dat"), b"N\0W").unwrap();
+        fs::remove_file(root.join("removed.dat")).unwrap();
+        File::options()
+            .write(true)
+            .open(root.join("large.dat"))
+            .unwrap()
+            .set_len(MAX_TEXT + 2)
+            .unwrap();
+        fs::write(root.join(".env"), "SYNTHETIC_PRIVATE_TEST_CHANGED").unwrap();
+        Snapshot::finish(root, store, &id).unwrap();
+        let review = ReviewData::load(root, store, &id).unwrap();
+        assert!(review.completed);
+        assert_eq!(review.changes.len(), 4);
+        for name in ["binary.dat", "large.dat", "new.dat", "removed.dat"] {
+            let c = review
+                .changes
+                .iter()
+                .find(|c| c.path == Path::new(name))
+                .unwrap();
+            assert_eq!(c.current, Current::ReadOnly);
+            assert!(c.counts.is_none());
+            assert!(!c.before.restorable() || !c.after.restorable());
+            let summary = patch(c).unwrap();
+            assert!(summary.contains("不可恢复") && summary.contains("字节"));
+            assert!(recover(&review, &[c.path.clone()], &temp.path().join("backup")).is_err());
+            assert!(reapply(&review, &[c.path.clone()], &temp.path().join("backup")).is_err());
+        }
+        assert!(!temp.path().join("backup").exists());
+        assert!(review.notice.contains("相同元数据不证明"));
+        assert!(review.changes.iter().all(|c| c.path != Path::new(".env")));
+        let persisted = fs::read_to_string(store.join(&id)).unwrap();
+        assert!(!persisted.contains("SYNTHETIC_PRIVATE_TEST"));
+        assert!(!persisted.contains("UNCHANGED"));
+        assert_eq!(fs::read(root.join("binary.dat")).unwrap(), b"C\0D");
+        let snap = Snapshot::load(root, store, &id).unwrap();
+        let before = snap.before.state(Path::new("large.dat"));
+        assert!(
+            before
+                .observation()
+                .is_some_and(|info| info.digest.is_none() && info.bytes == MAX_TEXT + 1)
+        );
+        let before = snap.before.state(Path::new("binary.dat"));
+        let after = snap.after.unwrap().state(Path::new("binary.dat"));
+        assert_ne!(
+            before.observation().unwrap().digest,
+            after.observation().unwrap().digest
+        );
+    }
+    #[test]
+    fn ordinary_nontext_observations_are_read_only() {
+        let (temp, root, store) = ordinary();
+        assert_nontext_observations(&temp, &root, &store);
+    }
+    #[test]
+    fn git_nontext_observations_are_read_only() {
+        let (temp, root, store) = repo();
+        assert_nontext_observations(&temp, &root, &store);
+    }
+
     #[test]
     fn turn_changes_restore_dirty_baseline_and_new_deleted_files() {
         let (temp, root, store) = repo();
@@ -2053,6 +2215,11 @@ mod tests {
         let id = Snapshot::capture(&root, &store).unwrap();
         fs::write(root.join(".gitignore"), "").unwrap();
         Snapshot::finish(&root, &store, &id).unwrap();
+        assert!(
+            !fs::read_to_string(store.join(&id))
+                .unwrap()
+                .contains("\"contents\":\"secret\"")
+        );
         let review = ReviewData::load(&root, &store, &id).unwrap();
         let c = review
             .changes
@@ -2187,8 +2354,14 @@ mod tests {
         // Simulate finish reading the pre-turn snapshot before a cancellation.
         let pending = Snapshot::capture(&root, &store).unwrap();
         let mut prepared = Snapshot::load(&root, &store, &pending).unwrap();
-        prepared.after =
-            Some(capture_git_manifest(&root, prepared.before.entries.keys().cloned()).unwrap());
+        prepared.after = Some(
+            capture_git_manifest(
+                &root,
+                prepared.before.entries.keys().cloned(),
+                &prepared.before.ignored,
+            )
+            .unwrap(),
+        );
         Snapshot::invalidate(&root, &store, &pending, "取消").unwrap();
         Snapshot::publish_pending(&store, &pending, &prepared).unwrap();
         assert!(!ReviewData::load(&root, &store, &pending).unwrap().completed);

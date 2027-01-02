@@ -19,6 +19,36 @@ impl EncryptionPreference {
         }
     }
 }
+/// In-memory review of exactly the local configuration shown to the user.
+/// Its private digest does not prove credential encryption. It is never exposed
+/// or persisted, and distinguishes a missing file from an existing empty file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthPreferenceReview {
+    agent: PathBuf,
+    project: PathBuf,
+    path: PathBuf,
+    digest: Option<[u8; 32]>,
+    broker: bool,
+    broker_uncertain: bool,
+}
+impl std::fmt::Debug for AuthPreferenceReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthPreferenceReview")
+            .finish_non_exhaustive()
+    }
+}
+impl AuthPreferenceReview {
+    pub fn config_file(&self) -> &Path {
+        &self.path
+    }
+
+    fn matches_snapshot(&self, path: &Path, old: &Option<Vec<u8>>) -> bool {
+        self.path == path && self.digest == config_digest(old)
+    }
+}
+fn config_digest(old: &Option<Vec<u8>>) -> Option<[u8; 32]> {
+    old.as_ref().map(|raw| Sha256::digest(raw).into())
+}
 #[derive(Clone, Debug)]
 pub struct AuthPosture {
     pub preference: EncryptionPreference,
@@ -27,6 +57,12 @@ pub struct AuthPosture {
     pub broker: bool,
     pub broker_uncertain: bool,
     pub can_enable: bool,
+    review: AuthPreferenceReview,
+}
+impl AuthPosture {
+    pub fn review(&self) -> Option<AuthPreferenceReview> {
+        self.can_enable.then(|| self.review.clone())
+    }
 }
 fn main_config(agent: &Path, create: bool) -> Result<PathBuf> {
     let dir = scope_dir(agent, Path::new(""), Scope::User, create)?;
@@ -118,9 +154,16 @@ fn posture_from(
         pref != EncryptionPreference::Requested && writable_shape,
     )
 }
+fn broker_posture(root: &V, dotenv_broker: bool) -> (bool, bool) {
+    let broker = std::env::var_os("OMP_AUTH_BROKER_URL").is_some_and(|v| !v.is_empty())
+        || dotted(root, "auth.broker.url")
+            .and_then(V::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+    (broker, dotenv_broker && !broker)
+}
 pub fn read_posture(agent: &Path, project: &Path) -> Result<AuthPosture> {
     let config_file = main_config(agent, false)?;
-    let (root, _) = config_snapshot(&config_file)?;
+    let (root, old) = config_snapshot(&config_file)?;
     let (dotenv_encrypt, dotenv_broker) = local_config::auth_env_indicators(project, agent)?;
     let raw = std::env::var_os("OMP_AUTH_ENCRYPT").filter(|v| !v.is_empty());
     let (preference, source, can_enable) = if raw.as_ref().is_some_and(|v| v.to_str().is_none()) {
@@ -135,17 +178,23 @@ pub fn read_posture(agent: &Path, project: &Path) -> Result<AuthPosture> {
     // Report presence only: never display broker URL, token, account, or
     // read the SQLite store / OS keyring. A configured URL may itself be
     // an env/command reference; that is not resolved here.
-    let broker = std::env::var_os("OMP_AUTH_BROKER_URL").is_some_and(|v| !v.is_empty())
-        || dotted(&root, "auth.broker.url")
-            .and_then(V::as_str)
-            .is_some_and(|v| !v.trim().is_empty());
+    let (broker, broker_uncertain) = broker_posture(&root, dotenv_broker);
+    let review = AuthPreferenceReview {
+        agent: agent.to_path_buf(),
+        project: project.to_path_buf(),
+        path: config_file.clone(),
+        digest: config_digest(&old),
+        broker,
+        broker_uncertain,
+    };
     Ok(AuthPosture {
         preference,
         source,
         config_file,
         broker,
-        broker_uncertain: dotenv_broker && !broker,
+        broker_uncertain,
         can_enable,
+        review,
     })
 }
 fn request_encryption(root: &mut V) -> Result<()> {
@@ -165,29 +214,52 @@ fn request_encryption(root: &mut V) -> Result<()> {
     }
     Ok(())
 }
-pub fn enable_preference(agent: &Path, project: &Path) -> Result<()> {
+fn save_reviewed_preference(
+    path: &Path,
+    mut root: V,
+    old: Option<Vec<u8>>,
+    reviewed: &AuthPreferenceReview,
+) -> Result<()> {
+    ensure!(
+        reviewed.matches_snapshot(path, &old),
+        "OMP 主配置在审核后已改变，未修改"
+    );
+    request_encryption(&mut root)?;
+    save_config(path, &root, &old, true)
+}
+pub fn enable_preference(
+    agent: &Path,
+    project: &Path,
+    reviewed: &AuthPreferenceReview,
+) -> Result<()> {
     let before = read_posture(agent, project)?;
     ensure!(
-        before.can_enable,
-        "加密偏好已请求、存在环境覆盖或配置格式不可安全修改，请先刷新"
+        before.review().as_ref() == Some(reviewed),
+        "OMP 主配置、项目、凭据服务状态或有效偏好已改变，请刷新并重新审核"
     );
     let path = main_config(agent, true)?;
-    ensure!(path == before.config_file, "OMP 主配置路径已改变，未修改");
-    let (mut root, old) = config_snapshot(&path)?;
+    let (root, old) = config_snapshot(&path)?;
+    ensure!(
+        reviewed.matches_snapshot(&path, &old),
+        "OMP 主配置在审核后已改变，未修改"
+    );
     // Re-check environment/locator and precedence before writing. This is
     // only a bool preference in OMP's documented main config; no credential
     // import, migration, DB access, keyring access, or process launch.
-    let (dotenv_encrypt, _) = local_config::auth_env_indicators(project, agent)?;
+    let (dotenv_encrypt, dotenv_broker) = local_config::auth_env_indicators(project, agent)?;
     ensure!(
         !dotenv_encrypt && std::env::var_os("OMP_AUTH_ENCRYPT").is_none_or(|v| v.is_empty()),
         "环境覆盖已改变，未修改"
     );
     ensure!(
+        broker_posture(&root, dotenv_broker) == (reviewed.broker, reviewed.broker_uncertain),
+        "凭据服务存在状态已改变，请重新审核"
+    );
+    ensure!(
         posture_from(&root, None, false).2,
         "加密偏好或配置结构已改变，未修改"
     );
-    request_encryption(&mut root)?;
-    save_config(&path, &root, &old, true)
+    save_reviewed_preference(&path, root, old, reviewed)
 }
 #[cfg(test)]
 mod tests {
@@ -221,6 +293,57 @@ mod tests {
             posture_from(&json!({"auth.encrypt":"true"}), None, false).0,
             EncryptionPreference::Unknown
         );
+    }
+    #[test]
+    fn reviewed_preference_rejects_content_path_and_creation_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let project = temp.path().join("project");
+        fs::create_dir(&agent).unwrap();
+        fs::create_dir(&project).unwrap();
+        let path = agent.join("config.yml");
+        fs::write(&path, b"auth:\n  encrypt: false\nother: before\n").unwrap();
+        let (_, old) = config_snapshot(&path).unwrap();
+        let reviewed = AuthPreferenceReview {
+            agent: agent.clone(),
+            project,
+            path: path.clone(),
+            digest: config_digest(&old),
+            broker: false,
+            broker_uncertain: false,
+        };
+        assert!(reviewed.matches_snapshot(&path, &old));
+        // Even an unrelated setting or comment changed since review prevents
+        // a stale confirmation from reserializing the newly changed file.
+        fs::write(&path, b"auth:\n  encrypt: false\nother: after\n").unwrap();
+        let (changed_root, changed) = config_snapshot(&path).unwrap();
+        assert!(!reviewed.matches_snapshot(&path, &changed));
+        assert!(
+            save_reviewed_preference(&path, changed_root.clone(), changed.clone(), &reviewed)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), changed.clone().unwrap());
+        let fresh = AuthPreferenceReview {
+            digest: config_digest(&changed),
+            ..reviewed.clone()
+        };
+        save_reviewed_preference(&path, changed_root, changed, &fresh).unwrap();
+        let (after, _) = config_snapshot(&path).unwrap();
+        assert_eq!(after["auth"]["encrypt"], true);
+        assert_eq!(after["other"], "after");
+        assert!(!reviewed.matches_snapshot(&agent.join("config.yaml"), &old));
+        // Deletion and creation are distinct even for a byte-empty file.
+        fs::remove_file(&path).unwrap();
+        let (_, missing) = config_snapshot(&path).unwrap();
+        assert!(!reviewed.matches_snapshot(&path, &missing));
+        let absent = AuthPreferenceReview {
+            digest: None,
+            ..reviewed
+        };
+        assert!(absent.matches_snapshot(&path, &missing));
+        fs::write(&path, b"").unwrap();
+        let (_, empty) = config_snapshot(&path).unwrap();
+        assert!(!absent.matches_snapshot(&path, &empty));
     }
     #[test]
     fn opt_in_only_updates_bool_and_preserves_other_fields() {

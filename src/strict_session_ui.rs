@@ -1078,7 +1078,40 @@ impl Dialog {
                     cx.notify();
                 })));
         if self.show_edit_review {
-            panel = panel.child(
+            if let Some((old, new)) = receipt.fragment_views() {
+                panel = panel.child(hint(
+                    "替换前 / 替换后 · 完整原始 JSON 字符串（包括引号和转义）；不是整份文件差异。",
+                ));
+                for (id, label, value) in [
+                    ("strict-result-old", "替换前", old),
+                    ("strict-result-new", "替换后", new),
+                ] {
+                    panel = panel.child(hint(label)).child(
+                        div()
+                            .id(id)
+                            .max_h(px(108.))
+                            .overflow_y_scroll()
+                            .overflow_x_scroll()
+                            .p_2()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(0xf6f8fb))
+                            .font_family(if cfg!(windows) {
+                                "Consolas"
+                            } else {
+                                "DejaVu Sans Mono"
+                            })
+                            .text_size(px(12.))
+                            .whitespace_normal()
+                            .child(value.to_owned()),
+                    );
+                }
+            } else {
+                panel = panel.child(hint(
+                    "无法安全拆分原始审核 JSON；仅展示完整原文，不生成猜测的差异。",
+                ));
+            }
+            panel = panel.child(hint("完整审核 JSON（权威原文）")).child(
                 div()
                     .id("strict-result-review-json")
                     .max_h(px(190.))
@@ -2115,6 +2148,8 @@ pub(crate) async fn verify_hosted_session_window(
                             && preview.after_sha256 == after_sha
                             && body["old_text"] == "phase16 old"
                             && body["new_text"] == "phase16 new"
+                            && receipt.fragment_views()
+                                == Some((r#""phase16\u0020old""#, r#""phase16\u0020new""#,))
                             && !d.show_edit_review,
                         "read-only receipt differs from exact approval or auto-reveals"
                     );

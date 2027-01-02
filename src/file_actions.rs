@@ -970,6 +970,87 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires separately built native fixture on disposable Windows hosted CI"]
+    fn hosted_windows_explicit_editor_launch_and_changed_trust() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(
+            std::env::var("OMP_STUDIO_EDITOR_SYNTHETIC_SECRET").as_deref(),
+            Ok("synthetic-fixture-only")
+        );
+        let source = PathBuf::from(std::env::var_os("OMP_STUDIO_EDITOR_FIXTURE").unwrap());
+        let replacement_source =
+            PathBuf::from(std::env::var_os("OMP_STUDIO_EDITOR_REPLACEMENT").unwrap());
+        let scratch = tempfile::tempdir_in(std::env::var_os("RUNNER_TEMP").unwrap()).unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let install = base.join("trusted install");
+        let root = base.join("project");
+        fs::create_dir(&install).unwrap();
+        fs::create_dir(&root).unwrap();
+        let projects = vec![root.clone()];
+        let executable = install.join("synthetic editor.exe");
+        fs::copy(&source, &executable).unwrap();
+        let configured = ExternalEditor::select(&executable, &projects).unwrap();
+        assert_eq!(
+            configured.fingerprint(),
+            format!("{:x}", Sha256::digest(fs::read(&source).unwrap()))
+        );
+        let relative = Path::new("你好 - space ; file.rs");
+        fs::write(root.join(relative), "fn main() {}\n").unwrap();
+        let target = Target::capture(&root, relative, false).unwrap();
+
+        // The prepared trusted handle denies replacement until dropped.
+        let prepared = PreparedEditor::prepare(configured.clone(), &target, &projects).unwrap();
+        assert!(
+            fs::rename(&executable, install.join("premature replacement.exe")).is_err(),
+            "verified Windows handle must prevent executable rename"
+        );
+        prepared.launch(&target, &projects).unwrap();
+        let marker = install.join("fixture.proof");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !marker.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            fs::read(&marker).expect("native child must publish verified proof"),
+            b"exact native argument, content, working directory and clean environment\n"
+        );
+
+        // Child may briefly retain an image mapping after writing its marker.
+        // Retry only this fixture's rename, bounded; never terminate another process.
+        let old = install.join("previous editor.exe");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::rename(&executable, &old) {
+                Ok(()) => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("cannot replace fixture after child exit: {error}"),
+            }
+        }
+        fs::copy(&replacement_source, &executable).unwrap();
+        let replaced = ExternalEditor::select(&executable, &projects).unwrap();
+        assert_ne!(configured.fingerprint(), replaced.fingerprint());
+        assert!(PreparedEditor::prepare(configured, &target, &projects).is_err());
+        // Project-local binary remains ineligible even if its PE format is valid.
+        let inside = root.join("fixture.exe");
+        fs::copy(&source, &inside).unwrap();
+        assert!(ExternalEditor::select(&inside, &projects).is_err());
+        assert_eq!(fs::read(root.join(relative)).unwrap(), b"fn main() {}\n");
+        fs::remove_file(marker).unwrap();
+        println!(
+            "NATIVE WINDOWS EDITOR VERIFIED: exact argument, safe environment, trusted handle, replacement rejected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn explicit_editor_format_rejects_script_and_non_application_pe() {
         let install = tempfile::tempdir().unwrap();
         let base = install.path().canonicalize().unwrap();

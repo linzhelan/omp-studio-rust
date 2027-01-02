@@ -346,3 +346,42 @@ full app compile and Windows actual UI click/verification remain pending.
 The existing hosted synthetic v3 GUI fixture adds explicit assertions for
 success-only review, hidden default, and clearing on a later task; the
 extended fixture has not yet run on a Windows desktop.
+
+### Post-0.1.12 read-only fragment comparison
+
+The published marker27 v3 contract still exposes model-driven one-use
+`strict_edit`, not a native authenticated user undo command. Successful
+receipts verify preview path, SHA-256 and byte lengths, not live post-edit
+file identity or an authority to restore an earlier state. An automatic
+inverse edit, direct host write, stored prompt replay, Shell/MCP extension,
+or broadening authorized commands does not substitute for native authorization.
+
+Within the existing successful read-only receipt, the explicit review
+expansion now presents separately labeled **replacement before** and
+**replacement after** string tokens, preserving the exact ASCII JSON escapes
+and enclosing quotes from the original approval. The full authoritative
+review JSON remains below these views. Spaces, CR/LF, escaped quotes,
+backslashes, Unicode and invisible characters remain visibly escaped; an
+empty replacement is displayed as `""`, not omitted. The helper borrows
+bounded slices from the existing zeroizing holder and does not decode the
+fragments, create another retained data store, or access the file. Unknown
+or malformed display shapes fall back to the complete existing original
+JSON rather than a guessed comparison. Display copies are ephemeral; memory
+isolation is not promised. This is not a full-file diff, live filesystem
+check, recovery/snapshot, clipboard action, or transmission to a model.
+Receipt visibility remains opt-in, and existing clearing rules are unchanged.
+
+The new focused synthetic tests cover exact tokens and adversarial delimiter
+lookalikes within escaped strings, CR/LF, Unicode/surrogate escapes, empty
+replacement and unexpected display shapes. The existing Windows hosted
+v3 fixture also asserts the separate tokens match the successful reviewed
+edit and remain hidden by default. Full compilation and the actual native
+GUI fixture still require final verification; no new native capability or
+credential behavior is asserted.
+
+Local verification: Rust 1.101.0 `cargo fmt --check` and
+`git diff --check` pass. An independent offline harness compiles the exact
+receipt module against locked `zeroize` 1.9.2 and matching synthetic preview
+metadata; all four receipt tests pass, including both new comparison cases.
+The full GPUI application and actual Windows native fixture remain separate
+acceptance gates.

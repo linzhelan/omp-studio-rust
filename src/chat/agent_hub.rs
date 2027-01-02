@@ -392,31 +392,47 @@ impl Studio {
             d = d.child(hint(note));
         }
         let busy = state.worker_busy(&id);
+        let binding = state.worker_binding(&id);
+        let control_ready = state.ready && !busy && binding.is_some();
+        let pending_label = state.worker_pending_label(&id);
         let read = id.clone();
         let steer = id.clone();
         let stop = id.clone();
+        let unarm = id.clone();
         d=d.child(row()
-            .when(state.ready&&!busy,|r|r.child(click(cx,format!("hub-read-{i}-{id}"),move|s,_,_|{
+            .when(control_ready,|r|r.child(click(cx,format!("hub-read-{i}-{id}"),move|s,_,_|{
                 let a=s.agents.get_mut(&i).context("连接已关闭")?;
+                a.state.ensure_worker_binding(&read,binding)?;
                 let pos=a.state.worker_offset(&read);
                 a.send(json!({"type":"get_subagent_messages","subagentId":read,"fromByte":pos}))
             }).child(icon(I::File)).child(if state.worker_offset(&id)>0{"读取新增记录"}else{"读取原生记录"})))
-            .when(state.ready&&!busy&&running(w),|r|r.child(click(cx,format!("hub-steer-{i}-{id}"),move|s,w,cx|{
+            .when(control_ready&&running(w),|r|r.child(click(cx,format!("hub-steer-{i}-{id}"),move|s,w,cx|{
                 let msg=s.val("worker_prompt",cx).trim().to_owned();ensure!(!msg.is_empty(),"请先输入补充要求");
                 ensure!(!s.project_io_busy(&s.store.sessions[i].project),"等待项目快照操作完成");
-                s.agents.get_mut(&i).context("连接已关闭")?.send(json!({"type":"steer_subagent","subagentId":steer,"message":msg}))?;
+                let a=s.agents.get_mut(&i).context("连接已关闭")?;
+                a.state.ensure_worker_binding(&steer,binding)?;
+                a.send(json!({"type":"steer_subagent","subagentId":steer,"message":msg}))?;
                 s.set("worker_prompt","",w,cx);Ok(())
             }).child(icon(I::ArrowUp)).child("发送要求")))
-            .when(busy,|r|r.child(pill("等待 OMP 响应")))
+            .when(busy,|r|r.child(pill(pending_label)))
             .child(spacer())
-            .when(state.ready&&!busy&&running(w),|r|r.child(click(cx,format!("hub-stop-{i}-{id}"),move|s,_,_|{
+            .when(control_ready&&running(w),|r|r.child(click(cx,format!("hub-stop-{i}-{id}"),move|s,_,_|{
                 let a=s.agents.get_mut(&i).context("连接已关闭")?;
-                if a.state.worker_arm_stop(&stop){a.send(json!({"type":"cancel_subagent","subagentId":stop}))?;}
+                a.state.ensure_worker_binding(&stop,binding)?;
+                if a.state.worker_arm_stop(&stop)?{a.send(json!({"type":"cancel_subagent","subagentId":stop}))?;}
                 Ok(())
             }).child(icon(I::CircleX)).child(if state.worker_confirming(&id){"确认强制停止"}else{"强制停止"})))
             .when(state.worker_confirming(&id),|r|r.child(click(cx,format!("hub-unarm-{i}-{id}"),move|s,_,_|{
-                s.agents.get_mut(&i).context("连接已关闭")?.state.worker_clear_confirmation();Ok(())
+                let a=s.agents.get_mut(&i).context("连接已关闭")?;
+                a.state.ensure_worker_binding(&unarm,binding)?;
+                if a.state.worker_confirming(&unarm){a.state.worker_clear_confirmation();}
+                Ok(())
             }).child("放弃"))));
+        if !running(w) {
+            d = d.child(hint(
+                "此 Agent 不在运行中；仅可查看记录。OMP 不提供单独暂停、恢复或重试此任务的 RPC。",
+            ));
+        }
         if let Some(messages) = state.worker_messages.get(&id) {
             let mut transcript = col()
                 .gap_2()

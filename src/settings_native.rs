@@ -14,7 +14,9 @@ mod auth_posture;
 mod local_config;
 #[path = "settings_plugins.rs"]
 mod plugin_catalog;
-pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
+pub use auth_posture::{
+    AuthPosture, AuthPreferenceReview, EncryptionPreference, enable_preference,
+};
 pub use plugin_catalog::{
     PluginKind, PluginRow, PluginScope, PluginState, installed_plugins, toggle_installed_plugin,
 };
@@ -2512,6 +2514,72 @@ mod tests {
         )
         .unwrap();
         assert!(!mcp_rows(&agent, &project, Scope::Project).unwrap()[0].enabled);
+    }
+    #[test]
+    fn mcp_history_observed_config_reversion_and_deletion_do_not_resurrect() {
+        use super::super::mcp_trace::{Attempt, History, Identity, Progress};
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join("project");
+        fs::create_dir(&agent).unwrap();
+        fs::create_dir_all(project.join(".omp")).unwrap();
+        fs::write(agent.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let cfg = project.join(".omp/mcp.json");
+        let original = r#"{"mcpServers":{"one":{"command":"synthetic-a","enabled":true},"two":{"command":"synthetic-other","enabled":true}}}"#;
+        fs::write(&cfg, original).unwrap();
+        let inventory = || Inventory {
+            agent: agent.clone(),
+            project: project.clone(),
+            runtime: "runtime-setting".into(),
+            mcps: mcp_rows(&agent, &project, Scope::Project).unwrap(),
+            ..Default::default()
+        };
+        let mut history = History::default();
+        let inv = inventory();
+        let key = |name: &str, inv: &Inventory| {
+            Identity::for_row(
+                &project,
+                &agent,
+                &inv.runtime,
+                "runtime",
+                "omp/19.9.2",
+                inv.mcps.iter().find(|row| row.name == name).unwrap(),
+            )
+        };
+        let one = key("one", &inv);
+        let two = key("two", &inv);
+        for identity in [&one, &two] {
+            history.record(Attempt::new(
+                identity.clone(),
+                "test".into(),
+                Progress::new().finish(Some((1, vec!["synthetic".into()])), false),
+            ));
+        }
+        history.observe_inventory(&inv, "runtime", "omp/19.9.2");
+        assert!(history.latest(&one).is_some() && history.latest(&two).is_some());
+        fs::write(&cfg, original.replace("synthetic-a", "synthetic-b")).unwrap();
+        history.observe_inventory(&inventory(), "runtime", "omp/19.9.2");
+        assert!(history.latest(&one).is_none() && history.stale(&one));
+        assert!(history.latest(&two).is_some());
+        fs::write(&cfg, original).unwrap();
+        let reverted = inventory();
+        assert!(key("one", &reverted) == one);
+        history.observe_inventory(&reverted, "runtime", "omp/19.9.2");
+        assert!(history.latest(&one).is_none() && history.latest(&two).is_some());
+        assert!(history.recent(&one).all(Attempt::superseded));
+        fs::write(&cfg, r#"{"mcpServers":{}}"#).unwrap();
+        history.observe_inventory(&inventory(), "runtime", "omp/19.9.2");
+        fs::write(&cfg, original).unwrap();
+        history.observe_inventory(&inventory(), "runtime", "omp/19.9.2");
+        assert!(history.latest(&two).is_none() && history.stale(&two));
+        history.record(Attempt::new(
+            two.clone(),
+            "test-new".into(),
+            Progress::new().finish(Some((0, Vec::new())), false),
+        ));
+        assert!(history.latest(&two).is_some() && !history.stale(&two));
+        assert!(history.recent(&two).skip(1).all(Attempt::superseded));
+        // No external command, service or tool is started by these metadata tests.
     }
     #[test]
     fn mcp_diagnostic_stamp_tracks_effective_override_and_entire_connection_definition() {

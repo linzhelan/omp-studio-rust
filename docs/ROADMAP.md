@@ -190,3 +190,9 @@ cargo build --release --locked
 - [ ] 物理多 DPI、真实用户中文 IME、完整 macOS 运行及商业模型账号待实际设备/账号条件验收；严格模式认证逆操作暂无原生协议支持，不能绕过权限。此发行不声称实现或通过未获支持/未实测的全部扩展能力。
 
 [正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-bea1974b) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53299106397) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53299106277)。
+
+### 0.1.13 本地开发候选（未发布）
+
+- [x] 依据真实原生协议，修复 Agent Hub 生命周期/旧回应绑定；MCP 诊断旧配置复活；普通凭据偏好陈旧审核；严格已验证编辑片段只读核对；普通大文件及二进制只读观察，保留原权限保护。
+- [ ] 完整集成及真实双平台验收、从精确已发布 0.1.12 MSI 升级、发行工件独立完整校验。
+- [ ] 原生未提供的单独 Agent 暂停/复活/重试、MCP 单服务实时进程状态和严格认证逆操作仍不伪造；实际用户环境 IME/物理多 DPI/macOS、真实商业账号未实测，保持如实边界。
