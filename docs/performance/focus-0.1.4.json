@@ -1,0 +1,290 @@
+{
+  "source_commit": "378df5b7554412b938b03c6929a4f3f07f7d3125",
+  "binary_sha256": "a5a42f086bcefd8699eaf93a8d09f95efdce2358a3331dbe451ac45e8229a0cd",
+  "environment": "Linux x86_64 Xvfb software Vulkan, synthetic 100003-message fixture and 16-byte Rust editor; no real credentials/models/network",
+  "cpu_unit": "percent of one logical core, sum surviving /proc task deltas",
+  "uninstrumented_samples": [
+    {
+      "name": "chat-restored-autofocus",
+      "elapsed": 20.01,
+      "cpu_percent": 38.19,
+      "rss_mib": 216.0,
+      "thread_cpu": {
+        "omp-studio": 7.297,
+        "llvmpipe-3": 3.549,
+        "llvmpipe-8": 3.499,
+        "llvmpipe-2": 3.449,
+        "llvmpipe-0": 3.399,
+        "llvmpipe-4": 3.349,
+        "llvmpipe-6": 3.299,
+        "llvmpipe-7": 3.299,
+        "llvmpipe-1": 3.249,
+        "llvmpipe-5": 3.249,
+        "WSI swapchain q": 0.45,
+        "blocking-1": 0.05,
+        "async-io": 0.05
+      }
+    },
+    {
+      "name": "chat-caret",
+      "elapsed": 20.01,
+      "cpu_percent": 42.42,
+      "rss_mib": 216.0,
+      "thread_cpu": {
+        "omp-studio": 7.794,
+        "llvmpipe-3": 3.997,
+        "llvmpipe-5": 3.947,
+        "llvmpipe-1": 3.897,
+        "llvmpipe-2": 3.797,
+        "llvmpipe-6": 3.797,
+        "llvmpipe-4": 3.697,
+        "llvmpipe-7": 3.647,
+        "llvmpipe-0": 3.597,
+        "llvmpipe-8": 3.348,
+        "WSI swapchain q": 0.65,
+        "async-io": 0.1,
+        "Worker-0": 0.05,
+        "Worker-5": 0.05,
+        "Worker-8": 0.05
+      }
+    },
+    {
+      "name": "chat-inactive",
+      "elapsed": 20.03,
+      "cpu_percent": 1.15,
+      "rss_mib": 216.0,
+      "thread_cpu": {
+        "omp-studio": 1.048,
+        "async-io": 0.1
+      }
+    },
+    {
+      "name": "chat-refocus",
+      "elapsed": 20.01,
+      "cpu_percent": 56.81,
+      "rss_mib": 216.0,
+      "thread_cpu": {
+        "omp-studio": 14.841,
+        "llvmpipe-1": 4.897,
+        "llvmpipe-7": 4.897,
+        "llvmpipe-6": 4.797,
+        "llvmpipe-5": 4.597,
+        "llvmpipe-8": 4.547,
+        "llvmpipe-0": 4.447,
+        "llvmpipe-4": 4.247,
+        "llvmpipe-2": 4.147,
+        "llvmpipe-3": 4.147,
+        "WSI swapchain q": 0.849,
+        "Worker-2": 0.1,
+        "async-io": 0.1,
+        "Worker-1": 0.05,
+        "Worker-3": 0.05,
+        "Worker-6": 0.05,
+        "blocking-1": 0.05
+      }
+    },
+    {
+      "name": "files-no-editor-active",
+      "elapsed": 16.04,
+      "cpu_percent": 2.56,
+      "rss_mib": 220.3,
+      "thread_cpu": {
+        "omp-studio": 2.245,
+        "async-io": 0.249,
+        "blocking-1": 0.062
+      }
+    },
+    {
+      "name": "editor-focused",
+      "elapsed": 20.01,
+      "cpu_percent": 55.47,
+      "rss_mib": 220.6,
+      "thread_cpu": {
+        "omp-studio": 9.845,
+        "llvmpipe-4": 6.796,
+        "llvmpipe-1": 4.997,
+        "llvmpipe-5": 4.997,
+        "llvmpipe-0": 4.847,
+        "llvmpipe-2": 4.697,
+        "llvmpipe-8": 4.647,
+        "llvmpipe-7": 4.597,
+        "llvmpipe-3": 4.548,
+        "llvmpipe-6": 4.498,
+        "WSI swapchain q": 0.65,
+        "async-io": 0.3,
+        "blocking-1": 0.05
+      }
+    },
+    {
+      "name": "editor-inactive",
+      "elapsed": 20.01,
+      "cpu_percent": 2.55,
+      "rss_mib": 220.4,
+      "thread_cpu": {
+        "omp-studio": 2.349,
+        "async-io": 0.15,
+        "blocking-1": 0.05
+      }
+    },
+    {
+      "name": "editor-refocus",
+      "elapsed": 20.01,
+      "cpu_percent": 98.87,
+      "rss_mib": 219.8,
+      "thread_cpu": {
+        "llvmpipe-7": 11.547,
+        "llvmpipe-6": 10.547,
+        "llvmpipe-0": 10.347,
+        "llvmpipe-1": 9.647,
+        "llvmpipe-4": 9.497,
+        "llvmpipe-2": 9.397,
+        "llvmpipe-3": 8.947,
+        "omp-studio": 8.847,
+        "llvmpipe-8": 8.798,
+        "llvmpipe-5": 8.398,
+        "WSI swapchain q": 2.549,
+        "async-io": 0.35
+      }
+    },
+    {
+      "name": "home-after-editor",
+      "elapsed": 20.01,
+      "cpu_percent": 5.1,
+      "rss_mib": 236.3,
+      "thread_cpu": {
+        "omp-studio": 4.798,
+        "async-io": 0.2,
+        "blocking-1": 0.1
+      }
+    },
+    {
+      "name": "chat-active-workbench",
+      "elapsed": 20.01,
+      "cpu_percent": 2.7,
+      "rss_mib": 238.1,
+      "thread_cpu": {
+        "omp-studio": 2.549,
+        "async-io": 0.15
+      }
+    },
+    {
+      "name": "chat-focused-repeat",
+      "elapsed": 20.01,
+      "cpu_percent": 55.78,
+      "rss_mib": 224.1,
+      "thread_cpu": {
+        "omp-studio": 16.394,
+        "llvmpipe-7": 5.698,
+        "llvmpipe-8": 5.048,
+        "llvmpipe-1": 4.348,
+        "llvmpipe-5": 4.099,
+        "llvmpipe-2": 3.899,
+        "llvmpipe-6": 3.899,
+        "llvmpipe-4": 3.599,
+        "llvmpipe-0": 3.349,
+        "llvmpipe-3": 3.249,
+        "WSI swapchain q": 1.749,
+        "async-io": 0.3,
+        "Worker-3": 0.05,
+        "Worker-4": 0.05,
+        "Worker-7": 0.05
+      }
+    },
+    {
+      "name": "chat-inactive-repeat",
+      "elapsed": 20.01,
+      "cpu_percent": 4.45,
+      "rss_mib": 224.0,
+      "thread_cpu": {
+        "omp-studio": 3.998,
+        "async-io": 0.4,
+        "blocking-1": 0.05
+      }
+    }
+  ],
+  "observational_xcb_trace_samples": [
+    {
+      "name": "chat-focused-trace",
+      "elapsed": 10.01,
+      "cpu_percent": 64.75,
+      "rss_mib": 214.1,
+      "thread_cpu": {
+        "omp-studio": 25.279,
+        "llvmpipe-8": 4.996,
+        "llvmpipe-4": 4.796,
+        "llvmpipe-5": 4.796,
+        "llvmpipe-1": 4.596,
+        "llvmpipe-6": 4.296,
+        "llvmpipe-7": 3.997,
+        "llvmpipe-3": 3.897,
+        "llvmpipe-2": 3.597,
+        "llvmpipe-0": 3.297,
+        "WSI swapchain q": 0.699,
+        "async-io": 0.4,
+        "Worker-0": 0.1
+      },
+      "trace": {
+        "put_image": 18,
+        "put_image_origin": 18
+      }
+    },
+    {
+      "name": "chat-inactive-trace",
+      "elapsed": 10.0,
+      "cpu_percent": 2.6,
+      "rss_mib": 208.1,
+      "thread_cpu": {
+        "omp-studio": 2.499,
+        "async-io": 0.1
+      },
+      "trace": {}
+    },
+    {
+      "name": "files-no-caret-trace",
+      "elapsed": 10.02,
+      "cpu_percent": 2.0,
+      "rss_mib": 205.2,
+      "thread_cpu": {
+        "omp-studio": 1.696,
+        "async-io": 0.2,
+        "blocking-1": 0.1
+      },
+      "trace": {}
+    },
+    {
+      "name": "editor-focused-trace",
+      "elapsed": 10.04,
+      "cpu_percent": 35.17,
+      "rss_mib": 205.6,
+      "thread_cpu": {
+        "llvmpipe-0": 5.082,
+        "omp-studio": 4.783,
+        "llvmpipe-4": 3.886,
+        "llvmpipe-6": 3.388,
+        "llvmpipe-8": 3.288,
+        "llvmpipe-1": 2.989,
+        "llvmpipe-2": 2.79,
+        "llvmpipe-3": 2.79,
+        "llvmpipe-5": 2.79,
+        "llvmpipe-7": 2.491,
+        "WSI swapchain q": 0.698,
+        "async-io": 0.199
+      },
+      "trace": {
+        "put_image": 20,
+        "put_image_origin": 20
+      }
+    },
+    {
+      "name": "editor-inactive-trace",
+      "elapsed": 10.01,
+      "cpu_percent": 4.4,
+      "rss_mib": 204.4,
+      "thread_cpu": {
+        "omp-studio": 3.995,
+        "async-io": 0.4
+      },
+      "trace": {}
+    }
+  ]
+}

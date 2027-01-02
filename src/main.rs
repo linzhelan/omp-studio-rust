@@ -1,9 +1,11 @@
 #![recursion_limit = "256"]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod background_notices;
 mod chat;
 mod data;
 mod editor_find;
 mod entry_fork;
+mod file_actions;
 mod file_tree;
 mod git_ai;
 mod media;
@@ -110,6 +112,7 @@ struct Studio {
     project: PathBuf,
     session: Option<usize>,
     agents: HashMap<usize, Agent>,
+    background_notices: background_notices::Notices,
     fields: HashMap<String, Field>,
     status: String,
     error: bool,
@@ -254,6 +257,7 @@ impl Studio {
             error: !save_enabled,
             session,
             agents: HashMap::new(),
+            background_notices: background_notices::Notices::default(),
             fields: HashMap::new(),
             collapsed,
             tx,
@@ -456,6 +460,11 @@ impl Studio {
         w.on_window_should_close(cx, move |_, cx| {
             handle
                 .update(cx, |studio, cx| {
+                    if studio.handoff_save_in_progress() {
+                        studio.info("正在核验安装文件和保存工作台，请等待验证完成或失败后再退出。");
+                        cx.notify();
+                        return false;
+                    }
                     // A fork temporarily owns the native Agent on a worker
                     // thread; do not exit before it is reaped and its new
                     // journal identity is either registered or rejected.
@@ -627,6 +636,30 @@ impl Studio {
                 continue;
             }
             let before = self.agents[&i].state.settled_count;
+            let was_busy = self.agents[&i].state.busy;
+            let was_failed = self.agents[&i].state.turn_failed;
+            let had_input = !self.agents[&i].state.requests.is_empty();
+            let background = self.page != Chat || self.session != Some(i);
+            // A request may already be waiting when the user navigates away.
+            // Show it while offscreen, without repeatedly evicting notices if
+            // the bounded list is completely full.
+            if background && had_input && self.background_notices.rows().len() < 16 {
+                let session = &self.store.sessions[i];
+                if !session.deleted
+                    && !session.archived
+                    && !self.background_notices.rows().iter().any(|n| {
+                        n.id == session.id && n.kind == background_notices::Kind::NeedsInput
+                    })
+                {
+                    self.background_notices.push(
+                        i,
+                        &session.id,
+                        &session.title,
+                        background_notices::Kind::NeedsInput,
+                    );
+                    redraw = true;
+                }
+            }
             let result = self
                 .agents
                 .get_mut(&i)
@@ -638,8 +671,39 @@ impl Studio {
                     let state = &self.agents[&i].state;
                     let settled = state.settled_count;
                     let failed = state.turn_failed;
+                    let waiting = !state.requests.is_empty();
                     let unexpected_overlap =
                         state.busy && self.finishing_snapshots.contains_key(&i);
+                    let session = &self.store.sessions[i];
+                    use background_notices::Kind;
+                    if had_input && !waiting {
+                        self.background_notices.resolved_input(&session.id);
+                    }
+                    if background && !session.deleted && !session.archived {
+                        if !had_input && waiting {
+                            self.background_notices.push(
+                                i,
+                                &session.id,
+                                &session.title,
+                                Kind::NeedsInput,
+                            );
+                        }
+                        if settled > before {
+                            self.background_notices.push(
+                                i,
+                                &session.id,
+                                &session.title,
+                                Kind::Completed,
+                            );
+                        } else if failed && !was_failed {
+                            self.background_notices.push(
+                                i,
+                                &session.id,
+                                &session.title,
+                                Kind::Interrupted,
+                            );
+                        }
+                    }
                     if self.follow_transcript(i) {
                         self.agents.get_mut(&i).unwrap().state.unread = false;
                         self.scroll.scroll_to_bottom();
@@ -667,6 +731,16 @@ impl Studio {
                     }
                 }
                 Err(e) => {
+                    let session = &self.store.sessions[i];
+                    self.background_notices.resolved_input(&session.id);
+                    if background && was_busy && !session.deleted && !session.archived {
+                        self.background_notices.push(
+                            i,
+                            &session.id,
+                            &session.title,
+                            background_notices::Kind::Interrupted,
+                        );
+                    }
                     self.invalidate_snapshot(i, "运行时退出或连接中断，无法安全确认任务完成");
                     self.store.sessions[i].add("错误", format!("{e:#}"));
                     self.drop_agent(i);
@@ -677,6 +751,23 @@ impl Studio {
             self.usage_stale = true;
             redraw = true;
         }
+        let prev = self.background_notices.rows().len();
+        self.background_notices.prune(|notice| {
+            self.store
+                .sessions
+                .get(notice.index)
+                .is_some_and(|session| {
+                    !session.deleted
+                        && !session.archived
+                        && session.id == notice.id
+                        && (notice.kind != background_notices::Kind::NeedsInput
+                            || self
+                                .agents
+                                .get(&notice.index)
+                                .is_some_and(|agent| !agent.state.requests.is_empty()))
+                })
+        });
+        redraw |= self.background_notices.rows().len() != prev;
         // Markdown parses asynchronously and can grow the mounted tail even after
         // the last RPC event. Correct the viewport only if the reader was following.
         redraw |= self.correct_transcript_scroll(cx);
@@ -715,8 +806,10 @@ impl Studio {
                 }
             }
             if self.dirty || self.save_thread.as_ref().is_some_and(|t| t.is_finished()) {
+                let handoff_finished = self.handoff_save_in_progress()
+                    && self.save_thread.as_ref().is_some_and(|t| t.is_finished());
                 self.usage_stale |= self.dirty;
-                redraw |= self.save();
+                redraw |= self.save() || handoff_finished;
             }
         }
         if matches!(self.page, Home | Usage)
@@ -777,6 +870,7 @@ impl Studio {
             } else {
                 self.save_retry_after = None;
             }
+            self.handoff_save_completed(failed);
             self.report(result);
             return failed;
         }
@@ -800,6 +894,7 @@ impl Studio {
         {
             return failed;
         }
+        self.invalidate_handoff_save_proof();
         self.sync_layout();
         let store = self.store.clone();
         self.dirty = false;
@@ -866,8 +961,13 @@ impl Studio {
     fn visit(&mut self, p: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
         self.check_doc(cx)?;
         ensure!(p.is_dir(), "找不到项目文件夹");
+        let p = p.canonicalize()?;
+        ensure!(
+            !self.project_io_busy(&p),
+            "项目正在执行后台操作；请等待完成后打开"
+        );
         self.keep_draft(cx);
-        self.project = p.canonicalize()?;
+        self.project = p;
         self.entry_picker = None;
         self.git_ai.reset();
         self.store.visit(self.project.clone());
@@ -1033,6 +1133,8 @@ impl Studio {
         if let Some(a) = self.agents.get_mut(&i) {
             a.state.unread = false;
         }
+        self.background_notices
+            .read_session(&self.store.sessions[i].id);
         if self.scroll.max_offset().height == px(0.)
             && self.transcripts.entry(i).or_default().timeline.is_tail()
         {

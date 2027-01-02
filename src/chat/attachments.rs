@@ -138,6 +138,7 @@ impl Attachment {
 }
 pub enum Source {
     File(PathBuf),
+    ProjectFile(crate::file_actions::Target),
     Clipboard(Image),
 }
 pub struct ReferenceOffer {
@@ -481,6 +482,63 @@ fn read_file(path: &Path, max: usize) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= max, "附件读取时超过限制");
     Ok(bytes)
 }
+fn prepare_path(
+    path: PathBuf,
+    target: Option<&crate::file_actions::Target>,
+    batch: &mut PreparedBatch,
+    message: &str,
+    limit: usize,
+) -> Result<()> {
+    let read = |max| {
+        if let Some(target) = target {
+            target.read_bounded(max)
+        } else {
+            read_file(&path, max)
+        }
+    };
+    let label = safe_label(&path)?;
+    let format = format_for_path(&path);
+    let metadata = if let Some(target) = target {
+        target.metadata()?
+    } else {
+        path.metadata().context("无法读取附件信息")?
+    };
+    ensure!(
+        metadata.is_file(),
+        "附件必须是普通文件；文件夹请使用 @ 引用"
+    );
+    let size = metadata.len();
+    if format.is_none() && size > limit as u64 {
+        batch.references.push(ReferenceOffer {
+            path,
+            label,
+            bytes: size,
+        });
+        return Ok(());
+    }
+    if let Some(format) = format {
+        let bytes = read(MAX_SOURCE_BYTES)?;
+        prepare_image(label, "文件", bytes, format, batch, message, limit)?;
+    } else {
+        let bytes = read(limit)?;
+        let item = Attachment::text(label.clone(), "文件", bytes)?;
+        let mut proposed = batch.files.clone();
+        if push(&mut proposed, item, limit).is_err()
+            || frame_usage(message, &proposed, "followUp") > limit
+        {
+            batch.references.push(ReferenceOffer {
+                path,
+                label,
+                bytes: size,
+            });
+        } else {
+            batch.files = proposed;
+        }
+    }
+
+    Ok(())
+}
+
 /// Runs only on the single Studio attachment import job. References are merely
 /// suggestions; the chat layer validates project containment again before use.
 pub fn prepare_batch(
@@ -494,43 +552,14 @@ pub fn prepare_batch(
     for source in sources {
         let result = (|| -> Result<()> {
             match source {
-                Source::File(path) => {
-                    let label = safe_label(&path)?;
-                    let format = format_for_path(&path);
-                    let metadata = path.metadata().context("无法读取附件信息")?;
-                    ensure!(
-                        metadata.is_file(),
-                        "附件必须是普通文件；文件夹请使用 @ 引用"
-                    );
-                    let size = metadata.len();
-                    if format.is_none() && size > limit as u64 {
-                        batch.references.push(ReferenceOffer {
-                            path,
-                            label,
-                            bytes: size,
-                        });
-                        return Ok(());
-                    }
-                    if let Some(format) = format {
-                        let bytes = read_file(&path, MAX_SOURCE_BYTES)?;
-                        prepare_image(label, "文件", bytes, format, &mut batch, message, limit)?;
-                    } else {
-                        let bytes = read_file(&path, limit)?;
-                        let item = Attachment::text(label.clone(), "文件", bytes)?;
-                        let mut proposed = batch.files.clone();
-                        if push(&mut proposed, item, limit).is_err()
-                            || frame_usage(message, &proposed, "followUp") > limit
-                        {
-                            batch.references.push(ReferenceOffer {
-                                path,
-                                label,
-                                bytes: size,
-                            });
-                        } else {
-                            batch.files = proposed;
-                        }
-                    }
-                }
+                Source::File(path) => prepare_path(path, None, &mut batch, message, limit)?,
+                Source::ProjectFile(target) => prepare_path(
+                    target.path().to_owned(),
+                    Some(&target),
+                    &mut batch,
+                    message,
+                    limit,
+                )?,
                 Source::Clipboard(image) => {
                     let format = image.format;
                     let ext = match format {
@@ -562,6 +591,57 @@ pub fn prepare_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_tree_attachment_uses_checked_same_file_handle() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let rel = Path::new("draft.txt");
+        std::fs::write(root.join(rel), "selected disk text").unwrap();
+        let target = crate::file_actions::Target::capture(&root, rel, false).unwrap();
+        let batch = prepare_batch(
+            vec![Source::ProjectFile(target.clone())],
+            vec![],
+            "draft",
+            MAX_INBOUND_FRAME,
+        );
+        assert!(batch.errors.is_empty());
+        assert_eq!(batch.files.len(), 1);
+        assert_eq!(
+            batch.files[0].text_preview().as_deref(),
+            Some("selected disk text")
+        );
+        std::fs::rename(root.join(rel), root.join("old.txt")).unwrap();
+        std::fs::write(root.join(rel), "replacement must not attach").unwrap();
+        let batch = prepare_batch(
+            vec![Source::ProjectFile(target)],
+            vec![],
+            "draft",
+            MAX_INBOUND_FRAME,
+        );
+        assert_eq!(batch.files.len(), 0);
+        assert!(!batch.errors.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn project_tree_attachment_refuses_replaced_symlink_outside_project() {
+        use std::os::unix::fs::symlink;
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let rel = Path::new("file.txt");
+        std::fs::write(root.join(rel), "selected").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "fixture outside project").unwrap();
+        let target = crate::file_actions::Target::capture(&root, rel, false).unwrap();
+        std::fs::remove_file(root.join(rel)).unwrap();
+        symlink(outside.path().join("secret.txt"), root.join(rel)).unwrap();
+        let batch = prepare_batch(
+            vec![Source::ProjectFile(target)],
+            vec![],
+            "draft",
+            MAX_INBOUND_FRAME,
+        );
+        assert!(batch.files.is_empty() && !batch.errors.is_empty());
+    }
     fn noise_png() -> Vec<u8> {
         // Deterministic synthetic RGB image; no external data.
         let mut state = 0x12345678u32;

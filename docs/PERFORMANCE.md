@@ -89,3 +89,7 @@ print(f"{cpu_one_core:.2f}% one-core; {rss:.1f} MiB RSS")
 ### 最终整合 0.1.2 追加复测
 
 使用第四版最终源码 b5d3f0dc 对应 Linux release（包含 ordinary-folder 快照与全部第四轮集成功能），新的 100003 条合成历史，实际窗口有 1971 个颜色，点击静态区域自然失焦后连续 8 秒：进程 CPU 1.75%（单个逻辑核为 100%），当时 RSS 181.1 MiB。仍是 Linux 软件 Vulkan 的一次可复现实测，不是 Windows 或硬件 GPU 性能保证。
+
+### 0.1.4 输入焦点追加定位
+
+[输入焦点 CPU 与实际呈现频率复验](FOCUS-PERFORMANCE.md)：同一 100003 条合成历史和 16 字节文件的真实软件 Vulkan GUI A/B。明确聚焦时的整表面呈现约 2Hz，无输入焦点/窗口失活时实测无持续上传；保留原光标、IME 与输入行为。未将软件 GPU 数据当作 Windows 硬件性能保证。

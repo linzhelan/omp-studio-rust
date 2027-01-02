@@ -7,7 +7,7 @@
 1. Windows 用户检查系统的 Windows 凭据管理器是否可用。其他平台检查对应钥匙串。
 2. 打开「设置 → Runtime → 凭据安全」，查看本地加密偏好。此操作仅读取本地配置及相关环境变量是否覆盖，不启动 OMP、不会读取 API Key 或主密钥。
 3. 如需开启 OMP 加密偏好，可在界面选择「开启加密偏好」并明确确认，仅保存官方 `auth.encrypt: true`；这不是实际加密的证明。
-4. 使用「登录账号 / OAuth」完成官方登录。Studio 提供原生账号目录和指定凭据退出功能；账号选择、轮换、凭据写入及 OAuth 由 OMP 自身负责。
+4. 从「设置 → 模型与服务商 → 登录内置服务商 / 管理账号」进入 Runtime / 账号；明确点读取登录服务商，再选对应服务商的「登录此服务商」或「添加 / 重新登录」。也可直接在 Runtime 页面选择提供商并开启官方登录。确认后只在独立系统终端中完成授权，不在 Studio 内置终端或会话中填写秘密。完成后主动刷新服务商及账号列表。账号选择、轮换、凭据写入及 OAuth 是 OMP 的职责。
 5. 自定义服务商配置只接受用户已经设置的环境变量**名称**。不得将真实密钥填入该输入框。使用工具的 OMP 会话启动的外部命令可能继承用户的环境变量，故只在信任运行时、全局配置、项目及其工具的环境下使用此方法。不要把这种环境变量方案理解为进程隔离。
 
 ## 为什么暂不提供 GUI 密钥保存
@@ -33,3 +33,15 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 ## 其他桥接为什么尚不采用
 
 官方 [auth broker / gateway 文档](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/auth-broker-gateway.md) 明确说明普通 broker 客户端的快照能获得存储 API Key 和 OAuth access token，而且 broker 本身打开 OMP 的本地凭据 SQLite store。其 gateway 可把提供商 token 留在网关一侧，但需运营者管理独立 broker、安全传输与访问令牌；不是一个无需独立信任边界的安全 GUI 录入模式。另一个看似可行的自有 keyring + `!command` 读取器会将真实密钥输出到 stdout。OMP 执行工具的同用户进程也可能调用该读取器；不能把该方法声称为只有模型进程能取得密钥。Studio 仍未实现可验证 fail-closed 的图形化密钥采集。
+
+## 第七轮独立原生登录入口与多账号
+
+原生 v19.9.2 的 `get_login_providers` 返回登录提供商 ID、可用及 **是否存在认证来源**；后者可能是环境变量或其他来源，不能当作已存储 OAuth 账号或连接测试成功。`get_logout_accounts {providerId}` 为原生账号清单，每个凭据有独立整数 ID、存储提供商（可能与登录 alias 不同）、类型及账户标签。Studio 显示这些安全格式标识并在指定退出前重新核对实际存储来源、账号、类型和 ID；API Key 标签不显示原生原始值。登录同一账号可能替换该账号凭据，而不是必定添加另一个。
+
+官方 [login.ts](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/packages/coding-agent/src/commands/login.ts) 支持 `omp login [provider]`。Studio 从用户明确查询的官方提供商清单选择可用的、精确的 provider ID，确认前后再次解析并校验 Runtime 绝对路径与项目身份，然后传固定参数，不构造可执行 shell 字符串。已有通用「选择提供商」入口也保留。独立进程从空临时工作目录启动而非当前项目；仍使用用户已配置的 OMP 全局配置、凭据代理、扩展及其自身安全机制。明确提示官方进程可能打开授权浏览器、访问提供商、解析配置中的凭据命令，且官方存储仍可能回退到明文。
+
+- Windows 使用系统 `CreateProcessW` + `CREATE_NEW_CONSOLE`，独立可见 Console，绝对 exe 作为 applicationName、精确参数为独立进程命令行、`bInheritHandles=FALSE` 且不传入标准输入输出句柄。Studio 不连接该 Console 的 stdin/stdout/stderr，不读取或显示其中的登录 URL、设备验证码、OAuth 重定向、凭据或输出。原因不仅是 RPC secret input 不支持：官方 [oauth-terminal.ts](https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/packages/coding-agent/src/cli/oauth-terminal.ts) 也可能通过普通 readline 提示回显输入，因此不再以 Studio 内置 PTY 启动官方登录。
+- Linux 仅尝试系统已安装且绝对路径的已知 GNOME Terminal / Konsole / xterm，参数单独传递，无 shell、无 stdout 捕获；启动器结束不代表账号登录完成。若未安装这些终端，或 macOS/其他平台暂未验证自动外部终端打开方式，可明确复制不含密钥的官方登录命令并在个人系统终端手动粘贴，不能粘贴到 Studio 对话。未实现 GUI 输入密钥或 OAuth 回调。
+- 登录窗口进程退出（包括退出码 0）不是已登录、加密成功或远端撤销的证明。Studio 不自动刷新、重试、授权或终止原生登录窗口。取消等待并不取消外部认证；请在独立窗口中按 Ctrl+C/取消授权/关闭，在设置中确认窗口结束，然后主动刷新提供商及实际存储账号。退出失败、超时或手动复制命令同样要求核对。已有 Studio 会话可能需要重新连接。
+
+**验证：** 校验官方 v19.9.2 二进制并在隔离、外部代理关闭的 profile 执行帮助命令：`login --help` 确认 positional provider，`auth --help` 只有 export/import/key，没有安全 secret 模式或可证明的 auth-status 查询。Linux 独立 Rust harness 四项 synthetic 测试通过（确认绑定路径/项目、argv 安全、已知终端 scope/退出观测、停止等待不伪装取消）；Windows GNU Rust 目标 `cargo check --all-targets` 通过真实 Win32 实现及测试代码。在完整 Windows CI 中新增普通测试，构建不涉及 OMP 或外部网络的小型 Console fixture，要求其 stdin/stdout/stderr 均通过 GetConsoleMode、记录精确 argv/cwd 并以 7 退出，验证独立窗口不继承 Studio 输出。此处不声称真实 Windows 窗口测试已通过，待 CI；不做真实 OAuth、不读取任何真实凭据或系统 vault。完整 GPUI 点击集成仍待回归。

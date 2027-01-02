@@ -552,6 +552,22 @@ impl Store {
         fs::create_dir_all(dir)?;
         atomic(&dir.join("studio.json"), &serde_json::to_vec(self)?)
     }
+    /// A dedicated update-handoff save: standard atomic fsync + rename, then
+    /// read the just-published JSON back and compare it byte-for-byte. This
+    /// proves the actual current serialized state reached the profile path;
+    /// it does not claim to survive a hardware failure or later external edits.
+    pub fn save_verified_handoff(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("studio.json");
+        let expected = serde_json::to_vec(self)?;
+        atomic(&path, &expected)?;
+        let written = fs::read(&path).context("更新交接：无法重新读取保存的工作台数据")?;
+        ensure!(
+            written == expected,
+            "更新交接：重新读取的数据与本次保存内容不一致"
+        );
+        Ok(())
+    }
     pub fn visit(&mut self, p: PathBuf) {
         self.projects.retain(|old| *old != p);
         self.last_project = Some(p.clone());
@@ -828,6 +844,27 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guarded_handoff_save_verifies_current_serialized_draft_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        let i = store.create(&dir.path().join("synthetic-project"));
+        store.sessions[i].draft = "unfinished user draft".into();
+        store.save_verified_handoff(dir.path()).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("studio.json")).unwrap(),
+            serde_json::to_vec(&store).unwrap()
+        );
+        store.sessions[i].draft = "new draft".into();
+        store.save_verified_handoff(dir.path()).unwrap();
+        let saved: Store =
+            serde_json::from_slice(&fs::read(dir.path().join("studio.json")).unwrap()).unwrap();
+        assert_eq!(saved.sessions[i].draft, "new draft");
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        assert!(store.save_verified_handoff(&blocked).is_err());
+        assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
+    }
     #[test]
     fn usage_distinguishes_legacy_and_native_models() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();

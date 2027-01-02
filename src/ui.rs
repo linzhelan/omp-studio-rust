@@ -1451,6 +1451,85 @@ impl Studio {
             )
     }
 }
+impl Studio {
+    fn background_notice_panel(&self, cx: &C) -> Div {
+        use crate::background_notices::Kind;
+        let mut list = scroll_list("background-notice-list")
+            .max_h(px(220.))
+            .gap_1();
+        for (n, notice) in self.background_notices.rows().iter().enumerate() {
+            let index = notice.index;
+            let id = notice.id.clone();
+            let color = match notice.kind {
+                Kind::Completed => GREEN,
+                Kind::NeedsInput => 0xf59e0b,
+                Kind::Interrupted => RED,
+            };
+            list = list.child(
+                row()
+                    .p_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(notice.kind.title()).text_color(rgb(color)))
+                            .child(hint(&notice.title).truncate()),
+                    )
+                    .child(
+                        click(
+                            cx,
+                            format!("background-notice-open-{n}"),
+                            move |s, w, cx| {
+                                ensure!(
+                                    s.store
+                                        .sessions
+                                        .get(index)
+                                        .is_some_and(|session| !session.deleted
+                                            && !session.archived
+                                            && session.id == id),
+                                    "会话已改变"
+                                );
+                                s.select(index, w, cx)?;
+                                s.background_notices.open = false;
+                                Ok(())
+                            },
+                        )
+                        .gap_1()
+                        .p_2()
+                        .text_color(rgb(BLUE))
+                        .child(text("查看"))
+                        .child(icon(I::ArrowRight)),
+                    ),
+            );
+        }
+        card()
+            .mx_4()
+            .mt_2()
+            .p_3()
+            .gap_2()
+            .child(
+                row()
+                    .child(title("后台会话提醒"))
+                    .child(spacer())
+                    .child(btn(cx, "清除已结束", I::Close, |s, _, _| {
+                        s.background_notices.clear_finished();
+                        Ok(())
+                    }))
+                    .child(btn(cx, "收起", I::ChevronUp, |s, _, _| {
+                        s.background_notices.open = false;
+                        Ok(())
+                    })),
+            )
+            .child(hint(
+                "仅显示应用内实际会话状态，不显示提示词、工具参数或系统通知。",
+            ))
+            .child(list)
+    }
+}
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut C) -> impl IntoElement {
         self.sync_runtime_setting_field(w, cx);
@@ -1491,6 +1570,24 @@ impl Render for Studio {
             .child(div().h_4().w(px(1.)).bg(rgb(LINE)))
             .child(title(label).when(compact_header, |d| d.text_size(px(14.))))
             .child(spacer())
+            .when(!self.background_notices.rows().is_empty(), |d| {
+                d.child(
+                    click(cx, "background-notices", |s, _, _| {
+                        s.background_notices.open = !s.background_notices.open;
+                        Ok(())
+                    })
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(TINT))
+                    .rounded(px(8.))
+                    .text_color(rgb(BLUE))
+                    .child(icon(I::Bell))
+                    .child(
+                        hint(format!("{}", self.background_notices.rows().len()))
+                            .text_color(rgb(BLUE)),
+                    ),
+                )
+            })
             .when(self.has_new_update(), |d| {
                 d.child(
                     click(cx, "studio-update-notice", |s, w, cx| {
@@ -1634,6 +1731,10 @@ impl Render for Studio {
                     .flex_1()
                     .min_w_0()
                     .child(header)
+                    .when(
+                        self.background_notices.open && !self.background_notices.rows().is_empty(),
+                        |d| d.child(self.background_notice_panel(cx)),
+                    )
                     .when(!self.status.is_empty(), |d| {
                         d.child(
                             click(cx, "dismiss", |s, _, _| {

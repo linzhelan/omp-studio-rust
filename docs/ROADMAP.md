@@ -98,3 +98,6 @@ cargo build --release --locked
 - [ ] 第六轮：Windows 实机；图片/复杂 prelude 的安全原生草稿恢复。
 
 第六轮新增真实 Windows ConPTY（中文输入输出、颜色、选区、尺寸及重启）验收、无 Git 普通目录快照实际 GUI、原生问题修改分支与大图附件实际 GUI/localhost 模型验证；独立版本 Runtime 已通过实际 Linux 官方二进制安装诊断，Windows 真实 fixture 门禁已加入；安全凭据仍处于实验，必须解决完整运行生命周期以后才开放 GUI 真密钥。
+
+- [x] 第七轮：官方登录按提供商 ID 明确确认，独立系统终端避免 Studio PTY 秘密回显，精确 Runtime 绑定、多账号状态与存储 alias、手动刷新；Linux synthetic 测试和 Windows FFI cross-target check 通过。
+- [ ] 第七轮：真实 Windows 独立 Console synthetic test 的 CI 验收、GPUI 点击回归；官方无明文回退凭据接口/安全 GUI 密钥提示及真实账号 OAuth 仍需授权验证。
