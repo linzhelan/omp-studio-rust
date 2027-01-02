@@ -89,3 +89,17 @@ MCP 页面将“当前会话能力”“原生配置”和“独立连接测试�
 实际验收： [Windows](https://github.com/linzhelan/omp-studio-rust/actions/runs/53323496309) 265 项测试、[Linux](https://github.com/linzhelan/omp-studio-rust/actions/runs/53323496392) 279 项测试通过，各有 31 项默认忽略的环境相关测试；实际隔离 stock 兼容、可选 Runtime 原生状态/审核/断开 Rust 适配器与正常临时目录清理均通过。Linux 14/14 官方 Runtime fixtures 通过。Windows 真实 MSI 安装/卸载及从 0.1.13 升级保留本地资料通过。未用真实账户或外部 MCP 服务；本次新增界面并未单独完成 Windows 人工点击验收。最终 Windows hosted 性能测试首个可见窗口 91.6 ms（非首帧），工作集约 52.4 MiB；非前台阶段未获得有效焦点控制，结果不完整。
 
 [发行发布验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53325400902) 核对上述精确 CI 产物、两个可选 Runtime 的 manifest、二进制摘要、许可及原生测试证明后发布。公开下载五个文件后重新计算完整 SHA-256，全部与清单及发行日志相符。
+
+## 0.1.15 发行与验收（2027-01-03）
+
+已发布 [Windows 预览版 0.1.15](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-22f3f697)，对应精确源码 `22f3f697b6f4aa052ca3db585adb8f383d192435`。普通安装器默认仍使用官方 OMP；改进后的独立可选开发版标识为 studio.2。
+
+- [Windows MSI](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-22f3f697/OMP-Studio-Windows-x64.msi) / [便携版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-22f3f697/OMP-Studio-Windows-x64.zip)
+- [Windows 可选 Runtime](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-22f3f697/OMP-Studio-Optional-Runtime-Windows-x64.zip) / [Linux 可选 Runtime](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-22f3f697/OMP-Studio-Optional-Runtime-Linux-x64.zip)
+- [SHA-256 校验清单](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-22f3f697/SHA256SUMS.txt)
+
+正常结束现有会话后，将独立 Runtime 解压到另一个文件夹；Windows 选择其中的 `omp-studio-runtime-19.9.2-studio.2-win32-x64.exe`，Linux 对独立二进制赋予执行权限。在设置的 oh-my-pi Runtime 页面填写完整路径，保存并检查，连接一个普通会话后刷新 MCP 能力。支持原生管理器仍掌握的未连接配置经用户确认后连接、独占 stdio 的确认重启/断开；不支持共享、挂载、远程 HTTP/SSE、认证/环境覆盖或已被原生管理器遗忘的配置快捷控制。默认官方运行时无扩展时保留原来的能力与整会话正常重开。细节见 [Runtime 扩展](../runtime-extension/README.md)。
+
+[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53334816375) 275 项和 [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53334816369) 289 项默认测试通过，0 失败，各 31 项默认忽略；另行执行实际原生 fixture。两平台可选 Runtime 单服务连接、重启、断开、Rust 适配器、临时目录清理均通过，官方 Runtime 兼容降级通过。Linux 实际原生历史鼠标操作见 [时光回溯](TIME-TRAVEL-HISTORY.md)，14/14 官方隔离 fixtures 通过；Windows MSI 安装卸载及 0.1.14 升级保留资料通过。没有真实模型、账户或外部服务参与测试，未单独执行 Windows 的新历史界面鼠标测试。
+
+[发布验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53338169762) 的第二次尝试成功（第一次 GitHub API 网络超时，未进行发布）。发布前核对两平台精确成功测试、产物、完整归档哈希、原生 manifest 和真实测试证明。公开五个文件均完整下载并再次核对 SHA-256（与发布日志和校验清单一致）。
