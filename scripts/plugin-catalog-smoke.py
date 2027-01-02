@@ -23,6 +23,7 @@ def main():
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--output", type=Path, help="new path to save generated fixture JSON")
     parser.add_argument("--sha256", help="verify runtime against supplied SHA-256")
+    parser.add_argument("--adapter-test-bin", type=Path, help="optional compiled Rust native plugin mutation test binary")
     args = parser.parse_args()
     runtime = args.runtime.resolve(strict=True)
     if args.sha256:
@@ -69,11 +70,13 @@ def main():
         (plugins / "package.json").write_text(json.dumps({"dependencies": {}}), encoding="utf-8")
         lockfile = plugins / "omp-plugins.lock.json"
         lockfile.write_text(json.dumps({
-            "plugins": {"fixture-linked-plugin": {"version": "1.2.3", "enabled": True, "enabledFeatures": None}},
+            "plugins": {"fixture-linked-plugin": {"version": "1.2.3", "enabled": True, "enabledFeatures": None},
+                        "fixture-market-package": {"version": "1.0.0", "enabled": True, "enabledFeatures": None}},
             "settings": {"fixture-linked-plugin": {"syntheticSecret": "PRIVATE_RUNTIME_SENTINEL"}},
         }), encoding="utf-8")
         for d in (user_package, project_package):
             (d / "plugin.json").write_text(json.dumps({"name": "synthetic-plugin"}), encoding="utf-8")
+            (d / "package.json").write_text(json.dumps({"name": "fixture-market-package", "version": "1.0.0"}), encoding="utf-8")
 
         def entry(path, version, scope, enabled):
             return {"scope": scope, "installPath": str(path), "version": version, "installedAt": "2025-01-01T00:00:00Z",
@@ -85,7 +88,9 @@ def main():
                                                  (project_registry, project_package, "2.0.0", "project")):
             path.write_text(json.dumps({"version": 2, "plugins": {
                 "fixture-plugin@synthetic-catalog": [entry(directory, version, scope, True)]}}), encoding="utf-8")
-        tracked = (lockfile, user_registry, project_registry, npm / "package.json", npm / "entry.ts")
+        project_lock = project_plugins / "omp-plugins.lock.json"
+        project_lock.write_text(json.dumps({"plugins": {"fixture-market-package": {"version": "2.0.0", "enabled": True, "enabledFeatures": None}}, "settings": {"fixture-market-package": {"secret": "PRIVATE_PROJECT_SENTINEL"}}}), encoding="utf-8")
+        tracked = (lockfile, user_registry, project_registry, project_lock, npm / "package.json", npm / "entry.ts")
         before = {f: digest(f) for f in tracked}
         raw = omp("plugin", "list", "--json")
         native = json.loads(raw)
@@ -105,6 +110,51 @@ def main():
         if args.output:
             with args.output.open("x", encoding="utf-8") as out:
                 out.write(raw)
+        # Verify native CLI semantics, including the corresponding scoped lock.
+        # Restore exact fixture bytes between independent test cases.
+        original = {f: f.read_bytes() for f in tracked}
+        def restore():
+            for f, data in original.items():
+                f.write_bytes(data)
+
+        def enabled_in(p):
+            return json.loads(p.read_text(encoding="utf-8"))["plugins"]["fixture-plugin@synthetic-catalog"][0]["enabled"]
+
+        def package_enabled(p):
+            return json.loads(p.read_text(encoding="utf-8"))["plugins"]["fixture-market-package"]["enabled"]
+
+        omp("plugin", "disable", "fixture-plugin@synthetic-catalog", "--scope=project", "--json")
+        assert not enabled_in(project_registry) and not package_enabled(project_lock)
+        assert user_registry.read_bytes() == original[user_registry] and lockfile.read_bytes() == original[lockfile]
+        omp("plugin", "enable", "fixture-plugin@synthetic-catalog", "--scope=project", "--json")
+        assert enabled_in(project_registry) and package_enabled(project_lock)
+        restore()
+        omp("plugin", "disable", "fixture-plugin@synthetic-catalog", "--scope=user", "--json")
+        assert not enabled_in(user_registry) and not package_enabled(lockfile)
+        assert project_registry.read_bytes() == original[project_registry] and project_lock.read_bytes() == original[project_lock]
+        omp("plugin", "enable", "fixture-plugin@synthetic-catalog", "--scope=user", "--json")
+        assert enabled_in(user_registry) and package_enabled(lockfile)
+        restore()
+        project_registry.write_text(json.dumps({"version": 2, "plugins": {}}), encoding="utf-8")
+        rejected = subprocess.run([str(runtime), "plugin", "disable", "fixture-plugin@synthetic-catalog", "--scope=project"], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        assert rejected.returncode != 0
+        assert user_registry.read_bytes() == original[user_registry] and lockfile.read_bytes() == original[lockfile]
+        restore()
+        # Crucial negative evidence: npm's scope flag does not protect a project.
+        omp("plugin", "disable", "fixture-linked-plugin", "--scope=project")
+        assert json.loads(lockfile.read_text(encoding="utf-8"))["plugins"]["fixture-linked-plugin"]["enabled"] is False
+        restore()
+        assert not sentinel.exists()
+        print("PASS native scoped registry and runtime lock changes; missing scope refused; npm --scope=project demonstrably changes global lock.")
+        if args.adapter_test_bin:
+            test_bin = args.adapter_test_bin.resolve(strict=True)
+            env.update({"OMP_STUDIO_TEST_PLUGIN_RUNTIME": str(runtime),
+                        "OMP_STUDIO_TEST_PLUGIN_PROJECT": str(project),
+                        "OMP_STUDIO_TEST_PLUGIN_AGENT": str(agent)})
+            subprocess.run([str(test_bin), "actual_native_scoped_mutation", "--ignored", "--nocapture"], cwd=project, env=env, check=True, timeout=180)
+            assert not sentinel.exists()
+            restore()
+
         # A disabled project-market copy does not shadow the enabled user
         # copy, and project overrides affect the reported global package state.
         changed = json.loads(project_registry.read_text(encoding="utf-8"))

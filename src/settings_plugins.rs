@@ -6,6 +6,9 @@ use std::{collections::HashSet, path::Path, time::Duration};
 
 use super::{agent_dir, command_output};
 use crate::rpc;
+#[path = "settings_plugin_mutation.rs"]
+mod mutation;
+use mutation::PluginToggle;
 
 const VERIFIED_VERSION: &str = "omp/19.9.2";
 const MAX_ROWS: usize = 2000;
@@ -63,6 +66,7 @@ pub struct PluginRow {
     pub record_count: usize,
     pub feature_count: Option<usize>,
     pub shadowed_by_project: bool,
+    pub toggle: Option<PluginToggle>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +187,7 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
             record_count: 1,
             feature_count: count,
             shadowed_by_project: false,
+            toggle: None,
         });
     }
     for p in raw.marketplace {
@@ -228,6 +233,7 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
             record_count: p.entries.len(),
             feature_count: None,
             shadowed_by_project: p.shadowed_by.is_some(),
+            toggle: None,
         });
     }
     rows.sort_by(|a, b| {
@@ -244,6 +250,7 @@ fn parse_report(input: &str) -> Result<Vec<PluginRow>> {
     });
     Ok(rows)
 }
+#[cfg(test)]
 fn query_with(mut run: impl FnMut(&[&str]) -> Result<String>) -> Result<Vec<PluginRow>> {
     let version = run(&["--version"])?;
     ensure!(
@@ -266,19 +273,64 @@ pub fn installed_plugins(
         "OMP 配置目录已变化，请刷新后重新确认"
     );
     let binary = rpc::resolve_binary(runtime)?;
-    let report = query_with(|args| {
+    let run = |args: &[&str]| {
         let mut cmd = rpc::command(&binary);
         cmd.args(args);
         if project.is_dir() {
             cmd.current_dir(project);
         }
         command_output(cmd, Duration::from_secs(20))
-    })?;
+            .map_err(|_| anyhow::anyhow!("OMP 插件命令未成功完成；详细诊断请使用官方管理"))
+    };
+    let raw = run(&["--version"])?;
+    ensure!(
+        raw.trim() == VERIFIED_VERSION,
+        "当前 OMP 版本未验证结构化插件协议；请使用官方终端插件列表"
+    );
+    let raw = run(&["plugin", "list", "--json"])?;
+    let mut rows = parse_report(&raw)?;
+    let value =
+        serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("OMP 插件列表格式不受支持"))?;
+    // Nonstandard/inherited layouts remain readable; no mutation button unless
+    // we positively match the native registry entries and all bounded guards.
+    if super::local_config::plugin_location_guard(project, expected_agent).is_ok() {
+        let _ = mutation::attach_guards(&value, &mut rows, project, expected_agent);
+    }
     ensure!(
         agent_dir(project)? == expected_agent,
         "OMP 配置目录在查询期间改变，结果已丢弃"
     );
-    Ok(report)
+    Ok(rows)
+}
+
+/// Re-query exact scope/config immediately prior to the native command, then
+/// verify a freshly queried result. No shell, plugin import, or install.
+pub fn toggle_installed_plugin(
+    runtime: &str,
+    project: &Path,
+    agent: &Path,
+    expected: &PluginRow,
+    enabled: bool,
+) -> Result<Vec<PluginRow>> {
+    let current = installed_plugins(runtime, project, agent)?;
+    mutation::validate(&current, expected, enabled)?;
+    let binary = rpc::resolve_binary(runtime)?;
+    let action = if enabled { "enable" } else { "disable" };
+    let scope = match expected.scope {
+        PluginScope::User => "--scope=user",
+        PluginScope::Project => "--scope=project",
+    };
+    let mut cmd = rpc::command(&binary);
+    cmd.current_dir(project)
+        .args(["plugin", action, &expected.id, scope, "--json"]);
+    // Output contains arbitrary runtime strings. Discard it rather than trusting
+    // exit code alone or showing raw diagnostics.
+    let _ = command_output(cmd, Duration::from_secs(20))
+        .map_err(|_| anyhow::anyhow!("插件命令未核验完成，可能部分改变配置；请重新读取核对"))?;
+    let rows = installed_plugins(runtime, project, agent)
+        .map_err(|_| anyhow::anyhow!("插件命令已结束，但后续查询失败；请重新读取核对"))?;
+    mutation::verify(expected, &rows, enabled)?;
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -360,6 +412,101 @@ mod tests {
             .is_err()
         );
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    #[ignore = "requires isolated official-runtime synthetic registry from scripts/plugin-catalog-smoke.py"]
+    fn actual_native_scoped_mutation() {
+        use std::{fs, path::PathBuf};
+        let runtime = std::env::var("OMP_STUDIO_TEST_PLUGIN_RUNTIME").unwrap();
+        let project = PathBuf::from(std::env::var_os("OMP_STUDIO_TEST_PLUGIN_PROJECT").unwrap());
+        let agent = PathBuf::from(std::env::var_os("OMP_STUDIO_TEST_PLUGIN_AGENT").unwrap());
+        let home = PathBuf::from(
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap(),
+        );
+        let global_registry = home.join(".omp/plugins/installed_plugins.json");
+        let global_lock = home.join(".omp/plugins/omp-plugins.lock.json");
+        let project_registry = project.join(".omp/plugins/installed_plugins.json");
+        let project_lock = project.join(".omp/plugins/omp-plugins.lock.json");
+        let read = |p: &Path| fs::read(p).unwrap();
+        let global_before = (read(&global_registry), read(&global_lock));
+        let local_before = (read(&project_registry), read(&project_lock));
+        let target = |rows: &[PluginRow], scope| {
+            rows.iter()
+                .find(|r| r.id == "fixture-plugin@synthetic-catalog" && r.scope == scope)
+                .expect("fixture native marketplace row")
+                .clone()
+        };
+        let rows = installed_plugins(&runtime, &project, &agent).unwrap();
+        let project_row = target(&rows, PluginScope::Project);
+        assert!(
+            project_row.toggle.is_some(),
+            "direct project registry must be safely mutable"
+        );
+        assert!(target(&rows, PluginScope::User).toggle.is_some());
+        let package = rows.iter().find(|r| r.kind == PluginKind::Package).unwrap();
+        assert!(package.toggle.is_none());
+        assert!(toggle_installed_plugin(&runtime, &project, &agent, package, false).is_err());
+        let rows =
+            toggle_installed_plugin(&runtime, &project, &agent, &project_row, false).unwrap();
+        assert_eq!(
+            target(&rows, PluginScope::Project).state,
+            PluginState::Disabled
+        );
+        assert_eq!((read(&global_registry), read(&global_lock)), global_before);
+        assert!(toggle_installed_plugin(&runtime, &project, &agent, &project_row, true).is_err());
+        let project_disabled = target(&rows, PluginScope::Project);
+        let rows =
+            toggle_installed_plugin(&runtime, &project, &agent, &project_disabled, true).unwrap();
+        assert_eq!(
+            target(&rows, PluginScope::Project).state,
+            PluginState::Enabled
+        );
+        assert_eq!((read(&global_registry), read(&global_lock)), global_before);
+
+        let local_checkpoint = (read(&project_registry), read(&project_lock));
+        let user = target(&rows, PluginScope::User);
+        let rows = toggle_installed_plugin(&runtime, &project, &agent, &user, false).unwrap();
+        assert_eq!(
+            target(&rows, PluginScope::User).state,
+            PluginState::Disabled
+        );
+        assert_eq!(
+            (read(&project_registry), read(&project_lock)),
+            local_checkpoint
+        );
+        let user_disabled = target(&rows, PluginScope::User);
+        let rows =
+            toggle_installed_plugin(&runtime, &project, &agent, &user_disabled, true).unwrap();
+        assert_eq!(target(&rows, PluginScope::User).state, PluginState::Enabled);
+        assert_eq!(
+            (read(&project_registry), read(&project_lock)),
+            local_checkpoint
+        );
+
+        // Fingerprint includes raw config bytes even if safe display rows have
+        // identical values. A concurrent external edit must fail closed.
+        let selected = target(&rows, PluginScope::Project);
+        let mut modified = read(&project_lock);
+        modified.push(b'\n');
+        fs::write(&project_lock, &modified).unwrap();
+        assert!(toggle_installed_plugin(&runtime, &project, &agent, &selected, false).is_err());
+        assert_eq!(
+            (read(&project_registry), read(&project_lock)),
+            (local_checkpoint.0.clone(), modified)
+        );
+        // A pre-existing fixed native registry temp file must never be touched.
+        let tmp = project_registry.with_file_name("installed_plugins.json.tmp");
+        fs::write(&tmp, b"fixture external operation").unwrap();
+        let rows = installed_plugins(&runtime, &project, &agent).unwrap();
+        assert!(target(&rows, PluginScope::Project).toggle.is_none());
+        assert_eq!(read(&tmp), b"fixture external operation");
+        fs::remove_file(tmp).unwrap();
+        // Restore only the synthetic fixture to simplify script proof.
+        fs::write(&global_registry, global_before.0).unwrap();
+        fs::write(&global_lock, global_before.1).unwrap();
+        fs::write(&project_registry, local_before.0).unwrap();
+        fs::write(&project_lock, local_before.1).unwrap();
     }
 
     #[test]

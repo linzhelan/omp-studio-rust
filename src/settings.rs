@@ -200,6 +200,7 @@ pub struct Panel {
     skill_restore_pending: Option<SkillRow>,
     skill_update_ready: Option<native::PreparedSkillUpdate>,
     plugin_confirm: Option<(PathBuf, String, PathBuf)>,
+    plugin_toggle_pending: Option<(PluginRow, bool)>,
     plugin_report: Option<PluginReport>,
     plugin_filter: Option<PluginScope>,
     plugin_status: String,
@@ -483,6 +484,7 @@ impl Studio {
         }
         self.settings_panel.catalog_confirm = false;
         self.settings_panel.plugin_confirm = None;
+        self.settings_panel.plugin_toggle_pending = None;
         self.settings_panel.confirm_model = None;
         self.settings_panel.probe_pending = None;
         self.settings_panel.probe_result = None;
@@ -856,6 +858,7 @@ impl Studio {
         panel.skill_update_pending = None;
         panel.skill_restore_pending = None;
         panel.plugin_confirm = None;
+        panel.plugin_toggle_pending = None;
         self.discard_skill_stage();
     }
     fn change_settings_scope(&mut self, scope: Scope, cx: &C) -> Result<()> {
@@ -3508,6 +3511,7 @@ impl Studio {
         let r = runtime.clone();
         let a = agent.clone();
         self.settings_panel.plugin_confirm = None;
+        self.settings_panel.plugin_toggle_pending = None;
         self.settings_panel.plugin_report = None;
         self.settings_panel.plugin_status = "正在运行明确请求的本地插件列表命令…".into();
         self.settings_panel.busy = true;
@@ -3556,6 +3560,110 @@ impl Studio {
         Ok(())
     }
 
+    fn request_plugin_toggle(&mut self, row: PluginRow, enabled: bool) -> Result<()> {
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待其他配置操作完成"
+        );
+        let report = self
+            .settings_panel
+            .plugin_report
+            .as_ref()
+            .context("请先明确读取插件列表")?;
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新本地配置")?;
+        ensure!(
+            report.project == self.project
+                && report.runtime == self.store.runtime
+                && inv.project == report.project
+                && inv.runtime == report.runtime
+                && inv.agent == report.agent,
+            "项目、Runtime 或配置目录已改变，请重新读取"
+        );
+        ensure!(
+            row.kind == PluginKind::Marketplace
+                && row.toggle.is_some()
+                && report.rows.contains(&row),
+            "此插件注册来源未核验，不能直接启停"
+        );
+        self.settings_panel.plugin_confirm = None;
+        self.settings_panel.plugin_toggle_pending = Some((row, enabled));
+        Ok(())
+    }
+
+    fn confirm_plugin_toggle(&mut self) -> Result<()> {
+        let (row, enabled) = self
+            .settings_panel
+            .plugin_toggle_pending
+            .clone()
+            .context("请先选择明确的插件和范围")?;
+        self.request_plugin_toggle(row.clone(), enabled)?;
+        ensure!(!self.project_io_busy(&self.project), "请等待项目后台操作");
+        let report = self
+            .settings_panel
+            .plugin_report
+            .as_ref()
+            .context("请重新读取插件列表")?;
+        let p = report.project.clone();
+        let r = report.runtime.clone();
+        let a = report.agent.clone();
+        let (project, runtime, agent) = (p.clone(), r.clone(), a.clone());
+        self.settings_panel.plugin_toggle_pending = None;
+        self.settings_panel.plugin_report = None;
+        self.settings_panel.plugin_status =
+            "正在重验原配置并执行确认的原生插件注册状态修改…".into();
+        self.settings_panel.busy = true;
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    native::toggle_installed_plugin(&runtime, &project, &agent, &row, enabled)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("插件修改操作异常终止；请重新读取核对")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.settings_panel.busy = false;
+                if s.project != p
+                    || s.store.runtime != r
+                    || !s
+                        .settings_panel
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|i| i.agent == a)
+                {
+                    s.settings_panel.plugin_report = None;
+                    s.settings_panel.plugin_status.clear();
+                    s.settings_panel.attempted = false;
+                    s.info("插件操作已结束；原项目配置可能已改变，请在原项目重新读取核对");
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.settings_panel.plugin_status.clear();
+                        s.settings_panel.plugin_report = Some(PluginReport {
+                            project: p,
+                            runtime: r,
+                            agent: a,
+                            at: data::now(),
+                            rows,
+                        });
+                        s.info("指定范围插件注册状态已核验；原有会话不自动重启或加载插件");
+                    }
+                    Err(error) => {
+                        s.settings_panel.plugin_status = format!("{error:#}");
+                        s.report(Err(error));
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
     fn plugin_settings_card(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let report = state.plugin_report.as_ref().filter(|report| {
@@ -3577,6 +3685,7 @@ impl Studio {
                     ensure!(!s.settings_panel.busy, "请等待其他配置操作完成");
                     let inv = s.settings_panel.inventory.as_ref().context("请先刷新本地 OMP 配置")?;
                     ensure!(inv.project == s.project && inv.runtime == s.store.runtime, "项目或 Runtime 已改变，请刷新");
+                    s.settings_panel.plugin_toggle_pending = None;
                     s.settings_panel.plugin_confirm = Some((inv.project.clone(), inv.runtime.clone(), inv.agent.clone()));
                     Ok(())
                 }))
@@ -3592,6 +3701,19 @@ impl Studio {
                 .child(settings_row()
                     .child(action(cx, "plugin-query-cancel", "取消", |s, _, _| { s.settings_panel.plugin_confirm = None; Ok(()) }))
                     .child(action(cx, "plugin-query-confirm", "确认读取本地列表", |s, _, _| s.query_installed_plugin_report()))));
+        }
+        if let Some((target, enabled)) = state.plugin_toggle_pending.as_ref()
+            && report.is_some_and(|report| report.rows.contains(target))
+        {
+            let word = if *enabled { "启用" } else { "关闭" };
+            card = card.child(col().p_3().gap_2().border_1().border_color(rgb(0xe1c68e)).rounded_md()
+                .child(text(format!("确认{word} {} · {}？", target.scope.label(), target.id)))
+                .child(hint(format!("仅修改此范围、此完整标识的 {} 条市场注册及对应运行包启用状态。{} 不安装、卸载、下载、运行插件或重启会话；启用后的新会话可能加载扩展，请确认信任插件。请先结束其他 OMP 配置编辑；若配置已变化将拒绝执行。", target.record_count,
+                    if target.scope == PluginScope::Project { "不应改变全局注册状态；关闭项目副本后，已启用的同名全局副本可能恢复优先。" }
+                    else { "这是全局配置操作，可能影响其他项目的新会话；项目副本优先规则仍有效。" })))
+                .child(settings_row()
+                    .child(action(cx, "plugin-toggle-cancel", "取消", |s, _, _| {s.settings_panel.plugin_toggle_pending = None; Ok(())}))
+                    .child(action(cx, "plugin-toggle-confirm", format!("确认{word}指定范围"), |s, _, _| s.confirm_plugin_toggle()))));
         }
         if !state.plugin_status.is_empty() {
             card = card.child(note(
@@ -3614,6 +3736,7 @@ impl Studio {
                             state.plugin_filter.is_none(),
                             |s, _, _| {
                                 s.settings_panel.plugin_filter = None;
+                                s.settings_panel.plugin_toggle_pending = None;
                                 Ok(())
                             },
                         ))
@@ -3623,6 +3746,7 @@ impl Studio {
                             state.plugin_filter == Some(PluginScope::User),
                             |s, _, _| {
                                 s.settings_panel.plugin_filter = Some(PluginScope::User);
+                                s.settings_panel.plugin_toggle_pending = None;
                                 Ok(())
                             },
                         ))
@@ -3632,6 +3756,7 @@ impl Studio {
                             state.plugin_filter == Some(PluginScope::Project),
                             |s, _, _| {
                                 s.settings_panel.plugin_filter = Some(PluginScope::Project);
+                                s.settings_panel.plugin_toggle_pending = None;
                                 Ok(())
                             },
                         )),
@@ -3680,18 +3805,47 @@ impl Studio {
                         hint("OMP 报告当前项目安装优先；全局记录被覆盖").text_color(rgb(DIM)),
                     );
                 }
-                card = card.child(
-                    settings_row()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .child(item)
-                        .child(
-                            text(row.state.label())
-                                .text_color(rgb(color))
-                                .text_size(px(12.)),
-                        ),
-                );
+                if row.kind == PluginKind::Package {
+                    item = item.child(hint("包 / 链接的 CLI --scope=project 仍会改全局，不提供项目启停；请使用官方插件管理并核对作用范围。"));
+                } else if row.toggle.is_none() {
+                    item = item.child(hint(
+                        "无法精确核验直接注册文件或安装来源；请使用官方插件管理。",
+                    ));
+                }
+                let mut rendered = settings_row()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(item)
+                    .child(
+                        text(row.state.label())
+                            .text_color(rgb(color))
+                            .text_size(px(12.)),
+                    );
+                if row.kind == PluginKind::Marketplace && row.toggle.is_some() && !state.busy {
+                    for enabled in [true, false] {
+                        let wanted = if enabled {
+                            PluginState::Enabled
+                        } else {
+                            PluginState::Disabled
+                        };
+                        if row.state == wanted {
+                            continue;
+                        }
+                        let chosen = (*row).clone();
+                        rendered = rendered.child(action(
+                            cx,
+                            format!("plugin-toggle-{}-{}-{enabled}", row.scope.label(), row.id),
+                            if enabled {
+                                "启用注册"
+                            } else {
+                                "关闭注册"
+                            },
+                            move |s, _, _| s.request_plugin_toggle(chosen.clone(), enabled),
+                        ));
+                    }
+                }
+                card = card.child(rendered);
             }
             if matching.is_empty() {
                 card = card.child(hint(
@@ -3706,7 +3860,7 @@ impl Studio {
         } else if state.plugin_status.is_empty() {
             card = card.child(hint("尚未查询。普通设置刷新不会运行 OMP 插件命令。"));
         }
-        card.child(hint("启停、卸载或升级请使用官方 OMP 管理入口，并核对作用域。现有会话不会因本列表而重启或加载插件。"))
+        card.child(hint("只有已核验的直接市场注册可逐条确认启停。其他布局、包 / 链接、卸载或升级请使用官方 OMP 管理入口并核对范围。现有会话不会因此自动重启或加载插件。"))
     }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
@@ -4138,6 +4292,7 @@ impl Studio {
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.settings_panel.section = section;
                 s.settings_panel.plugin_confirm = None;
+                s.settings_panel.plugin_toggle_pending = None;
                 if !s.error {
                     s.status.clear();
                 }
