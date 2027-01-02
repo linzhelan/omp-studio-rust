@@ -168,4 +168,7 @@ cargo build --release --locked
 - [x] 独立严格文件路径候选：Windows/Linux 真实候选测试通过；仍未发布、未启用或替换已审核的 Phase 14 运行时。
 - [ ] 精确单处文件编辑、新的明确工具审批、集成与发行验收；后续安全快照恢复。
 
-- [x] 独立对话窗口项目文件/文件夹 `@` 补全、异步搜索及过期结果防护，[Windows/Linux 原生测试通过](POPOUT-REFERENCES.md)，下一版合并验收待完成。
+- [x] 独立对话窗口项目文件/文件夹 `@` 补全、异步搜索及过期结果防护，[Windows/Linux 原生测试通过](POPOUT-REFERENCES.md)，[已通过合并双平台验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53269445280)。
+
+- [x] 服务商图形编辑/删除明确审核、全配置版本保护和依赖/并发保护，[双平台完整与实际入口验收](PROVIDER-LIFECYCLE.md)。
+- [ ] 0.1.10 实际安装/卸载、从0.1.9升级和最终发布文件校验。

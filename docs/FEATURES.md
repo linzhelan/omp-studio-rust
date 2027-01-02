@@ -361,3 +361,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 合并候选 `b35c768e` [双平台五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625)：Windows 214 通过/22 忽略，Linux 225 通过/24 忽略，0 失败；Clippy 有警告。合并后 [真实 Windows 原生选择器会话重开](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 4+1 绑定/门禁与 1 项完整实测通过（167.65 秒）。源代码已合并候选，尚未发行 0.1.10。
 
 - 独立对话窗口 P0 输入增强：`@` 文件和文件夹搜索、键盘 Tab 补全、异步有界路径检索、过期 token/项目绑定防护，独立草稿和中文输入组合态保护，不自动发送。Windows 3 路径测试+原生 GPUI 1 项；Linux 4 路径测试+原生 GPUI 1 项通过，各自 `cargo check --all-targets --locked` 成功。真实测试、限制和操作：[POPOUT-REFERENCES.md](POPOUT-REFERENCES.md)，未进入 0.1.9 安装包。
+
+- P0 服务商生命周期：完整目标配置及全文件版本逐项审核、明确确认保存/删除、正在使用/未知模型/默认/定时任务/原生终端及账号依赖保护、异步本地写入互斥、保留不相关配置和凭据引用、历史与收藏。真实双平台合并候选 [53269445280](https://github.com/linzhelan/omp-studio-rust/actions/runs/53269445280) 全五项 Cargo 验收成功；Windows 217/0/23 忽略，Linux 228/0/25 忽略，Provider 及 Popout 各 1 项真实 GPUI handler 测试双平台通过。无真实模型或密钥，非跨程序事务锁。见 [PROVIDER-LIFECYCLE.md](PROVIDER-LIFECYCLE.md)。
