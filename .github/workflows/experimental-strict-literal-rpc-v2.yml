@@ -37,7 +37,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo 'a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'f16827b895001343f38f8b6fbd3b3afe88296766fc70dd3522163f0126cbbe01  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -113,7 +113,7 @@ jobs:
           git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C $upstream checkout --detach FETCH_HEAD
           if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
-          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne 'a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918') { throw 'Wrong patch' }
+          if ((Get-FileHash "$exp/strict-literal-rpc-v2.patch").Hash.ToLowerInvariant() -ne 'f16827b895001343f38f8b6fbd3b3afe88296766fc70dd3522163f0126cbbe01') { throw 'Wrong patch' }
           git -C $upstream apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C $upstream apply "$exp/strict-literal-rpc-v2.patch"
           if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }
@@ -158,6 +158,8 @@ jobs:
           $env:TEMP = "$inputs/tmp"; $env:TMP = "$inputs/tmp"; $env:PI_CODING_AGENT_DIR = "$inputs/agent"; $env:PI_NATIVES_DIR = "$inputs/natives"
           $env:NODE_ENV = 'test'; $env:BUN_ENV = 'test'; $env:CI = '1'
           Set-Location "$env:RUNNER_TEMP/omp-vault-source"
+          bun run --cwd packages/ai check:types
+          bun run --cwd packages/coding-agent check:types
           bun --no-env-file test packages/ai/test/studio-strict-path.test.ts packages/coding-agent/test/studio-strict-rpc.test.ts packages/coding-agent/test/studio-strict-runtime.test.ts packages/coding-agent/test/studio-strict-loopback.test.ts packages/ai/test/required-encrypted-bootstrap.test.ts packages/ai/test/required-encrypted-import.test.ts packages/coding-agent/test/auth-required-encrypted-import.test.ts packages/ai/test/auth-storage-sealed-credentials.test.ts packages/coding-agent/test/auth-transfer.test.ts
       - name: Clean only synthetic loopback fixtures after the Windows test host exits
         if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
@@ -232,7 +234,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo 'a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
+          echo 'f16827b895001343f38f8b6fbd3b3afe88296766fc70dd3522163f0126cbbe01  strict-literal-rpc-v2.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-literal-rpc-v2.patch"
           git -C "$upstream" apply "$exp/strict-literal-rpc-v2.patch"
           cd "$upstream"
@@ -258,6 +260,19 @@ jobs:
           cp "$upstream/linux-bundle-evidence.json" "$RUNNER_TEMP/omp-linux-bundle/"
           bash "$exp/verify-linux-negative.sh" "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64"
           cat "$upstream/linux-bundle-evidence.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run exact Linux source strict and official auth regressions (mock success)
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream="$RUNNER_TEMP/omp-linux-upstream"
+          isolated="$(mktemp -d "$RUNNER_TEMP/omp-phase15-source.XXXXXXXX")"
+          trap 'rm -rf -- "$isolated"' EXIT
+          mkdir -m 700 -p "$isolated"/{home,config,data,cache,tmp,agent,natives}
+          export HOME="$isolated/home" XDG_CONFIG_HOME="$isolated/config" XDG_DATA_HOME="$isolated/data" XDG_CACHE_HOME="$isolated/cache" TMPDIR="$isolated/tmp" PI_CODING_AGENT_DIR="$isolated/agent" PI_NATIVES_DIR="$isolated/natives" NODE_ENV=test BUN_ENV=test CI=1
+          cd "$upstream"
+          bun run --cwd packages/ai check:types
+          bun run --cwd packages/coding-agent check:types
+          bun --no-env-file test packages/ai/test/studio-strict-path.test.ts packages/coding-agent/test/studio-strict-rpc.test.ts packages/coding-agent/test/studio-strict-runtime.test.ts packages/coding-agent/test/studio-strict-loopback.test.ts packages/ai/test/required-encrypted-bootstrap.test.ts packages/ai/test/required-encrypted-import.test.ts packages/coding-agent/test/auth-required-encrypted-import.test.ts packages/ai/test/auth-storage-sealed-credentials.test.ts packages/coding-agent/test/auth-transfer.test.ts
       - name: Retain unsigned experimental Linux binary and fingerprint only
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

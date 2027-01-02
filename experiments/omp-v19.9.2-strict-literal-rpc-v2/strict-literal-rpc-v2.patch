@@ -828,10 +828,10 @@ index e48f4c7169495ecef52c4e44167ad316623e2768..fed01203d4ce18d598657d891a726020
  			"provider",
 diff --git a/packages/ai/src/auth/studio-strict-files.ts b/packages/ai/src/auth/studio-strict-files.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8b433932a53700999899b54c80fec3506ab03888
+index 0000000000000000000000000000000000000000..153d7537870cdebf03d2e31a11fd7f03283a6198
 --- /dev/null
 +++ b/packages/ai/src/auth/studio-strict-files.ts
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,129 @@
 +/** Narrow strict profile file helpers: no URL, database, archive, shell or
 + * document conversion. Ordinary read/write paths are untouched outside opt-in. */
 +import * as fs from "node:fs";
@@ -898,6 +898,14 @@ index 0000000000000000000000000000000000000000..8b433932a53700999899b54c80fec350
 +		if(strictPromptContainsStoredKey(text))refuseStrict();
 +		return {text,sha256:createHash("sha256").update(bytes).digest("hex")};
 +	}finally{fs.closeSync(fd);}
++}
++/** The upstream tool-result sanitizer deliberately strips CR and controls.
++ * Encode the approved UTF-8 text losslessly instead of bypassing that guard.
++ * JSON escapes C0; escape DEL/C1 too so this stays safe through all renderers.
++ * At most 6x the existing 1 MiB file bound, plus fixed envelope metadata. */
++export function strictReadEnvelope(result:{text:string;sha256:string}):string{
++	return JSON.stringify({format:"studio-strict-utf8-read-v1",encoding:"utf-8",sha256:result.sha256,text:result.text})
++		.replace(/[\x7f-\x9f]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
 +}
 +export async function strictReadFile(id:string,cwd:string,args:unknown,signal?:AbortSignal):Promise<{target:string;text:string;sha256:string}>{
 +	const approved=consumeStrictFileApproval(id,"read",args);await verifyStrictLive();signal?.throwIfAborted();
@@ -2897,16 +2905,24 @@ index 5506f6ba28ae48cc035f42fead18ff76c164b174..2420274776d7b8b63baa352333c2574d
  			this.#acceptTerminalEmptyStopForPrompt = false;
  			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
 diff --git a/packages/coding-agent/src/tools/read.ts b/packages/coding-agent/src/tools/read.ts
-index fd564ac2fc423b545400428be473c55e5176627c..75fece26425462a91ff23045f85fcab56168c14f 100644
+index fd564ac2fc423b545400428be473c55e5176627c..8c21f6ad1a820d79b36c2154d5054ad5e3a82670 100644
 --- a/packages/coding-agent/src/tools/read.ts
 +++ b/packages/coding-agent/src/tools/read.ts
 @@ -1,3 +1,5 @@
 +import { strictRequested } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { strictReadFile } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { strictReadFile, strictReadEnvelope } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
  import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
  import * as fs from "node:fs/promises";
  import * as path from "node:path";
-@@ -2539,7 +2541,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>,
+@@ -1667,6 +1669,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>,
+ 	readonly loadMode = "essential";
+ 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
+ 	get description(): string {
++		if(strictRequested())return "Read one project-relative UTF-8 text file only with explicit user approval. Only path is accepted. The result is JSON (format studio-strict-utf8-read-v1, encoding utf-8, sha256 of original bytes, text as a JSON string). Decode text without normalizing line endings or BOM; keep the SHA-256 for change review.";
+ 		const displayMode = resolveFileDisplayMode(this.session);
+ 		return prompt.render(readDescription, {
+ 			IS_HL_MODE: displayMode.hashLines,
+@@ -2539,7 +2542,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>,
  		signal?: AbortSignal,
  		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
  		toolContext?: AgentToolContext,
@@ -2915,7 +2931,7 @@ index fd564ac2fc423b545400428be473c55e5176627c..75fece26425462a91ff23045f85fcab5
 +		if (strictRequested()) {
 +			signal?.throwIfAborted();
 +			const result=await strictReadFile(toolCallId,this.session.cwd,params,signal);
-+			return {content:[{type:"text",text:result.text}],details:{kind:"file",resolvedPath:result.target,displayTarget:result.target,raw:true}};
++			return {content:[{type:"text",text:strictReadEnvelope(result)}],details:{kind:"file",resolvedPath:result.target,displayTarget:result.target,raw:true}};
 +		}
  		const effectivePath = translateReadRangeArguments(
  			params as Record<string, unknown>,
@@ -3210,10 +3226,10 @@ index 0000000000000000000000000000000000000000..6584fe9596de8e2dae997945080dd8b0
 +},30000);
 diff --git a/packages/coding-agent/test/studio-strict-rpc.test.ts b/packages/coding-agent/test/studio-strict-rpc.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f169abf7e51178b6c705f6f0ff76ef791a2737de
+index 0000000000000000000000000000000000000000..081ad00a6f08e4662fc156e9538b3557e2c30e9d
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-rpc.test.ts
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,407 @@
 +/** Actual native JSONL CLI stdio, loopback SSE and isolated synthetic profile.
 + * Windows uses one actual unique disposable Credential Manager entry; other
 + * test platforms use a synthetic reader. No global OS slot or account data.
@@ -3486,7 +3502,16 @@ index 0000000000000000000000000000000000000000..f169abf7e51178b6c705f6f0ff76ef79
 +		let reply="Strict file fixture completed.",tool:string|undefined,args:Frame|undefined;
 +		if(last?.role==="tool"){
 +			seen.push("result");
-+			if(prompt.includes("STRICT_READ")&&JSON.stringify(last.content).includes("Strict source fixture line."))reply="Approved read verified.";
++			const exactRead=()=>{
++				try{
++					let decoded=JSON.parse(last.content);
++					if(typeof decoded?.output==="string"&&Object.keys(decoded).length===1)decoded=JSON.parse(decoded.output);
++					const text="Strict source fixture line.";
++					return decoded?.format==="studio-strict-utf8-read-v1"&&decoded?.encoding==="utf-8"&&decoded.text===text&&
++						decoded.sha256===new Bun.CryptoHasher("sha256").update(text).digest("hex");
++				}catch{return false;}
++			};
++			if(prompt.includes("STRICT_READ")&&exactRead())reply="Approved read verified.";
 +			else if(prompt.includes("STRICT_WRITE")&&JSON.stringify(last.content).includes("Wrote"))reply="Approved write verified.";
 +		}else{
 +			const text=JSON.stringify(last?.content??"");
@@ -3614,10 +3639,10 @@ index 0000000000000000000000000000000000000000..f169abf7e51178b6c705f6f0ff76ef79
 +},180000);
 diff --git a/packages/coding-agent/test/studio-strict-runtime.test.ts b/packages/coding-agent/test/studio-strict-runtime.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef658bcd343d3c381c8ec440e6c35b56746dcc7c
+index 0000000000000000000000000000000000000000..dabe6f0630fe8cf0e6a527123a92797009ddda81
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-runtime.test.ts
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,351 @@
 +/** Opt-in strict lifecycle fixture only: no real credentials or OS vault. */
 +import { Database } from "bun:sqlite";
 +import { afterEach, beforeEach, expect, test, vi } from "bun:test";
@@ -3628,12 +3653,13 @@ index 0000000000000000000000000000000000000000..ef658bcd343d3c381c8ec440e6c35b56
 +import { bootstrapFreshEncryptedDatabase, importApiKeyRequireEncryption } from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
 +import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 +import { activateStrictProfile, assertStrictLaunchArgs, assertStrictStoredProvider, assertStrictProfileConfigSafe, strictModelMatches, strictStatusJson, strictRequestKey, strictRequestUrlAllowed, installStrictNetworkGuard, strictGuardedFetch, STRICT_ID_ENV, resetStrictProfileForTests } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
-+import { strictFileArgsAllowed, authorizeStrictFileCall, prepareStrictFileCall, strictReadFile, strictWriteFile, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
++import { strictFileArgsAllowed, authorizeStrictFileCall, prepareStrictFileCall, strictReadFile, strictReadEnvelope, strictWriteFile, clearStrictFileApprovals } from "@oh-my-pi/pi-ai/auth/studio-strict-files";
 +import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 +import { UserSecretStore } from "../src/secrets/store";
 +import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 +import type { Model,Api } from "@oh-my-pi/pi-ai/types";
 +import { AgentStorage } from "../src/session/agent-storage";
++import { sanitizeText } from "@oh-my-pi/pi-utils";
 +const cipher = new vault.CredentialCipher(Buffer.alloc(32,91));
 +const id = "a".repeat(64), fake = "strict-runtime-synthetic-api", named = "strict-runtime-synthetic-secret";
 +let root: string, agent: string, file: string;
@@ -3765,6 +3791,15 @@ index 0000000000000000000000000000000000000000..ef658bcd343d3c381c8ec440e6c35b56
 +		const rawBom=await strictReadFile("bom-read",project,bomRead);
 +		expect(rawBom.text).toBe(bom);
 +		expect(rawBom.sha256).toBe(new Bun.CryptoHasher("sha256").update(Buffer.from(bom)).digest("hex"));
++		const wire=strictReadEnvelope(rawBom);
++		expect(sanitizeText(wire)).toBe(wire);
++		expect(JSON.parse(wire)).toEqual({format:"studio-strict-utf8-read-v1",encoding:"utf-8",sha256:rawBom.sha256,text:bom});
++		const controlText="quote \" slash \\ \u001b \u007f \u009f \t \r\n";
++		const controlHash=new Bun.CryptoHasher("sha256").update(Buffer.from(controlText)).digest("hex");
++		const controlWire=strictReadEnvelope({text:controlText,sha256:controlHash});
++		expect(sanitizeText(controlWire)).toBe(controlWire);
++		expect(JSON.parse(controlWire).text).toBe(controlText);
++		expect(JSON.parse(controlWire).sha256).toBe(controlHash);
 +		const invalidStyle={path:"bom.txt",content:"line one\n"};
 +		expect(authorizeFixtureCall("bom-reject","write",invalidStyle)).toBe(true);
 +		await expect(strictWriteFile("bom-reject",project,invalidStyle)).rejects.toThrow("refused");

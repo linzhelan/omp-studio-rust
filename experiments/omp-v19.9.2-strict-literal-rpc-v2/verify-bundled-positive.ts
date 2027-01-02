@@ -20,7 +20,7 @@ check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact perm
 const h=createHash("sha256");
 for await(const chunk of Bun.file(exe).stream())h.update(chunk);
 check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
-check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===24,"Unexpected pinned artifact build evidence");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="f16827b895001343f38f8b6fbd3b3afe88296766fc70dd3522163f0126cbbe01"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===25,"Unexpected pinned artifact build evidence");
 const stock={service:"sh.omp.agent",name:"credential-key"};
 const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
 const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");
@@ -43,6 +43,20 @@ const safe=(s:string)=>secrets().reduce((out,k)=>out.split(k).join("[synthetic r
 const secretFree=(s:string)=>!secrets().some(k=>s.includes(k));
 let redirectTrapHits=0;
 let expectBomResult=false;
+function decodeStrictReadResult(raw:unknown):{text:string;sha256:string}|undefined{
+	try{
+		if(typeof raw!=="string")return;
+		let result=JSON.parse(raw);
+		// OpenAI compatibility transport may wrap a tool result in its documented output field.
+		if(result&&typeof result==="object"&&Object.keys(result).length===1&&typeof result.output==="string")result=JSON.parse(result.output);
+		if(result&&typeof result==="object"&&Object.keys(result).length===4&&result.format==="studio-strict-utf8-read-v1"&&
+			result.encoding==="utf-8"&&typeof result.text==="string"&&typeof result.sha256==="string"&&/^[0-9a-f]{64}$/.test(result.sha256))return {text:result.text,sha256:result.sha256};
+	}catch{/* fail exact verification */}
+}
+function exactStrictRead(raw:unknown,expected:string):boolean{
+	const decoded=decodeStrictReadResult(raw);
+	return decoded?.text===expected&&decoded.sha256===createHash("sha256").update(Buffer.from(expected,"utf8")).digest("hex");
+}
 const redirectTrap=Bun.serve({hostname:"127.0.0.1",port:0,fetch(){redirectTrapHits++;return new Response("unexpected cross-origin follow",{status:400});}});
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	const pathname=new URL(req.url).pathname;
@@ -74,15 +88,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 		reqs.push("result");
 		if(expectBomResult){
 			expectBomResult=false;
-			// Upstream OpenAI-compatible transport may wrap text in its JSON output envelope.
-			const direct=typeof last.content==="string"?last.content:"";
-			let wrapped:string|undefined;
-			try{const parsed=JSON.parse(direct);if(parsed&&typeof parsed==="object"&&Object.keys(parsed).length===1&&typeof parsed.output==="string")wrapped=parsed.output;}catch{/* plain tool result */}
-			const expected="\uFEFFphase15 source\r\n",observed=wrapped??direct;
-			console.log("Synthetic BOM transport metadata (booleans only): "+JSON.stringify({plain:observed===direct,wrapped:wrapped!==undefined,rawExact:observed===expected,hasFixtureText:observed.includes("phase15 source"),hasBOM:observed.includes("\uFEFF"),hasCRLF:observed.includes("\r\n"),hasLF:observed.includes("\n")}));
-			if(observed===expected)reply="Bundled raw BOM CRLF read verified.";
+			const expected="\uFEFFphase15 source\r\n",decoded=decodeStrictReadResult(last.content);
+			console.log("Synthetic BOM transport metadata (booleans only): "+JSON.stringify({escapedReadEnvelope:decoded!==undefined,rawExact:decoded?.text===expected,shaExact:decoded?.sha256===createHash("sha256").update(Buffer.from(expected,"utf8")).digest("hex")}));
+			if(exactStrictRead(last.content,expected))reply="Bundled raw BOM CRLF read verified.";
 		}
-		else if(JSON.stringify(last.content).includes("Bundled fixture source."))reply="Bundled approved read.";
+		else if(exactStrictRead(last.content,"Bundled fixture source."))reply="Bundled approved read.";
 		else if(JSON.stringify(last.content).includes("Wrote"))reply="Bundled approved write.";
 	}else{
 		const prompt=JSON.stringify(last?.content??"");
