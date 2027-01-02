@@ -105,6 +105,22 @@ def main():
         if args.output:
             with args.output.open("x", encoding="utf-8") as out:
                 out.write(raw)
+        # A disabled project-market copy does not shadow the enabled user
+        # copy, and project overrides affect the reported global package state.
+        changed = json.loads(project_registry.read_text(encoding="utf-8"))
+        changed["plugins"]["fixture-plugin@synthetic-catalog"][0]["enabled"] = False
+        project_registry.write_text(json.dumps(changed), encoding="utf-8")
+        (project / ".omp/plugin-overrides.json").write_text(
+            json.dumps({"disabled": ["fixture-linked-plugin"]}), encoding="utf-8"
+        )
+        updated = json.loads(omp("plugin", "list", "--json"))
+        scoped = {row["scope"]: row for row in updated["marketplace"]}
+        assert scoped["project"]["entries"][0]["enabled"] is False
+        assert "shadowedBy" not in scoped["user"]
+        assert updated["npm"][0]["enabled"] is False
+        assert not sentinel.exists()
+        assert digest(lockfile) == before[lockfile]  # global package state not modified
+        print("PASS project override and disabled marketplace copy use native state without changing global plugin lock.")
         print("PASS native OMP 19.9.2: package 1.2.3; project market 2.0.0 shadows global 1.0.0; listing didn't import extension or alter fixture registry files.")
         if args.output:
             print("Synthetic fixture JSON saved for the selective parser test.")
