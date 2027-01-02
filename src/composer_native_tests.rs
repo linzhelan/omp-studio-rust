@@ -42,6 +42,9 @@ fn native_studio_submit_marked_input_probe() {
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     let project = project.canonicalize().unwrap();
+    std::fs::write(project.join("native-ref-target.txt"), "not sent").unwrap();
+    std::fs::create_dir(project.join("native folder")).unwrap();
+    std::fs::write(project.join(".env"), "synthetic only").unwrap();
     let mut store = Store::default();
     store.restore_session_on_startup = true;
     store.runtime = root
@@ -156,6 +159,62 @@ fn native_studio_submit_marked_input_probe() {
                     field.update(cx,|input,cx|gpui::EntityInputHandler::replace_text_in_range(input,None,"独立草稿",w,cx));
                     Ok(())
                 })??;
+                // Actual independent composer Tab handler initiates bounded file
+                // discovery (no runtime), then a second Tab inserts the safe path.
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    field.update(cx,|input,cx|{
+                        input.focus(w,cx);
+                        input.set_value("",w,cx);
+                        gpui::EntityInputHandler::replace_text_in_range(input,Some(0..0),"查看 @native-ref-target",w,cx);
+                    });
+                    Ok(())
+                })??;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("tab").unwrap(),cx))?;
+                Timer::after(Duration::from_millis(900)).await;
+                first.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("tab").unwrap(),cx))?;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    ensure!(field.read(cx).value().as_ref()=="查看 @\"./native-ref-target.txt\" ","independent file reference wrong: {}",field.read(cx).value());
+                    let s=studio.read(cx);
+                    ensure!(s.store.sessions[i].draft=="主草稿"&&s.agents.is_empty()&&s.store.sessions[i].messages.is_empty(),"reference altered main draft or sent anything");
+                    field.update(cx,|input,cx|{
+                        input.set_value("",w,cx);
+                        gpui::EntityInputHandler::replace_text_in_range(input,Some(0..0),"查看 @native",w,cx);
+                    });
+                    Ok(())
+                })??;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("tab").unwrap(),cx))?;
+                Timer::after(Duration::from_millis(900)).await;
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    // A different token may not insert the old file result.
+                    field.update(cx,|input,cx|{
+                        input.set_value("",w,cx);
+                        gpui::EntityInputHandler::replace_text_in_range(input,Some(0..0),"查看 @\"native folder",w,cx);
+                    });
+                    Ok(())
+                })??;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("tab").unwrap(),cx))?;
+                Timer::after(Duration::from_millis(900)).await;
+                first.update(cx,|root,_,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    ensure!(field.read(cx).value().as_ref()=="查看 @\"native folder","stale search replaced a new token");
+                    Ok(())
+                })??;
+                first.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("tab").unwrap(),cx))?;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    ensure!(field.read(cx).value().as_ref()=="查看 @\"./native folder/\" ","independent folder reference wrong: {}",field.read(cx).value());
+                    ensure!(studio.read(cx).store.sessions[i].popout_draft=="查看 @\"./native folder/\" ","popout draft not updated");
+                    field.update(cx,|input,cx|input.set_value("独立草稿",w,cx));
+                    Ok(())
+                })??;
                 handle.update(cx,|_,w,_|w.activate_window())?;
                 Timer::after(Duration::from_millis(160)).await;
                 let main_was_active=handle.update(cx,|_,w,_|w.is_window_active())?;
@@ -189,7 +248,7 @@ fn native_studio_submit_marked_input_probe() {
                 Ok::<(),anyhow::Error>(())
             }.await;
             match result {
-                Ok(())=>{finished.store(true,Ordering::Release);println!("Actual Studio direct and keyboard marked-input rejection; duplicate window reuse, close/reopen and independent drafts passed");}
+                Ok(())=>{finished.store(true,Ordering::Release);println!("Actual Studio direct and keyboard marked-input rejection; file/folder Tab completion with stale query guard, duplicate window reuse, close/reopen and independent drafts passed");}
                 Err(e)=>eprintln!("{e:#}"),
             }
             let _=cx.update(|cx|cx.quit());
