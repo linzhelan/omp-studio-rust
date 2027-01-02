@@ -889,6 +889,8 @@ impl Studio {
         }
         self.set("prompt", "", w, cx);
         self.store.sessions[i].draft.clear();
+        self.composer_menu = None;
+        self.show_picker = false;
         self.save();
         Ok(())
     }
@@ -1143,6 +1145,7 @@ impl Studio {
     }
     pub fn reset_chat_panel(&mut self, w: &mut Window, cx: &mut C) {
         self.chat_panel = None;
+        self.composer_menu = None;
         self.reference_search.reset();
         for field in [
             "attached",
@@ -1155,6 +1158,7 @@ impl Studio {
     }
     fn toggle_chat_panel(&mut self, panel: ChatPanel, w: &mut Window, cx: &mut C) -> Result<()> {
         ensure!(self.session.is_some(), "请先选择会话");
+        self.composer_menu = None;
         let old = self.chat_panel;
         let same = old == Some(panel)
             || (panel == ChatPanel::Context && old == Some(ChatPanel::ConfirmClear));
@@ -1645,17 +1649,147 @@ impl Studio {
             s.reply(i, &id, json!({"cancelled":true}))
         }))
     }
+    pub(crate) fn toggle_composer_readonly(&mut self, i: usize) -> Result<()> {
+        self.composer_session_available(i)?;
+        ensure!(
+            !self.agents.get(&i).is_some_and(|a| a.state.busy
+                || !a.state.requests.is_empty()
+                || a.state.queued_count > 0),
+            "请先结束当前运行、队列和确认请求"
+        );
+        self.drop_agent(i);
+        self.store.sessions[i].readonly = !self.store.sessions[i].readonly;
+        self.dirty = true;
+        self.info("模式将在下次连接 OMP 时生效");
+        Ok(())
+    }
+    pub(crate) fn toggle_composer_approval(&mut self, i: usize) -> Result<()> {
+        self.composer_session_available(i)?;
+        ensure!(!self.store.sessions[i].readonly, "仅对话模式不启用工具审批");
+        ensure!(
+            !self.agents.get(&i).is_some_and(|a| a.state.busy
+                || !a.state.requests.is_empty()
+                || a.state.queued_count > 0),
+            "请先结束当前任务、队列和审批"
+        );
+        self.drop_agent(i);
+        self.store.sessions[i].follow_runtime_approval =
+            !self.store.sessions[i].follow_runtime_approval;
+        self.dirty = true;
+        self.info("工具审批策略将在下次连接 OMP 时生效");
+        Ok(())
+    }
+    fn composer_session_available(&self, i: usize) -> Result<()> {
+        ensure!(
+            self.save_enabled
+                && self
+                    .store
+                    .sessions
+                    .get(i)
+                    .is_some_and(|s| !s.deleted && !s.archived),
+            "会话已关闭或历史记录目前只读"
+        );
+        Ok(())
+    }
+    pub(crate) fn request_composer_models(&mut self, i: usize) -> Result<()> {
+        self.composer_session_available(i)?;
+        ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
+        self.agent(i)?.send(json!({"type":"get_available_models"}))
+    }
+    pub(crate) fn choose_composer_model(&mut self, i: usize, id: &str) -> Result<()> {
+        self.composer_session_available(i)?;
+        ensure!(
+            !self.settings_panel.provider_write_active(),
+            "请等待当前服务商配置写入完成"
+        );
+        let (provider, model) = id.split_once('/').context("模型名无效")?;
+        let agent = self
+            .agents
+            .get_mut(&i)
+            .context("模型目录已关闭，请重新连接")?;
+        ensure!(
+            agent.state.models.iter().any(|m| m == id),
+            "模型目录已改变，请重新选择"
+        );
+        agent.send(json!({"type":"set_model","provider":provider,"modelId":model}))
+    }
+    pub(crate) fn choose_composer_thinking(&mut self, i: usize, level: &str) -> Result<()> {
+        self.composer_session_available(i)?;
+        ensure!(
+            composer_chrome::levels(self.agents.get(&i).map(|a| &a.state))
+                .iter()
+                .any(|l| l == level),
+            "思考强度已改变，请重新选择"
+        );
+        if let Some(agent) = self.agents.get_mut(&i) {
+            agent.send(json!({"type":"set_thinking_level","level":level}))?;
+        } else {
+            self.store.sessions[i].thinking = level.to_owned();
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    fn toggle_composer_menu(&mut self, menu: composer_chrome::Menu) {
+        if menu == composer_chrome::Menu::Model {
+            self.show_picker = !self.show_picker;
+            self.composer_menu = None;
+            if self.show_picker {
+                self.chat_panel = None;
+                self.reference_search.reset();
+            }
+        } else {
+            self.show_picker = false;
+            self.composer_menu = if self.composer_menu == Some(menu) {
+                None
+            } else {
+                Some(menu)
+            };
+        }
+    }
     fn picker(&self, i: usize, cx: &C) -> Div {
-        let mut d = card()
-            .max_h(px(234.))
-            .child(row().child(self.input("model_search")).child(btn(
-                cx,
-                "获取模型",
-                I::Redo2,
-                move |s, _, _| s.agent(i)?.send(json!({"type":"get_available_models"})),
-            )));
+        use composer_chrome as chrome;
+        let live = self.agents.get(&i).map(|a| &a.state);
+        let mut d = chrome::menu_card()
+            .child(
+                row()
+                    .child(title("模型与思考强度").text_size(px(13.)))
+                    .child(spacer())
+                    .child(chrome::action(
+                        cx,
+                        chrome::option("models-close", "关闭", false, cx),
+                        |s, _, _| {
+                            s.show_picker = false;
+                            Ok(())
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .child(div().flex_1().min_w_0().child(self.input("model_search")))
+                    .child(chrome::action(
+                        cx,
+                        chrome::option(
+                            "models-refresh",
+                            if live.is_some() {
+                                "获取模型"
+                            } else {
+                                "连接并获取模型"
+                            },
+                            false,
+                            cx,
+                        ),
+                        move |s, _, _| s.request_composer_models(i),
+                    )),
+            );
         let q = self.val("model_search", cx).to_lowercase();
-        let mut choices = scroll_list("models").gap_1();
+        let mut choices = col()
+            .gap_1()
+            .max_h(px(122.))
+            .id("composer-models-scroll")
+            .overflow_y_scroll();
         if let Some(a) = self.agents.get(&i) {
             let mut models = a
                 .state
@@ -1664,62 +1798,151 @@ impl Studio {
                 .filter(|m| m.to_lowercase().contains(&q))
                 .collect::<Vec<_>>();
             models.sort_by_key(|m| !self.store.model_favorites.contains(*m));
+            if models.is_empty() {
+                choices = choices.child(hint("暂无匹配模型"));
+            }
             for id in models.into_iter().take(80) {
-                let m = id.to_owned();
-                choices = choices.child(
-                    click(cx, format!("model-{id}"), move |s, _, _| {
-                        ensure!(
-                            !s.settings_panel.provider_write_active(),
-                            "请等待当前服务商配置写入完成"
-                        );
-                        let (p, model) = m.split_once('/').context("模型名无效")?;
-                        s.agent(i)?
-                            .send(json!({"type":"set_model","provider":p,"modelId":model}))?;
+                let target = id.to_owned();
+                let label = if self.store.model_favorites.contains(id) {
+                    format!("★ {id}")
+                } else {
+                    id.to_owned()
+                };
+                let display = label.chars().take(52).collect::<String>();
+                choices = choices.child(chrome::action(
+                    cx,
+                    chrome::option(format!("model-{id}"), display, a.state.current == *id, cx)
+                        .tooltip(label)
+                        .w_full()
+                        .justify_start(),
+                    move |s, _, _| {
+                        s.choose_composer_model(i, &target)?;
                         s.show_picker = false;
                         Ok(())
-                    })
-                    .p_1()
-                    .child(if self.store.model_favorites.contains(id) {
-                        format!("★ {id}")
-                    } else {
-                        id.to_owned()
-                    }),
-                );
+                    },
+                ));
             }
+        } else {
+            choices = choices.child(hint("点击获取模型会连接 OMP；不会发送对话。"));
         }
         d = d.child(choices);
-        let mut levels = group().flex_wrap();
-        let live = self.agents.get(&i).map(|a| &a.state);
-        let supported = live
-            .map(|l| l.thinking_levels.clone())
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| {
-                ["off", "low", "medium", "high", "xhigh"]
-                    .map(str::to_owned)
-                    .into()
-            });
         let selected = live
             .map(|l| l.thinking_level.as_str())
             .filter(|x| !x.is_empty())
             .unwrap_or(&self.store.sessions[i].thinking);
-        for level in supported {
+        let mut levels = row().flex_wrap().gap_1().child(hint("思考强度"));
+        for level in chrome::levels(live) {
             let active = selected == level;
+            let label = chrome::thinking_name(&level);
             let target = level.clone();
-            levels = levels.child(
-                click(cx, format!("thinking-{level}"), move |s, _, _| {
-                    if let Some(a) = s.agents.get_mut(&i) {
-                        a.send(json!({"type":"set_thinking_level","level":target}))?;
-                    } else {
-                        s.store.sessions[i].thinking = target.clone();
-                    }
-                    Ok(())
-                })
-                .p_2()
-                .when(active, |v| v.bg(white()).text_color(rgb(BLUE)))
-                .child(level),
-            );
+            levels = levels.child(chrome::action(
+                cx,
+                chrome::option(format!("thinking-{level}"), label, active, cx),
+                move |s, _, _| s.choose_composer_thinking(i, &target),
+            ));
         }
-        d.child(row().child(hint("思考强度")).child(levels))
+        d.child(levels)
+    }
+    fn composer_permission_menu(&self, i: usize, cx: &C) -> Div {
+        use composer_chrome as chrome;
+        let session = &self.store.sessions[i];
+        let mut d = chrome::menu_card()
+            .child(title("会话权限").text_size(px(13.)))
+            .child(hint(chrome::permission_tip(
+                session.readonly,
+                session.follow_runtime_approval,
+            )))
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(chrome::action(
+                        cx,
+                        chrome::option(
+                            "composer-permission-mode",
+                            if session.readonly {
+                                "启用项目工具"
+                            } else {
+                                "切换仅对话"
+                            },
+                            false,
+                            cx,
+                        ),
+                        move |s, _, _| s.toggle_composer_readonly(i),
+                    ))
+                    .when(!session.readonly, |d| {
+                        d.child(chrome::action(
+                            cx,
+                            chrome::option(
+                                "composer-approval-mode",
+                                if session.follow_runtime_approval {
+                                    "切换每次询问"
+                                } else {
+                                    "切换遵循 OMP 审批"
+                                },
+                                false,
+                                cx,
+                            ),
+                            move |s, _, _| s.toggle_composer_approval(i),
+                        ))
+                    }),
+            );
+        d = d.child(hint(
+            "仅在信任项目时启用工具。切换模式将在下次连接生效；运行、排队或待审批时不能切换。",
+        ));
+        d
+    }
+    fn composer_more_menu(&self, i: usize, cx: &C) -> Div {
+        use composer_chrome as chrome;
+        let live = self.agents.get(&i).map(|a| &a.state);
+        let mut options = row()
+            .flex_wrap()
+            .gap_1()
+            .child(chrome::action(
+                cx,
+                chrome::option("composer-add-attachment", "添加附件", false, cx),
+                move |s, w, cx| {
+                    s.composer_menu = None;
+                    s.attach(i, w, cx);
+                    Ok(())
+                },
+            ))
+            .child(chrome::action(
+                cx,
+                chrome::option("composer-paste-image", "粘贴图片", false, cx),
+                move |s, _, cx| {
+                    let item = cx.read_from_clipboard().context("剪贴板为空")?;
+                    s.composer_menu = None;
+                    s.paste_attachment(i, item)
+                },
+            ));
+        for (id, label, panel) in [
+            (
+                "composer-reference",
+                "@ 文件 / 文件夹",
+                ChatPanel::References,
+            ),
+            ("composer-history", "输入历史", ChatPanel::Prompts),
+            ("composer-search", "查找对话", ChatPanel::Search),
+            ("composer-context", "上下文", ChatPanel::Context),
+        ] {
+            let active = self.chat_panel == Some(panel)
+                || (panel == ChatPanel::Context
+                    && self.chat_panel == Some(ChatPanel::ConfirmClear));
+            options = options.child(chrome::action(
+                cx,
+                chrome::option(id, label, active, cx),
+                move |s, w, cx| s.toggle_chat_panel(panel, w, cx),
+            ));
+        }
+        chrome::menu_card().child(title("添加与更多").text_size(px(13.))).child(options)
+            .child(hint("可拖入文本或图片、粘贴图片；压缩建议需确认，发送前不上传。Enter 发送 · Shift+Enter 换行 · @ 引用 · / 指令 · Tab 补全。"))
+            .child(hint(format!("入站单帧 ≤ {:.0} KiB（{}；RPC v2 仅输出可分块）· 图像：{}",
+                self.attachment_frame_limit(i) as f64/1024.,
+                if live.is_some_and(|l|l.ready){"运行时已就绪"}else{"启动前保守上限"},
+                match self.agents.get(&i).and_then(Agent::image_input_capability) {
+                    Some(true)=>"模型报告支持原生图片",Some(false)=>"模型仅文本；请切换模型",
+                    None=>"模型能力未确认，OMP 最终校验",
+                })))
     }
     fn reference_panel(&self, i: usize, cx: &C) -> Div {
         let search = &self.reference_search;
@@ -2144,27 +2367,13 @@ impl Studio {
                                 },
                                 I::Settings2,
                                 move |s, _, _| {
-                                    ensure!(s.save_enabled, "历史记录目前只读");
-                                    ensure!(
-                                        !s.agents.get(&i).is_some_and(|a| a.state.busy
-                                            || !a.state.requests.is_empty()
-                                            || a.state.queued_count > 0),
-                                        "请先结束当前运行、队列和确认请求"
-                                    );
-                                    s.drop_agent(i);
-                                    s.store.sessions[i].readonly = !s.store.sessions[i].readonly;
-                                    s.info("模式将在下次连接 OMP 时生效");
-                                    Ok(())
+                                    s.toggle_composer_readonly(i)
                                 },
                             )),
                     )
                     .when(!session.readonly, |d| d.child(row().child(hint("工具审批")).child(spacer()).child(
                         btn(cx, if session.follow_runtime_approval {"切换每次询问"} else {"当前：每次询问（切换遵循 OMP）"}, I::Check, move |s,_,_| {
-                            ensure!(s.save_enabled, "历史记录目前只读");
-                            ensure!(!s.agents.get(&i).is_some_and(|a| a.state.busy || !a.state.requests.is_empty() || a.state.queued_count > 0), "请先结束当前任务、队列和审批");
-                            s.drop_agent(i);
-                            s.store.sessions[i].follow_runtime_approval = !s.store.sessions[i].follow_runtime_approval;
-                            s.info("工具审批策略将在下次连接 OMP 时生效"); Ok(())
+                            s.toggle_composer_approval(i)
                         })
                     )))
                     .child(hint(
@@ -2658,40 +2867,6 @@ impl Studio {
             }
             _ => {}
         }
-        body = body.child(
-            group()
-                .flex_wrap()
-                .child(tab(
-                    cx,
-                    "@ 引用",
-                    self.chat_panel == Some(ChatPanel::References),
-                    |s, w, cx| s.toggle_chat_panel(ChatPanel::References, w, cx),
-                ))
-                .child(tab(
-                    cx,
-                    "输入历史",
-                    self.chat_panel == Some(ChatPanel::Prompts),
-                    |s, w, cx| s.toggle_chat_panel(ChatPanel::Prompts, w, cx),
-                ))
-                .child(tab(
-                    cx,
-                    "查找对话",
-                    self.chat_panel == Some(ChatPanel::Search),
-                    |s, w, cx| s.toggle_chat_panel(ChatPanel::Search, w, cx),
-                ))
-                .child(tab(
-                    cx,
-                    "上下文",
-                    matches!(
-                        self.chat_panel,
-                        Some(ChatPanel::Context | ChatPanel::ConfirmClear)
-                    ),
-                    |s, w, cx| s.toggle_chat_panel(ChatPanel::Context, w, cx),
-                )),
-        );
-        if self.show_picker {
-            body = body.child(self.picker(i, cx));
-        }
         if let Some(l) = live {
             if !l.steering_messages.is_empty() || !l.follow_up_messages.is_empty() {
                 body = body.child(self.queue_view(i, l, cx));
@@ -2716,9 +2891,14 @@ impl Studio {
                     })),
             );
         }
-        let mut composer = card()
-            .p_3()
-            .border_color(rgb(0xb9ccef))
+        if self.show_picker {
+            body = body.child(self.picker(i, cx));
+        } else if self.composer_menu == Some(composer_chrome::Menu::More) {
+            body = body.child(self.composer_more_menu(i, cx));
+        } else if self.composer_menu == Some(composer_chrome::Menu::Permission) {
+            body = body.child(self.composer_permission_menu(i, cx));
+        }
+        let mut composer = composer_chrome::shell()
             .id("composer-drop")
             .drag_over::<ExternalPaths>(|style, _, _, _| {
                 style.bg(rgb(0xe9f2ff)).border_color(rgb(0x4f7fc9))
@@ -2781,24 +2961,7 @@ impl Studio {
                         },
                     ))
                     .child(self.input("prompt").appearance(false)),
-            )
-            .child(hint(
-                "拖入文本或图片，也可粘贴图片 · 后台准备，主动确认后才添加压缩图，发送前不上传",
-            ))
-            .child(hint(format!(
-                "入站按 OMP 推荐单帧 ≤ {:.0} KiB（{}；RPC v2 仅输出可分块） · 图像：{}",
-                self.attachment_frame_limit(i) as f64 / 1024.,
-                if live.is_some_and(|l| l.ready) {
-                    "运行时已就绪"
-                } else {
-                    "启动前保守上限"
-                },
-                match self.agents.get(&i).and_then(Agent::image_input_capability) {
-                    Some(true) => "模型报告支持原生图片",
-                    Some(false) => "模型仅文本；请切换模型",
-                    None => "模型能力未确认，OMP 最终校验",
-                }
-            )));
+            );
         if self.attachment_import == Some(i) {
             composer = composer.child(hint(
                 "正在后台读取或压缩预览附件… 仍可编辑草稿，处理完成后再发送。",
@@ -2998,93 +3161,115 @@ impl Studio {
             }
             composer = composer.child(list);
         }
-        composer = composer.child(
-            row()
-                .child(
-                    click(cx, "attach", move |s, w, cx| {
-                        s.attach(i, w, cx);
-                        Ok(())
-                    })
-                    .p_2()
-                    .child(icon(I::Plus)),
-                )
-                .child(btn(cx, "粘贴图片", I::Plus, move |s, _, cx| {
-                    let item = cx.read_from_clipboard().context("剪贴板为空")?;
-                    s.paste_attachment(i, item)
-                }))
-                .child(
-                    click(cx, "models", |s, _, _| {
-                        s.show_picker = !s.show_picker;
-                        if s.show_picker {
-                            s.chat_panel = None;
-                            s.reference_search.reset();
-                        }
-                        Ok(())
-                    })
-                    .max_w(px(210.))
-                    .child(icon(I::Bot))
-                    .child(
-                        text(if model.is_empty() {
-                            "默认模型"
-                        } else {
-                            model
-                        })
-                        .truncate(),
-                    )
-                    .child(icon(I::ChevronDown)),
-                )
-                .child(spacer())
-                .when(busy, |d| {
-                    d.child(
-                        group()
-                            .child(tab(
-                                cx,
-                                "排队",
-                                !self.chat_mode.get(&i).copied().unwrap_or(false),
-                                move |s, _, _| {
-                                    s.chat_mode.insert(i, false);
-                                    Ok(())
-                                },
-                            ))
-                            .child(tab(
-                                cx,
-                                "转向",
-                                self.chat_mode.get(&i).copied().unwrap_or(false),
-                                move |s, _, _| {
-                                    s.chat_mode.insert(i, true);
-                                    Ok(())
-                                },
-                            )),
-                    )
-                })
-                .when(busy, |d| {
-                    d.child(
-                        btn(cx, "停止本轮", I::CircleX, move |s, _, _| {
-                            s.agents
-                                .get_mut(&i)
-                                .context("连接已关闭")?
-                                .send(json!({"type":"abort"}))
-                        })
-                        .text_color(rgb(RED)),
-                    )
-                })
-                .child(primary_btn(
+        use composer_chrome as chrome;
+        let thinking = live
+            .map(|l| l.thinking_level.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&session.thinking);
+        let steering = self.chat_mode.get(&i).copied().unwrap_or(false);
+        let delayed = !self.val("minutes", cx).trim().is_empty();
+        let can_send = self.save_enabled
+            && !session.archived
+            && (!self.val("prompt", cx).trim().is_empty()
+                || self.attachments.get(&i).is_some_and(|a| !a.is_empty()));
+        if delayed {
+            composer = composer.child(hint(format!(
+                "定时发送 · {} 分钟后",
+                self.val("minutes", cx).trim()
+            )));
+        }
+        let toolbar = chrome::toolbar()
+            .child(chrome::action(
+                cx,
+                chrome::plus(
+                    "composer-plus",
+                    "添加与更多",
+                    self.composer_menu == Some(chrome::Menu::More),
                     cx,
-                    if !self.val("minutes", cx).trim().is_empty() {
+                ),
+                |s, _, _| {
+                    s.toggle_composer_menu(chrome::Menu::More);
+                    Ok(())
+                },
+            ))
+            .child(chrome::action(
+                cx,
+                chrome::chip(
+                    "composer-permission",
+                    chrome::permission_label(session.readonly, session.follow_runtime_approval),
+                    chrome::permission_tip(session.readonly, session.follow_runtime_approval),
+                    self.composer_menu == Some(chrome::Menu::Permission),
+                    cx,
+                ),
+                |s, _, _| {
+                    s.toggle_composer_menu(chrome::Menu::Permission);
+                    Ok(())
+                },
+            ))
+            .child(spacer())
+            .child(chrome::action(
+                cx,
+                chrome::chip(
+                    "composer-model",
+                    chrome::model_label(model, thinking),
+                    chrome::model_tip(model, thinking),
+                    self.show_picker,
+                    cx,
+                ),
+                |s, _, _| {
+                    s.toggle_composer_menu(chrome::Menu::Model);
+                    Ok(())
+                },
+            ))
+            .when(busy, |d| {
+                d.child(chrome::action(
+                    cx,
+                    chrome::chip(
+                        "composer-queue",
+                        if steering { "转向" } else { "排队" },
+                        if steering {
+                            "当前转向；点击切换排队"
+                        } else {
+                            "当前排队；点击切换转向"
+                        },
+                        false,
+                        cx,
+                    ),
+                    move |s, _, _| {
+                        s.chat_mode.insert(i, !steering);
+                        Ok(())
+                    },
+                ))
+                .child(chrome::action(
+                    cx,
+                    chrome::stop("composer-stop", cx),
+                    move |s, _, _| {
+                        s.agents
+                            .get_mut(&i)
+                            .context("连接已关闭")?
+                            .send(json!({"type":"abort"}))
+                    },
+                ))
+            })
+            .child(chrome::action(
+                cx,
+                chrome::send(
+                    "composer-send",
+                    if delayed {
                         "定时发送"
-                    } else if busy && self.chat_mode.get(&i).copied().unwrap_or(false) {
+                    } else if busy && steering {
                         "转向发送"
                     } else if busy {
                         "排队发送"
                     } else {
-                        "发送"
+                        "发送 · Enter"
                     },
-                    I::ArrowUp,
-                    |s, w, cx| s.submit(w, cx),
-                )),
-        );
-        body.child(composer)
-            .child(hint("Enter 发送 · Shift+Enter 换行"))
+                    can_send,
+                    cx,
+                ),
+                |s, w, cx| s.submit(w, cx),
+            ));
+        body.child(composer.child(toolbar))
     }
     fn queue_view(&self, i: usize, l: &rpc::Live, cx: &C) -> Div {
         let mut list = col()
