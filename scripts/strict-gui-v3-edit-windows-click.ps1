@@ -331,13 +331,45 @@ try {
     Click-Control 'strict-check-installed' 'install_initial'
     Wait-Stage 'install_missing'
     Capture '02-v3-install-missing.png'
-    $installWindow=Find-Main
-    Click-Control 'strict-select-local' 'install_missing'
-    Choose-Exact-File $installWindow
-    Wait-Stage 'install_review'
-    Capture '03-v3-explicit-install-review.png'
-    Click-Control 'strict-install-confirm' 'install_review'
+    if ($DownloadFlow) {
+        Click-Control 'strict-download' 'install_missing'
+        Wait-Stage 'install_download_ready' 420
+        $studioPath=Join-Path $FixtureRoot 'studio'
+        if ((Test-Path -LiteralPath (Join-Path $studioPath 'strict-managed-v3')) -or
+            (Test-Path -LiteralPath (Join-Path $studioPath 'strict-managed-v2'))) {
+            throw 'Download created a managed scope before explicit install confirmation'
+        }
+        $receiptDirs=@(Get-ChildItem -LiteralPath $studioPath -Directory -Filter '.strict-download-*')
+        if ($receiptDirs.Count -ne 1 -or ($receiptDirs[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected one owned plain download staging directory'
+        }
+        $receiptPath=Join-Path $receiptDirs[0].FullName 'runtime.download'
+        $receipt=Get-Item -LiteralPath $receiptPath
+        if ($receipt.Length -ne 394761216 -or ($receipt.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $receiptPath).Hash.ToLowerInvariant() -ne '043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae') {
+            throw 'Independent native download receipt SHA/size mismatch'
+        }
+        $configControl=Read-Json (Join-Path $controlDir 'strict-configure-after-install.json')
+        if ($configControl -and $configControl.stage -eq 'install_download_ready') {
+            throw 'Configuration or launch control exposed before separate install'
+        }
+        Write-Host 'Native v3 download receipt hash verified before separate install'
+        Capture '03-v3-download-verified-not-installed.png'
+        Click-Control 'strict-download-install' 'install_download_ready'
+    } else {
+        # User-controlled local verified file path remains an alternative.
+        # A failed direct download never selects or installs it automatically.
+        $installWindow=Find-Main
+        Click-Control 'strict-select-local' 'install_missing'
+        Choose-Exact-File $installWindow
+        Wait-Stage 'install_review'
+        Capture '03-v3-explicit-install-review.png'
+        Click-Control 'strict-install-confirm' 'install_review'
+    }
     Wait-Stage 'install_verified' 120
+    if ($DownloadFlow -and (@(Get-ChildItem -LiteralPath (Join-Path $FixtureRoot 'studio') -Directory -Filter '.strict-download-*').Count -ne 0)) {
+        throw 'Owned download staging not cleaned after confirmed install'
+    }
     Capture '04-v3-install-verified.png'
     if (Test-Path -LiteralPath (Join-Path $FixtureRoot 'studio\strict-managed-v2')) {throw 'v3 fixture created v2 managed scope'}
     $oldInstallWindow=Find-Main

@@ -310,6 +310,10 @@ pub(crate) fn reviewed_runtime_release() -> Option<RuntimeRelease> {
 pub(crate) fn reviewed_runtime_release_for(mode: RuntimeMode) -> Option<RuntimeRelease> {
     install_pin_for(mode).ok().map(RuntimeRelease)
 }
+#[cfg(test)]
+pub(crate) fn exact_v3_release_for_unit_test() -> RuntimeRelease {
+    RuntimeRelease(V3_WINDOWS_PIN)
+}
 pub(crate) fn production_available() -> bool {
     production_available_for(RuntimeMode::ReadWrite)
 }
@@ -2316,6 +2320,35 @@ impl WindowsGuiFixture {
             return Err(Failure::Identity);
         }
         install_with_pin(&self.studio, &self.selected, self.pin)
+    }
+    /// The hosted v3 direct-download test may use only this verified public
+    /// pin and its own canonical disposable Studio root. App gates stay false.
+    pub(crate) fn authorize_direct_download(&self) -> Result<RuntimeRelease> {
+        if !disposable_hosted()
+            || !self.edit_flow
+            || production_available_for(RuntimeMode::ExactEditV3)
+            || reviewed_runtime_release_for(RuntimeMode::ExactEditV3).is_some()
+            || self.pin.mode != RuntimeMode::ExactEditV3
+            || self.pin.sha256 != V3_WINDOWS_PIN.sha256
+            || canonical_dir(&self.studio)? != self.studio
+            || !self.studio.starts_with(&self.root)
+        {
+            return Err(Failure::Disabled);
+        }
+        Ok(RuntimeRelease(self.pin))
+    }
+    pub(crate) fn install_downloaded(&self, path: &Path) -> Result<RuntimeInstallOutcome> {
+        self.authorize_direct_download()?;
+        let parent = path.parent().ok_or(Failure::Identity)?;
+        if parent.parent() != Some(self.studio.as_path())
+            || !parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".strict-download-"))
+            || path.file_name().and_then(|n| n.to_str()) != Some("runtime.download")
+            || canonical_dir(parent)? != parent
+            || path.canonicalize().map_err(|_| Failure::Identity)? != path
+        {
+            return Err(Failure::Identity);
+        }
+        install_with_pin(&self.studio, path, self.pin)
     }
     pub(crate) fn choose_profiles(&self) -> Result<ProfileChooser> {
         ProfileChooser::with_pin(&self.studio, self.pin)

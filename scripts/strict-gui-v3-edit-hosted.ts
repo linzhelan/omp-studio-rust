@@ -181,6 +181,7 @@ try{
     const [code,out,err]=await childOutput;
     check(out.length+err.length<1024*1024&&secretFree(out)&&secretFree(err),"Native GUI test output unsafe; withheld");
     console.log(out);if(err)console.error(err);
+    check(automationOut.includes("Native v3 download receipt hash verified before separate install"),"Direct download receipt/separate install assertion missing");
     check(automationCode===0&&automationOut.includes(sessionFlow?"ACTUAL WINDOWS GUI SESSION FLOW VERIFIED":"ACTUAL WINDOWS GUI CLICK FLOW VERIFIED")&&code===0&&out.includes("1 passed; 0 failed"),"Actual native Windows GUI test did not pass");
   }finally{clearTimeout(timer);if(automation.exitCode===null)automation.kill();if(child.exitCode===null)child.kill();}
   check(registered&&verified&&revoked&&!requests.includes("rejected")&&await Bun.secrets.get(stockSlot)===null,"Native dedicated vault creation/loss or stock-slot boundary failed");
@@ -197,7 +198,7 @@ try{
   scan();
   fs.writeFileSync(path.join(proof,"summary.json"),JSON.stringify({
     candidateWindowsSha256:expected.sha,
-    actualNativeGui:true,actualCandidateArtifactVerified:true,actualFixtureOnlyInstall:true,actualNativeExplicitInstaller:true,actualModeSpecificChooserReuse:true,actualStrictImport:true,
+    actualNativeGui:true,actualCandidateArtifactVerified:true,actualFixtureOnlyInstall:true,actualNativeExplicitInstaller:true,actualVerifiedPublicDirectDownload:true,actualIndependentReceiptHash:true,actualNoManagedScopeBeforeSeparateInstall:true,actualModeSpecificChooserReuse:true,actualStrictImport:true,
     actualDedicatedVaultCreation:true, stockSlotInitiallyAndFinallyEmpty:true,
     vaultLossRefused:true, noStockReplacement:true, modelRequests:requests.length,
     modelDirectoryRequests, blockedProxyRequests, syntheticCredentialScan:"no persisted fake/master",

@@ -1,0 +1,85 @@
+name: Disabled v3 direct download targeted preflight (no release)
+on:
+  push:
+    branches: [phase19-v3-direct-download-fixture]
+    paths: ["src/**", ".github/workflows/phase19-v3-download-targeted.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: phase19-targeted-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    if: github.ref == 'refs/heads/phase19-v3-direct-download-fixture'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            iproute2 util-linux
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Capture exact formatter result
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --all
+          git diff --no-ext-diff --binary -- src > phase19-format.patch
+          cargo +stable fmt --check
+      - name: Validate direct-download native click script syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors=$null; $tokens=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/strict-gui-v3-edit-windows-click.ps1),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { $errors | Format-List; exit 1 }
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Protected both-mode chooser and cross-mode refusal
+        run: cargo +stable test --locked strict_profile_chooser
+      - name: Strict download mode contract
+        run: cargo +stable test --locked strict_download
+      - name: Strict edit exact protocol mode gates
+        run: cargo +stable test --locked edit_mode_tests
+      - name: Strict onboarding route/gate tests
+        run: cargo +stable test --locked settings::strict_gui::tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase19-v3-download-format-${{ runner.os }}
+          path: |
+            phase18-format.patch
+            src/rpc/strict_wire.rs
+            src/rpc/strict_edit_contract.rs
+            src/rpc/strict_runtime.rs
+            src/rpc/strict_runtime_tests.rs
+            src/rpc/strict_profile_chooser.rs
+            src/rpc/strict_profile_chooser_tests.rs
+            src/settings_strict_gui.rs
+            src/settings_strict_install_ui.rs
+            src/strict_session_ui.rs
+            src/strict_download.rs
+          if-no-files-found: error
+          retention-days: 7

@@ -178,10 +178,9 @@ impl InstallDialog {
         strict::reviewed_runtime_release_for(self.release.mode())
     }
     fn can_download(&self) -> bool {
-        // V3 fixture must use the exact already downloaded test asset only.
-        // Actual production download remains mode-gated independently.
-        !(self.hosted_fixture() && self.release.mode() == RuntimeMode::ExactEditV3)
-            && self.same_release()
+        // Only the selected fixed pin is eligible. Hosted v3 gets a separate
+        // compile-time test authority at the explicit action, not at render.
+        self.same_release()
     }
     fn same_release(&self) -> bool {
         self.selected_release().is_some_and(|r| {
@@ -327,9 +326,15 @@ impl InstallDialog {
         };
         let studio = self.studio.clone();
         let release = self.release;
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task_cancel = cancel.clone();
         let task = cx.background_executor().spawn(async move {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture.filter(|f| f.edit_flow()) {
+                    return strict_download::download_v3_fixture(fixture, &task_cancel, &progress);
+                }
                 strict_download::download(&studio, release, &task_cancel, &progress)
             }))
             .ok()
@@ -420,11 +425,20 @@ impl InstallDialog {
         };
         let studio = self.studio.clone();
         let mode = self.release.mode();
+        #[cfg(all(test, windows))]
+        let fixture = self.fixture.clone();
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let outcome = artifact
                     .install_after_confirmation()
                     .map_err(|_| Failure::Unconfirmed)?;
+                #[cfg(all(test, windows))]
+                if let Some(fixture) = fixture.filter(|f| f.edit_flow()) {
+                    if fixture.installed_state() != RuntimeInstallState::Verified {
+                        return Err(Failure::Identity);
+                    }
+                    return Ok(outcome);
+                }
                 if Manager::installed_state_for(&studio, mode) != RuntimeInstallState::Verified {
                     return Err(Failure::Identity);
                 }
