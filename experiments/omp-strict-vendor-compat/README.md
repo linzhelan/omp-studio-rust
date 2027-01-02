@@ -84,6 +84,15 @@ transport routing negative tests cover bypass attempts. No actual vendor
 endpoint, API key or paid service is contacted. No live vendor billing,
 reasoning, model availability, native Windows GUI, or OS sandbox claim.
 
-Native proof is **pending** the exact hardened runtime artifact and actual
-Windows/Linux execution. Do not promote or activate a production runtime based
-on the fixture's localhost self-test alone.
+## Actual exact hardened bundle evidence (2027-01-02)
+
+Both hosted jobs in [run 53235017949](https://github.com/linzhelan/omp-studio-rust/actions/runs/53235017949) succeeded: [Windows native PE, job 164856822489](https://github.com/linzhelan/omp-studio-rust/actions/runs/53235017949/job/164856822489), [Linux native ELF, job 164856822781](https://github.com/linzhelan/omp-studio-rust/actions/runs/53235017949/job/164856822781). Test-only source commit `f0a00d1fed106553a2fcc3080f251c4df59b66ec`, temporary proof workflow `5af12ccd7dc12b4b51746cb1123ffc029a1575c1` (not included in this clean source branch). Both jobs independently checked the retained exact artifacts from already all-green [hardened base run 53234495662](https://github.com/linzhelan/omp-studio-rust/actions/runs/53234495662), source `a34452b829c9434a3017e5ca05f020ebfcea7f3c`, upstream OMP 19.9.2 `7b1cdd452dae9650787ed1a42058ea1ee646d643`, Bun 1.5.0, strict route hardened v2 patch SHA-256 `5e03757afd7c7a93d55864b2c15922cc45eb7d68f9c8bd8a47b5a8bae4f45f47`, marker count 20. No runtime rebuild, source change, fallback or release.
+
+| Retained artifact | Bytes | Executable SHA-256 | Artifact ZIP SHA-256 |
+| --- | ---: | --- | --- |
+| Windows PE 18438658995 | 394,693,632 | `112aab338288abe6371eaaad9f338966b8879eff7ebea7a09498b4e0abb7c092` | `c50e6995fc1ef3afb5489603381f71af59a5828ce814e87d8fe8824e25122e08` |
+| Linux ELF 18439536961 | 394,234,384 | `a32e984696a1eff1d79302beabcce79e9a39cdf1e59cfa333ab2d13861e53709` | `52abc69a3d687cea5067a1094101e958ac8712bec5d683bd83a81be39976ee9e` |
+
+Actual native executable accepted all three named-provider synthetic explicit paths on **both** OSes, including OpenRouter's exact slash/variant ID. Each made exactly eight approved local inference POSTs: `["text","read","read-result","write","write-result","deny","deny-result","restart"]`. Total 24/native OS, 48 across both. Actual streamed text and fragmented tool-call arguments, precise one-time approvals, actual read and write results, explicit denial (actual denied-tool result on both OSes; no denied file), restored same UUID and replayed previous approved context; zero discovery GET/HEAD or blocked proxy attempts. Actual RPC event types on each case: agent_end, agent_start, available_commands_update, extension_ui_request, message_end, message_start, message_update, prompt_result, ready, response, session_settled, tool_execution_end, tool_execution_start, turn_end, turn_start. All 36 negative local handler requests also passed on each hosted OS. Each dedicated synthetic slot and the stock-absent invariant checked, no fake API or master key found in bounded fixture files/frames/diagnostics, only known synthetic test slots cleaned. Both logs end with the explicit **PASS all 3 OpenAI-compatible vendor-route scenarios** marker.
+
+This establishes the named OpenAI-compatible route shape through the exact actual hardened bundled runtime, with local synthetic traffic. No real vendor API, credentials, remote model, model SKU, billing or server-side vendor routing were tested. Native Anthropic and native Gemini protocols remain deliberately outside scope. No production pin or GUI enablement follows automatically from this evidence.
