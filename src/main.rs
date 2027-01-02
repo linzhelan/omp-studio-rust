@@ -2,6 +2,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod background_notices;
 mod chat;
+mod composer_chrome;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod composer_design_native_tests;
 mod composer_keys;
 #[cfg(test)]
 mod composer_native_tests;
@@ -184,6 +187,8 @@ struct Studio {
     split: bool,
     show_options: bool,
     show_picker: bool,
+    composer_menu: Option<composer_chrome::Menu>,
+    main_window: AnyWindowHandle,
     version: String,
     runtime_path: String,
     runtime_error: String,
@@ -331,6 +336,8 @@ impl Studio {
             split,
             show_options: false,
             show_picker: false,
+            composer_menu: None,
+            main_window: w.window_handle(),
             version: "检测中".into(),
             runtime_path: String::new(),
             runtime_error: String::new(),
@@ -400,7 +407,7 @@ impl Studio {
                     .placeholder(placeholder)
                     .default_value(initial);
                 if id == "prompt" {
-                    f.auto_grow(3, 10)
+                    f.auto_grow(2, 8)
                 } else if id == "skill_body" {
                     f.auto_grow(5, 16)
                 } else {
@@ -1585,12 +1592,14 @@ impl Studio {
             let open = self.project_menu.is_some()
                 || self.session_menu.is_some()
                 || self.show_picker
+                || self.composer_menu.is_some()
                 || self.show_options;
             if open {
                 self.project_menu = None;
                 self.session_menu = None;
                 self.confirm_delete = None;
                 self.show_picker = false;
+                self.composer_menu = None;
                 self.show_options = false;
             }
             return open;

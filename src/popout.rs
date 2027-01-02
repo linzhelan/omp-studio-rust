@@ -5,6 +5,8 @@ struct Popout {
     studio: Entity<Studio>,
     session: usize,
     input: Field,
+    model_search: Field,
+    menu: Option<composer_chrome::Menu>,
     scroll: ScrollHandle,
     pager: Pager,
     expanded: HashSet<usize>,
@@ -61,7 +63,7 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
         });
     }
     let owner = studio.clone();
-    let bounds = Bounds::centered(None, size(px(640.), px(740.)), cx);
+    let bounds = Bounds::centered(None, size(px(640.), px(680.)), cx);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -113,12 +115,16 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                     }
                 })
                 .detach();
+                let model_search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索模型"));
+                cx.observe(&model_search, |_, _, cx| cx.notify()).detach();
                 let scroll = ScrollHandle::new();
                 scroll.scroll_to_bottom();
                 Popout {
                     studio,
                     session: i,
                     input,
+                    model_search,
+                    menu: None,
                     scroll,
                     pager: Pager::default(),
                     expanded: HashSet::new(),
@@ -147,6 +153,19 @@ pub(crate) fn probe_input(root: AnyView, cx: &App) -> Result<Field> {
         .downcast::<Popout>()
         .map_err(|_| anyhow::anyhow!("popout view mismatch"))?;
     Ok(panel.read(cx).input.clone())
+}
+#[cfg(test)]
+pub(crate) fn probe_menu(root: AnyView, cx: &App) -> Result<Option<composer_chrome::Menu>> {
+    let root = root
+        .downcast::<Root>()
+        .map_err(|_| anyhow::anyhow!("popout root mismatch"))?;
+    let panel = root
+        .read(cx)
+        .view()
+        .clone()
+        .downcast::<Popout>()
+        .map_err(|_| anyhow::anyhow!("popout view mismatch"))?;
+    Ok(panel.read(cx).menu)
 }
 impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
@@ -202,6 +221,7 @@ impl Popout {
         match result {
             Ok(()) => {
                 self.error.clear();
+                self.menu = None;
                 self.pager.latest();
                 self.scroll.scroll_to_bottom();
                 self.input.update(cx, |f, cx| f.set_value("", w, cx));
@@ -558,6 +578,239 @@ impl Popout {
         }
         cx.notify();
     }
+    fn chrome_action(
+        cx: &Context<Self>,
+        button: gpui_component::button::Button,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> Result<()> + 'static,
+    ) -> gpui_component::button::Button {
+        button.on_click(cx.listener(move |p, _, w, cx| {
+            match f(p, w, cx) {
+                Ok(()) => p.error.clear(),
+                Err(e) => p.error = format!("{e:#}"),
+            }
+            cx.notify();
+        }))
+    }
+    fn toggle_menu(&mut self, menu: composer_chrome::Menu) {
+        self.menu = if self.menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+    }
+    fn append_composer_trigger(
+        &mut self,
+        trigger: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            !composer_is_composing(&self.input, w, cx),
+            "请先完成输入法组合"
+        );
+        let mut draft = self.input.read(cx).value().to_string();
+        if trigger == "/" {
+            ensure!(draft.trim().is_empty(), "请在新消息开头输入 / 指令");
+            draft.clear();
+        } else if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+            draft.push(' ');
+        }
+        draft.push_str(trigger);
+        self.input.update(cx, |field, cx| {
+            field.set_value(draft, w, cx);
+            field.focus(w, cx);
+        });
+        self.keep_draft(cx);
+        self.menu = None;
+        Ok(())
+    }
+    fn open_main_attachment_menu(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let i = self.session;
+        let (main, id) = {
+            let studio = self.studio.read(cx);
+            let session = studio
+                .store
+                .sessions
+                .get(i)
+                .filter(|s| !s.deleted && !s.archived)
+                .context("会话已关闭")?;
+            (studio.main_window, session.id.clone())
+        };
+        let studio = self.studio.clone();
+        let weak = cx.weak_entity();
+        self.menu = None;
+        App::defer(cx, move |cx| {
+            let result = main
+                .update(cx, |_, w, cx| {
+                    studio.update(cx, |s, cx| -> Result<()> {
+                        ensure!(
+                            s.store
+                                .sessions
+                                .get(i)
+                                .is_some_and(|r| r.id == id && !r.deleted && !r.archived),
+                            "会话已关闭"
+                        );
+                        if s.session != Some(i) || s.page != Chat {
+                            s.select(i, w, cx)?;
+                        }
+                        s.show_picker = false;
+                        s.composer_menu = Some(composer_chrome::Menu::More);
+                        w.activate_window();
+                        s.info("附件在主窗口处理；独立窗口草稿未修改");
+                        cx.notify();
+                        Ok(())
+                    })
+                })
+                .and_then(|r| r);
+            if let Err(e) = result {
+                let _ = weak.update(cx, |p, cx| {
+                    p.error = format!("{e:#}");
+                    cx.notify();
+                });
+            }
+        });
+        Ok(())
+    }
+    fn more_menu(&self, cx: &Context<Self>) -> Div {
+        use composer_chrome as chrome;
+        chrome::menu_card().child(title("添加与更多").text_size(px(13.)))
+            .child(row().flex_wrap()
+                .child(chrome::measured("pop-reference", Self::chrome_action(cx,chrome::option("pop-composer-reference","追加 @ 引用",false,cx),
+                    |p,w,cx|p.append_composer_trigger("@",w,cx))))
+                .child(Self::chrome_action(cx,chrome::option("pop-composer-slash","/ 指令",false,cx),
+                    |p,w,cx|p.append_composer_trigger("/",w,cx)))
+                .child(chrome::measured("pop-handoff", Self::chrome_action(cx,chrome::option("pop-composer-attachments","主窗口添加附件",false,cx),
+                    |p,_,cx|p.open_main_attachment_menu(cx)))))
+            .child(hint("独立窗口草稿与主窗口分别保存；附件在主窗口处理。Enter 发送 · Shift+Enter 换行 · Tab 补全。"))
+    }
+    fn permission_menu(&self, readonly: bool, follow: bool, cx: &Context<Self>) -> Div {
+        use composer_chrome as chrome;
+        let i = self.session;
+        chrome::menu_card().child(title("会话权限").text_size(px(13.)))
+            .child(hint(chrome::permission_tip(readonly,follow)))
+            .child(row().flex_wrap()
+                .child(chrome::measured("pop-permission-mode", Self::chrome_action(cx,chrome::option("pop-permission-mode",if readonly{"启用项目工具"}else{"切换仅对话"},false,cx),
+                    move|p,_,cx|p.studio.update(cx,|s,cx|{let r=s.toggle_composer_readonly(i);cx.notify();r}))))
+                .when(!readonly,|d|d.child(Self::chrome_action(cx,chrome::option("pop-approval-mode",
+                    if follow{"切换每次询问"}else{"切换遵循 OMP 审批"},false,cx),
+                    move|p,_,cx|p.studio.update(cx,|s,cx|{let r=s.toggle_composer_approval(i);cx.notify();r})))))
+            .child(hint("仅在信任项目时启用工具。与主窗口共享会话权限；切换将在下次连接生效，运行、排队或待审批时不能切换。"))
+    }
+    fn model_menu(&self, thinking: &str, cx: &Context<Self>) -> Div {
+        use composer_chrome as chrome;
+        let i = self.session;
+        let studio = self.studio.read(cx);
+        let live = studio.agents.get(&i).map(|a| &a.state);
+        let q = self.model_search.read(cx).value().to_lowercase();
+        let mut d = chrome::menu_card()
+            .child(
+                row()
+                    .child(title("模型与思考强度").text_size(px(13.)))
+                    .child(spacer())
+                    .child(Self::chrome_action(
+                        cx,
+                        chrome::option("pop-model-close", "关闭", false, cx),
+                        |p, _, _| {
+                            p.menu = None;
+                            Ok(())
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.model_search)),
+                    )
+                    .child(Self::chrome_action(
+                        cx,
+                        chrome::option(
+                            "pop-model-refresh",
+                            if live.is_some() {
+                                "获取模型"
+                            } else {
+                                "连接并获取模型"
+                            },
+                            false,
+                            cx,
+                        ),
+                        move |p, _, cx| {
+                            p.studio.update(cx, |s, cx| {
+                                let r = s.request_composer_models(i);
+                                cx.notify();
+                                r
+                            })
+                        },
+                    )),
+            );
+        let mut choices = col()
+            .gap_1()
+            .max_h(px(122.))
+            .id("pop-composer-models-scroll")
+            .overflow_y_scroll();
+        if let Some(a) = live {
+            let mut models = a
+                .models
+                .iter()
+                .filter(|m| m.to_lowercase().contains(&q))
+                .collect::<Vec<_>>();
+            models.sort_by_key(|m| !studio.store.model_favorites.contains(*m));
+            if models.is_empty() {
+                choices = choices.child(hint("暂无匹配模型"));
+            }
+            for id in models.into_iter().take(80) {
+                let target = id.to_owned();
+                let label = if studio.store.model_favorites.contains(id) {
+                    format!("★ {id}")
+                } else {
+                    id.to_owned()
+                };
+                let display = label.chars().take(52).collect::<String>();
+                choices = choices.child(Self::chrome_action(
+                    cx,
+                    chrome::option(format!("pop-model-{id}"), display, a.current == *id, cx)
+                        .tooltip(label)
+                        .w_full()
+                        .justify_start(),
+                    move |p, _, cx| {
+                        p.studio.update(cx, |s, cx| {
+                            let r = s.choose_composer_model(i, &target);
+                            cx.notify();
+                            r
+                        })?;
+                        p.menu = None;
+                        Ok(())
+                    },
+                ));
+            }
+        } else {
+            choices = choices.child(hint("点击获取模型会连接 OMP；不会发送对话。"));
+        }
+        d = d.child(choices);
+        let mut levels = row().flex_wrap().gap_1().child(hint("思考强度"));
+        for level in chrome::levels(live) {
+            let active = thinking == level;
+            let label = chrome::thinking_name(&level);
+            let target = level.clone();
+            levels = levels.child(chrome::measured(
+                format!("pop-thinking-{level}"),
+                Self::chrome_action(
+                    cx,
+                    chrome::option(format!("pop-thinking-{level}"), label, active, cx),
+                    move |p, _, cx| {
+                        p.studio.update(cx, |s, cx| {
+                            let r = s.choose_composer_thinking(i, &target);
+                            cx.notify();
+                            r
+                        })
+                    },
+                ),
+            ));
+        }
+        d.child(levels)
+    }
     fn action(
         cx: &Context<Self>,
         id: impl Into<String>,
@@ -674,6 +927,12 @@ impl Render for Popout {
             busy,
             request,
             steering,
+            readonly,
+            follow_runtime_approval,
+            model,
+            thinking,
+            attachment_waiting,
+            writable,
             tail,
             following,
         ) = {
@@ -735,6 +994,27 @@ impl Render for Popout {
                 live.is_some_and(|l| l.busy),
                 live.and_then(|l| l.requests.front().cloned()),
                 studio.chat_mode.get(&i).copied().unwrap_or(false),
+                session.readonly,
+                session.follow_runtime_approval,
+                live.map(|l| l.current.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&session.model)
+                    .to_owned(),
+                live.map(|l| l.thinking_level.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&session.thinking)
+                    .to_owned(),
+                studio.attachments.get(&i).is_some_and(|a| !a.is_empty())
+                    || studio.attachment_import == Some(i)
+                    || studio
+                        .attachment_compression
+                        .get(&i)
+                        .is_some_and(|v| !v.is_empty())
+                    || studio
+                        .attachment_references
+                        .get(&i)
+                        .is_some_and(|v| !v.is_empty()),
+                studio.save_enabled,
                 tail,
                 following,
             )
@@ -935,64 +1215,130 @@ impl Render for Popout {
                     },
                 ))
         });
-        let mut actions = row()
-            .child(hint("Enter 发送 · Shift+Enter 换行"))
-            .child(spacer());
-        if busy {
-            actions = actions
-                .child(Self::action(
+        use composer_chrome as chrome;
+        let toolbar = chrome::toolbar()
+            .child(chrome::measured(
+                "pop-plus",
+                Self::chrome_action(
                     cx,
-                    "pop-steer-mode",
-                    if steering {
-                        "转向模式"
-                    } else {
-                        "排队模式"
+                    chrome::plus(
+                        "pop-composer-plus",
+                        "添加与更多",
+                        self.menu == Some(chrome::Menu::More),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::More);
+                        Ok(())
                     },
+                ),
+            ))
+            .child(chrome::measured(
+                "pop-permission",
+                Self::chrome_action(
+                    cx,
+                    chrome::chip(
+                        "pop-composer-permission",
+                        chrome::permission_label(readonly, follow_runtime_approval),
+                        chrome::permission_tip(readonly, follow_runtime_approval),
+                        self.menu == Some(chrome::Menu::Permission),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::Permission);
+                        Ok(())
+                    },
+                ),
+            ))
+            .child(spacer())
+            .child(chrome::measured(
+                "pop-model",
+                Self::chrome_action(
+                    cx,
+                    chrome::chip(
+                        "pop-composer-model",
+                        chrome::model_label(&model, &thinking),
+                        chrome::model_tip(&model, &thinking),
+                        self.menu == Some(chrome::Menu::Model),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::Model);
+                        Ok(())
+                    },
+                ),
+            ))
+            .when(busy, |d| {
+                d.child(Self::chrome_action(
+                    cx,
+                    chrome::chip(
+                        "pop-composer-queue",
+                        if steering { "转向" } else { "排队" },
+                        if steering {
+                            "当前转向；点击切换排队"
+                        } else {
+                            "当前排队；点击切换转向"
+                        },
+                        false,
+                        cx,
+                    ),
                     move |p, _, cx| {
                         p.studio.update(cx, |s, cx| {
                             s.chat_mode.insert(i, !steering);
                             cx.notify();
                         });
-                        cx.notify();
+                        Ok(())
                     },
                 ))
-                .child(Self::action(
+                .child(Self::chrome_action(
                     cx,
-                    "pop-stop",
-                    "停止本轮",
+                    chrome::stop("pop-stop", cx),
                     move |p, _, cx| {
-                        let result = p.studio.update(cx, |s, _| {
+                        p.studio.update(cx, |s, _| {
                             s.agents
                                 .get_mut(&i)
                                 .context("连接已关闭")?
                                 .send(json!({"type":"abort"}))
-                        });
-                        if let Err(e) = result {
-                            p.error = format!("{e:#}");
-                        }
-                        cx.notify();
+                        })
                     },
-                ));
-        }
-        actions = actions.child(Self::action_style(
-            cx,
-            "send",
-            if busy && steering {
-                "转向发送"
-            } else if busy {
-                "排队发送"
-            } else {
-                "发送"
-            },
-            |p, w, cx| p.send(w, cx),
-            true,
-        ));
+                ))
+            })
+            .child(chrome::measured(
+                "pop-send",
+                chrome::send(
+                    "pop-composer-send",
+                    if busy && steering {
+                        "转向发送"
+                    } else if busy {
+                        "排队发送"
+                    } else {
+                        "发送 · Enter"
+                    },
+                    writable
+                        && !attachment_waiting
+                        && !self.input.read(cx).value().trim().is_empty(),
+                    cx,
+                )
+                .on_click(cx.listener(|p, _, w, cx| p.send(w, cx))),
+            ));
         let completion = self.completion_panel(w, cx);
         col()
             .size_full()
             .p_5()
-            .gap_4()
+            .gap_3()
             .bg(white())
+            .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape"
+                    && !e.keystroke.modifiers.modified()
+                    && p.menu.is_some()
+                    && !composer_is_composing(&p.input, w, cx)
+                    && !composer_is_composing(&p.model_search, w, cx)
+                {
+                    p.menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .text_color(rgb(INK))
             .text_size(px(14.))
             .child(
@@ -1005,34 +1351,51 @@ impl Render for Popout {
             .child(navigation)
             .when_some(live_notice, |d, notice| d.child(notice))
             .child(msgs)
-            .child(text(&self.error).text_color(rgb(RED)))
+            .when(!self.error.is_empty(), |d| {
+                d.child(text(&self.error).text_color(rgb(RED)))
+            })
+            .when(self.menu == Some(chrome::Menu::More), |d| {
+                d.child(self.more_menu(cx))
+            })
+            .when(self.menu == Some(chrome::Menu::Permission), |d| {
+                d.child(self.permission_menu(readonly, follow_runtime_approval, cx))
+            })
+            .when(self.menu == Some(chrome::Menu::Model), |d| {
+                d.child(self.model_menu(&thinking, cx))
+            })
             .child(
-                div()
-                    .key_context("StudioPrompt")
-                    .on_action(cx.listener(|p, _: &SendPrompt, w, cx| {
-                        if !composer_is_composing(&p.input, w, cx) {
-                            p.send(w, cx);
-                        }
-                    }))
-                    .on_action(cx.listener(|p, _: &ComposerNewline, w, cx| {
-                        composer_keys::newline(&p.input, w, cx);
-                    }))
-                    .on_action(cx.listener(|p, _: &CompleteComposer, w, cx| {
-                        if composer_is_composing(&p.input, w, cx) {
-                            return;
-                        }
-                        match p.first_completion(w, cx) {
-                            Ok(true) => cx.notify(),
-                            Ok(false) => cx.propagate(),
-                            Err(e) => {
-                                p.error = format!("{e:#}");
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .child(Input::new(&self.input)),
+                chrome::shell()
+                    .child(
+                        div()
+                            .key_context("StudioPrompt")
+                            .on_action(cx.listener(|p, _: &SendPrompt, w, cx| {
+                                if !composer_is_composing(&p.input, w, cx) {
+                                    p.send(w, cx);
+                                }
+                            }))
+                            .on_action(cx.listener(|p, _: &ComposerNewline, w, cx| {
+                                composer_keys::newline(&p.input, w, cx);
+                            }))
+                            .on_action(cx.listener(|p, _: &CompleteComposer, w, cx| {
+                                if composer_is_composing(&p.input, w, cx) {
+                                    return;
+                                }
+                                match p.first_completion(w, cx) {
+                                    Ok(true) => cx.notify(),
+                                    Ok(false) => cx.propagate(),
+                                    Err(e) => {
+                                        p.error = format!("{e:#}");
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child(Input::new(&self.input).appearance(false)),
+                    )
+                    .when(attachment_waiting, |d| {
+                        d.child(hint("主窗口有待处理附件；独立窗口发送前请在主窗口处理。"))
+                    })
+                    .children(completion)
+                    .child(toolbar),
             )
-            .children(completion)
-            .child(actions)
     }
 }
