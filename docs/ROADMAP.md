@@ -108,4 +108,6 @@ cargo build --release --locked
 - [x] 第七轮：真实 Git 工作树创建、打开、安全移除、保留分支及拒绝风险状态；文件右键菜单、附件/引用不自动发送和未保存保护；双会话后台审批/完成提醒；实际 Linux GPUI 本地验证。
 - [x] 第七轮：Windows 原生文件定位、更新退出交接的合成 fixture 已通过，不自动执行安装包。
 - [x] 第七轮：最终 0.1.5 Linux 五项门禁通过，168 项常规测试及 8 项实际官方 Runtime 集成 smoke；真实原生 Release 工作台/设置/模型页点击、截图、正常关闭通过。
-- [ ] 第七轮：完整 0.1.5 最终 Windows 发布门禁、MSI 升级和下载完整性验证。
+- [x] 第七轮：0.1.5 Windows 五项门禁、真实 MSI 升级和 Runtime 验证；官方发行已发布，实际文件下载摘要见 FEATURES.md。
+
+第七版 0.1.5 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952291)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952199)。第八轮继续真实原生会话文件绑定/安全重连、模型目录和管理、插件清单、输入组件/多窗口及修改审查精确定位；严格凭据工具模式仍为独立实验。

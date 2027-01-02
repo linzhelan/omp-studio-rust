@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第七轮候选）
+## 当前验收总览（第七版 0.1.5）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -262,4 +262,13 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 
 在 0.1.5 版本号及首屏账号入口合入后的同一源码树，`cargo fmt --check`、`cargo check --all-targets --locked`、`cargo clippy --all-targets --locked`、`cargo test --locked` 均通过（168 passed、0 failed、9 ignored；Clippy 非阻断警告仍存在）。另外使用校验官方 OMP 19.9.2 和本地、独立 profile 测试模型，分别运行 7 个实际 adapter 集成测试：完整原生 fork、历史节点 fork、历史问题编辑分支、实际只读对话、Git AI 消息、MCP inventory/重连、子 Agent Hub，均 1 passed。独立 Runtime 安装/隔离诊断 fixture 首次因测试根目录未建立失败，建立测试目录后重跑成功（45.37 秒，官方二进制 SHA 核对、隔离版本诊断 omp/19.9.2）。没有运行生产服务。
 
-最终同一源码 `cargo build --release --locked` 成功（Linux 本地 62,918,104 bytes，SHA256 `e77bd6f63dc640e5d12c116238dc43ccf711e020448d0528c80b1965cf08989e`）。独立合成 profile、GPUI 1280×850 真实原生窗口，官方 Runtime 检测为绿状态，首次工作台、设置和模型目录首屏真实点击切换，官方登录入口无需滚动；没有启动模型或登录流程，通过 WM_DELETE_WINDOW 正常退出 0。截图：[工作台](phase7-release-home.png)、[模型配置首屏](phase7-release-models.png)。Windows 完整发行验收仍须由发布 CI 实际通过。
+最终同一源码 `cargo build --release --locked` 成功（Linux 本地 62,918,104 bytes，SHA256 `e77bd6f63dc640e5d12c116238dc43ccf711e020448d0528c80b1965cf08989e`）。独立合成 profile、GPUI 1280×850 真实原生窗口，官方 Runtime 检测为绿状态，首次工作台、设置和模型目录首屏真实点击切换，官方登录入口无需滚动；没有启动模型或登录流程，通过 WM_DELETE_WINDOW 正常退出 0。截图：[工作台](phase7-release-home.png)、[模型配置首屏](phase7-release-models.png)。Windows 完整发行验收已由下列发布 CI 实际通过。
+
+### 0.1.5 实际 Windows 发布验收（8a63c1bf）
+
+- [Windows CI 53223952291](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952291)，desktop 164820980965 及 publish-preview 164824302395 成功。Windows 156 passed / 0 failed / 10 ignored；另外 pinned runtime fixture 1 passed / 0 failed（36.92 秒，真实官方 OMP 19.9.2）。
+- 真正安装 per-user MSI，六个文件与已验证的便携 ZIP 构建 payload 匹配，版本与快捷方式验证。原生 GPUI 窗口实际打开：hosted 96 DPI、PerMonitorV2 awareness=True、920×685 和 980×700 真实尺寸响应、正常退出；更大尺寸因工作区 1024×720 跳过，**不是物理多 DPI 实测**。卸载删除安装文件和快捷方式。
+- 实际下载并校验上一版 0.1.4 MSI，安装后用新 0.1.5 MSI 完成替换、旧版不存在（1605），合成本地配置与卸载后配置保留。
+- [Linux CI 53223952199](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952199) 五项门禁通过，168 passed / 0 failed / 9 ignored。
+- [预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)。
+- 正式 Release 的两份下载文件分别实际完整流式下载并独立计算 SHA256，与官方 manifest 一致：MSI 205070336 bytes，`9b05f7e345616fb98e9392f717e4e5d785942b06717e4387dd4cd9279fedf107`；ZIP 208744371 bytes，`538adcf60e8ea2070b5dac797dddd09f6b7cc9254027ebf77f31249b6e98ce28`；清单 188 bytes，`2bd0d47e6413fc508d31b01a9ff46d922254c42e7ca8d7e39d714c7e702f395c`。
