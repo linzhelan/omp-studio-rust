@@ -29,6 +29,12 @@ Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUIC
 
 模型与服务商配置新增保存及删除审核，显示依赖情况，保护正在使用的会话和默认模型，并拒绝过时配置；真实 Windows/Linux 双平台验收已通过，详见[实际操作与验收](docs/PROVIDER-LIFECYCLE.md)。
 
+## 下一版 0.1.11：精简输入区（待正式安装包验收）
+
+按用户参考将主工作台和独立对话窗口统一为极简白色卡片，默认仅保留输入框、＋、真实权限、模型/思考强度和发送；次要功能移入菜单，附件、审批和实际队列仍按需显示。原生 Windows 与 Linux 完整验收通过，[六张真实 Windows 界面截图与操作说明](docs/COMPOSER-DESIGN.md)。
+
+![新版实际主对话输入框](docs/screenshots/composer-after-windows/main-composer.png)
+
 ## 已实现的工作流程
 
 - 从首页打开最近项目，查看近 7 天或 30 天的提问与 Token 用量。记录仅包括本应用创建的会话。

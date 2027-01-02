@@ -377,3 +377,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - MCP配置范围和服务完整定义审核，过时变更拒绝，不执行服务：[双平台真实验证](MCP-REVIEW.md)。
 - Skills完整目录启用审核，不执行技能和不覆盖目标：[双平台真实验证](SKILL-ACTIVATION.md)。
 - 对话/历史本地 Markdown 新文件导出（无覆盖、会话版本保护、不含草稿和图片数据）：[双平台真实验证](SESSION-MARKDOWN-EXPORT.md)。这些改动尚不属于0.1.10已发行版本。
+
+- 用户要求的极简主/独立对话输入区：只显示必要控件，次要功能按需；保持真实权限、附件、IME、引用和发送/停止/队列。最终 [实际 Windows/Linux 合并候选](https://github.com/linzhelan/omp-studio-rust/actions/runs/53276884191) 全五项检查通过：Windows 229/0/28，Linux 242/0/30；实际鼠标、原有输入与引用回归均通过。[六张真实 Windows 截图](COMPOSER-DESIGN.md) 已入库。下一版正式安装验收待完成。
