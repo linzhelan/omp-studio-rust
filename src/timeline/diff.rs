@@ -35,6 +35,7 @@ pub struct DiffPreview {
     pub rows: Vec<DiffRow>,
     pub aligned: bool,
     pub first_new_line: Option<usize>,
+    unified_new_lines: Vec<Option<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -115,8 +116,9 @@ fn flush_block(
     }
 }
 
-fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
+fn aligned_rows(unified: &str) -> Result<(Vec<DiffRow>, Vec<Option<usize>>), &'static str> {
     let mut rows = Vec::new();
+    let mut unified_new_lines = Vec::new();
     let mut removed: VecDeque<CodeLine> = VecDeque::new();
     let mut added: VecDeque<CodeLine> = VecDeque::new();
     let mut hunk: Option<Hunk> = None;
@@ -124,6 +126,7 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
     // split_terminator retains a CR in a CRLF content line. Display it with a
     // visible glyph rather than silently hiding line-ending differences.
     for line in unified.split_terminator('\n') {
+        let mut new_number = None;
         if line.starts_with("@@") {
             if hunk.as_ref().is_some_and(|h| !h.complete()) {
                 return Err("上一个差异区段不完整");
@@ -144,6 +147,7 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
                 flush_block(&mut rows, &mut removed, &mut added);
                 let old = cursor.old.take(content, Mark::Context)?;
                 let new = cursor.new.take(content, Mark::Context)?;
+                new_number = Some(new.number);
                 rows.push(DiffRow::Pair {
                     old: Some(old),
                     new: Some(new),
@@ -158,7 +162,9 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
                 removed.push_back(cursor.old.take(content, Mark::Removed)?);
                 last = Last::Old;
             } else if let Some(content) = line.strip_prefix('+') {
-                added.push_back(cursor.new.take(content, Mark::Added)?);
+                let new = cursor.new.take(content, Mark::Added)?;
+                new_number = Some(new.number);
+                added.push_back(new);
                 last = Last::New;
             } else if line.starts_with("\\ ") {
                 // Git's no-newline notice refers to the preceding physical line,
@@ -195,6 +201,7 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
             // A mode-only, empty-file, or unavailable snapshot has no text hunk.
             rows.push(DiffRow::Notice(line.to_owned()));
         }
+        unified_new_lines.push(new_number);
         if rows.len() + removed.len().max(added.len()) > MAX_SPLIT_ROWS {
             // Defense in depth: the upstream patch generator already imposes
             // a lower line/byte cap. Do not build an unbounded GPUI element list.
@@ -205,7 +212,7 @@ fn aligned_rows(unified: &str) -> Result<Vec<DiffRow>, &'static str> {
         return Err("差异区段结束前缺少行");
     }
     flush_block(&mut rows, &mut removed, &mut added);
-    Ok(rows)
+    Ok((rows, unified_new_lines))
 }
 
 fn first_new_line(rows: &[DiffRow]) -> Option<usize> {
@@ -238,9 +245,24 @@ fn first_new_line(rows: &[DiffRow]) -> Option<usize> {
 }
 
 impl DiffPreview {
+    /// Exact 1-based new-side coordinate; metadata, deleted rows, and
+    /// structurally invalid patches never have an editor target.
+    pub fn new_line_at(&self, split: bool, index: usize) -> Option<usize> {
+        if split {
+            match self.rows.get(index)? {
+                DiffRow::Pair {
+                    new: Some(line), ..
+                } => Some(line.number),
+                _ => None,
+            }
+        } else {
+            self.unified_new_lines.get(index).copied().flatten()
+        }
+    }
+
     pub fn new(unified: String) -> Self {
         match aligned_rows(&unified) {
-            Ok(rows) => {
+            Ok((rows, unified_new_lines)) => {
                 let first_new_line = first_new_line(&rows);
                 let aligned = rows.iter().any(|r| matches!(r, DiffRow::Pair { .. }));
                 Self {
@@ -248,6 +270,7 @@ impl DiffPreview {
                     rows,
                     aligned,
                     first_new_line,
+                    unified_new_lines,
                 }
             }
             Err(reason) => Self {
@@ -255,6 +278,7 @@ impl DiffPreview {
                 rows: vec![DiffRow::Notice(format!("{reason}；请使用统一差异查看。"))],
                 aligned: false,
                 first_new_line: None,
+                unified_new_lines: Vec::new(),
             },
         }
     }
@@ -322,6 +346,52 @@ mod tests {
         assert_eq!(result[1].1.unwrap().text, "new one");
         assert_eq!(result[3].1.unwrap().mark, Mark::Added);
         assert_eq!(view.first_new_line, Some(21));
+    }
+
+    #[test]
+    fn exact_navigation_coordinates_for_split_unified_and_multiple_hunks() {
+        let view = DiffPreview::new(
+            "--- a/f\n+++ b/f\n@@ -10,3 +20,4 @@\n same\n-old\n+new\n+insert\n end\n@@ -50,2 +61,1 @@\n-delete\n tail\n".into(),
+        );
+        assert_eq!(
+            (0..view.rows.len())
+                .map(|i| view.new_line_at(true, i))
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                Some(20),
+                Some(21),
+                Some(22),
+                Some(23),
+                None,
+                None,
+                Some(61)
+            ]
+        );
+        assert_eq!(
+            (0..view.unified.lines().count())
+                .map(|i| view.new_line_at(false, i))
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                None,
+                None,
+                Some(20),
+                None,
+                Some(21),
+                Some(22),
+                Some(23),
+                None,
+                None,
+                Some(61)
+            ]
+        );
+        let invalid = DiffPreview::new("@@ -1,1 +2,3 @@\n-old\n+new\n".into());
+        assert!(!invalid.aligned);
+        assert_eq!(invalid.new_line_at(false, 2), None);
+        let deleted = DiffPreview::new("@@ -3,1 +2,0 @@\n-deleted\n".into());
+        assert_eq!(deleted.new_line_at(false, 1), None);
+        assert_eq!(deleted.new_line_at(true, 1), None);
     }
 
     #[test]

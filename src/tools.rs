@@ -642,14 +642,66 @@ impl Studio {
                 self.activate_editor(&doc.path)?;
             } else {
                 let field = self.editor_field(&doc, w, cx);
-                self.park_editor()?;
-                self.editor_order.push(doc.path.clone());
-                self.doc_watch = Some(doc.watcher());
-                self.doc = Some(doc);
-                self.doc_view = EditorView::Edit;
-                self.fields.insert("editor".into(), field);
+                self.install_editor_document(doc, field)?;
             }
         }
+        self.finish_open_file(line, w, cx)
+    }
+    fn install_editor_document(&mut self, doc: Document, field: Field) -> Result<()> {
+        self.park_editor()?;
+        self.editor_order.push(doc.path.clone());
+        self.doc_watch = Some(doc.watcher());
+        self.doc = Some(doc);
+        self.doc_view = EditorView::Edit;
+        self.fields.insert("editor".into(), field);
+        Ok(())
+    }
+    /// Historical line links must open exactly the verified current document,
+    /// never a stale cached tab or a changed buffer. All validation happens
+    /// before activating/parking a tab or moving the editor caret.
+    pub(super) fn open_verified_review_line(
+        &mut self,
+        path: &Path,
+        snapshot: &str,
+        line: usize,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        ensure!(
+            !self.git_busy && !self.project_io_busy(&self.project),
+            "等待项目后台操作完成"
+        );
+        let doc = timeline::verified_document(&self.project, path, snapshot, line)?;
+        let path = doc.path.clone();
+        if self.editor_order.contains(&path) {
+            let (original, field) =
+                if let Some(current) = self.doc.as_ref().filter(|d| d.path == path) {
+                    (
+                        &current.original,
+                        self.fields.get("editor").context("编辑器状态不完整")?,
+                    )
+                } else {
+                    let tab = self.editor_tabs.get(&path).context("文件标签已经关闭")?;
+                    (&tab.doc.original, &tab.field)
+                };
+            ensure!(!composer_is_composing(field, w, cx), "请先完成输入法输入");
+            timeline::verify_editor(original, &field.read(cx).value().to_string(), snapshot)?;
+            self.activate_editor(&path)?;
+        } else {
+            ensure!(
+                self.editor_order.len() < 16,
+                "已打开 16 个标签，请先关闭一个"
+            );
+            let field = self.editor_field(&doc, w, cx);
+            timeline::verify_editor(&doc.original, &field.read(cx).value().to_string(), snapshot)?;
+            self.install_editor_document(doc, field)?;
+        }
+        self.finish_open_file(line, w, cx)?;
+        self.focus_field("editor", w, cx);
+        self.info(format!("已定位当前文件第 {line} 行（与差异新版本一致）"));
+        Ok(())
+    }
+    fn finish_open_file(&mut self, line: usize, w: &mut Window, cx: &mut C) -> Result<()> {
         if let Some(parent) = self
             .doc
             .as_ref()
