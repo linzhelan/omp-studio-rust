@@ -154,3 +154,17 @@ python3 scripts/rpc-smoke.py /path/to/omp
 ![模型设置与首屏账号管理入口](docs/phase7-release-models.png)
 
 以上为真实构建的 GPUI 截图，非设计稿。0.1.5 Linux 与 Windows 五项门禁已通过（Linux 168、Windows 156 项常规测试），另有 Linux 8 项实际官方 Runtime 集成 smoke 和 Windows 官方 Runtime 独立安装诊断。实际原生 Windows 窗口 PerMonitorV2 awareness 已核验，真实 hosted 单一 96 DPI 下两种尺寸响应及 MSI 旧版升级/卸载均通过。Windows 用户设备的多物理 DPI/输入法及真实账号仍需实测。
+
+### 第八轮 0.1.6 候选的真实验收
+
+- [原生会话崩溃恢复](docs/RUNTIME-RECOVERY.md)（官方 OMP 实测，无错误上下文自动重发）
+- [模型设置目录与精确单模型管理](docs/MODEL-CATALOG.md)
+- [原生插件目录实际截图](docs/PLUGIN-CATALOG-GUI-SMOKE.md)
+- [真实修改审查定位与保护](docs/REVIEW-NAVIGATION.md)
+- [真实原生输入与独立窗口测试](docs/COMPOSER-IME.md)
+
+![实际 GPUI 主窗口草稿](docs/composer-main-linux.png)
+
+![实际 GPUI 独立窗口草稿](docs/composer-popout-linux.png)
+
+仍建议使用上方已经实际验收发布的 0.1.5，0.1.6 正在验证完整构建与 Windows 新安装包。真实账号和用户设备验收仍未完成；实验性严格凭据 Runtime 不随本版自动安装。

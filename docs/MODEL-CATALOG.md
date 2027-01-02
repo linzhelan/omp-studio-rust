@@ -22,4 +22,25 @@ Studio 的离线模型页仅读取当前 OMP 的 `models.yml` / `models.yaml`，
 
 - 恢复 Rust 1.101.0 后，在独立小型 harness 编译实际 Studio `settings_native`、`settings_model_catalog`、`settings_probe` 及原有 Skills/local/auth 模块（不共享主集成 target）。目录真实字段、重复/矛盾 selector 拒绝、矛盾免费价降级、目录与本地配置合并、旧配置保留、精确单模型编辑及删除、旧模型指纹失效拒绝、保留其它输入类型（audio）、已有模型连接测试识别的相关单元测试共 7 项通过。
 - 实际官方 v19.9.2 运行时 SHA-256 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f`。在凭据空白的隔离 HOME/profile、外部 HTTP 代理指向关闭的本地端口、确定性 localhost 模型端点中，离线 inventory 只有手动 `my-fixture/manual-only`。明确在线读取官方 `models --json --no-extensions` 发现 `my-fixture/discovered-only`；真实目录返回 contextWindow=8192、maxTokens=1234、未知价格，工作台解析保持真实字段。随后实际原生连接测试选择同一精确模型，独立无工具请求返回指定 OK。忽略测试 `official_omp_discovery_catalog_and_probe_loopback` 实际通过，3.66 秒，fixture 记录两个 /models GET、一次正确模型 POST、零未预期请求。官方还对几个已知 localhost 服务说明/健康检查路径进行探测，fixture 安全返回 404，无任何真实账号、API Key 或商业模型。
-- Rustfmt 已应用，Python fixture 语法检查通过。当前完整 GPUI 集成编译、真实点击及 Windows 实机仍待主集成验证，不把本地适配器测试声称为整个桌面验收。
+- Rustfmt 已应用，Python fixture 语法检查通过。后续完整 GPUI 集成及真实点击结果见下方；本地适配器测试不能替代桌面验收。
+
+
+## 第八阶段实际 Linux GPUI 点击验收
+
+采用完整集成源码 `2a959ac4dd56f1e0ee76b106ea87bd04da4b121d` 的 debug 原生 GPUI 程序（SHA-256 `8aa3897895e82d0309c6fd8310af1c7302b5c7cf48777dd70373e5aa25558584`），1440×1000 Linux 隔离 Xvfb，真实 OMP v19.9.2 与上方同一已校验二进制。无用户配置、密钥、商业账号或外部模型请求。fixture 仅提供 localhost 目录及固定 OK 回复；外部代理指向关闭的本地端口。以下均为真实界面点击结果：
+
+1. 打开模型设置，列出预置的 `manual-default` 与 `manual-removable`，默认不启动模型目录查询。打开详情可见 4096/512、文本/音频声明、价格未解析不能当作免费。点击「在线查询目录」但尚未确认，fixture 仍记录 GET=0、POST=0、无异常；确认一次后 GET=2，发现 `my-fixture/discovered-only`。其目录详情上下文 8192、最大输出 1234、未知价格不等于免费。点击该模型的测试按钮、进入确认卡片时 POST 仍为 0；确认后真实返回 OK，Studio 实际显示 2327 毫秒。fixture 检查精确模型、固定短提示及无工具请求，通过，POST=1、异常=0。
+2. 对默认 `manual-default` 进入针对该手动定义的删除确认，确认后显示默认模型保护提示；完整 models.yml 在这一过程中按字节不变。随后选择另一行 `manual-removable`，确认卡精确包含其 provider/id。确定仅删除这一项后 UI 显示剩余一个手动模型；YAML 保留原服务商、Base URL、API、`auth: none`、发现配置及另一模型的上下文、输出和 text/audio 声明，只去除目标定义。
+3. 新建空对话，通过「上下文 → 连接 OMP」实际连接运行时，真实显示 3245/4096 上下文且未发送聊天。返回模型设置，再次明确查询目录并设 `discovered-only` 为新会话默认；保存到 studio.json 的全局默认确实改变，但已连接会话仍使用 `manual-default`，消息为空、Token=0。对旧模型发起删除确认后显示运行中会话保护提示，YAML 与步骤 2 完成后的内容完全一致。全过程最终 GET=3、POST=1、异常=0，仅一次初始明确短消息探针 POST。
+4. 此次未测试定时发送保护、真实商业计费、生产凭据或 Windows 实机图形交互；不由目录声明推断传输能力。
+
+### 实际截图
+
+- [本地目录、未联网](screenshots/phase8-model-local.png)
+- [发现模型详细数据与实际连接测试成功](screenshots/phase8-model-discovery-test.png)
+- [默认模型删除保护](screenshots/phase8-model-default-guard.png)
+- [精确手动模型删除确认](screenshots/phase8-model-delete-confirm.png)
+- [删除后其余配置保留](screenshots/phase8-model-delete-result.png)
+- [实际连接后上下文状态](screenshots/phase8-model-connected-session.png)
+- [新会话默认模型更新](screenshots/phase8-model-new-default.png)
+- [连接中模型独立删除保护](screenshots/phase8-model-active-guard.png)

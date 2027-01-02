@@ -113,4 +113,11 @@ cargo build --release --locked
 第七版 0.1.5 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952291)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952199)。第八轮继续真实原生会话文件绑定/安全重连、模型目录和管理、插件清单、输入组件/多窗口及修改审查精确定位；严格凭据工具模式仍为独立实验。
 
 - [x] 第八轮：官方原生模型目录参数和价目详情、明确本地配置来源及目录部分失败；逐手动模型安全编辑/删除和默认/活动模型保护。实际官方 OMP localhost discovery 与精确模型连接测试通过。
-- [ ] 第八轮：完整 GPUI 目录详情、逐模型编辑删除实际点击与 Windows 验收；真实商业提供商的模型可用性、能力及费用须按用户授权环境验证。
+- [x] 第八轮：Linux 实际 GPUI 模型目录/详情、精确连接测试、单模型删除、默认与已连接会话删除保护。
+- [ ] Windows 真实商业提供商的模型可用性、能力及费用须按用户授权环境验证。
+
+- [x] 第八轮：真实官方 OMP 原生 journal 身份、断线/进程崩溃恢复、缺失拒绝、无自动重放；实际原生历史分支回归。
+- [x] 第八轮：真实 Linux GPUI 插件目录、显式确认/取消、作用域/覆盖与状态刷新，保留官方管理入口，不宣称 live load。
+- [x] 第八轮：实际 Windows 合成原生按键 / Studio 独立窗口生命周期、实际 Linux GPUI，同 UUID 唯一窗口、草稿保持、组合状态不发送；物理 IME 仍待用户设备。
+- [x] 第八轮：真实 Linux GPUI 修改审查精确当前新侧行定位、自动可见，外部变动/草稿/新忽略规则拒绝，不写盘。
+- [ ] 第八版 0.1.6 最终 Linux release 与 Windows 安装、升级和下载验证；严格安全凭据发行二进制、受限工具范围与独立 profile 的 GUI 集成仍待完成。
