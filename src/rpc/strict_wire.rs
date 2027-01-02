@@ -368,6 +368,20 @@ impl Approval {
         self.call.preview.as_ref()
     }
 }
+// Legacy read/write retain their existing one-call protocol compatibility.
+// Exact-edit v3 must spell its one-time grant explicitly, never plain Approve.
+fn approval_choice(mode: SessionMode, tool: &str, choices: &[V]) -> Option<&'static str> {
+    if choices.len() != 2 || choices[1] != "Deny" {
+        return None;
+    }
+    match choices[0].as_str() {
+        Some("Approve Once") => Some("Approve Once"),
+        Some("Approve") if mode != SessionMode::ExactEditV3 || tool != "strict_edit" => {
+            Some("Approve")
+        }
+        _ => None,
+    }
+}
 struct PendingApproval {
     call_id: String,
     digest: [u8; 32],
@@ -827,9 +841,16 @@ impl StrictSession {
                 }
                 let call = call.clone();
                 let choices = v["options"].as_array().ok_or(Failure::Protocol)?;
-                if choices.len() != 2
-                    || choices[1] != "Deny"
-                    || !(choices[0] == "Approve Once" || choices[0] == "Approve")
+                let approve = approval_choice(self.mode, &call.tool, choices);
+                #[cfg(all(test, windows))]
+                if self.mode == SessionMode::ExactEditV3 && call.tool == "strict_edit" {
+                    if approve == Some("Approve Once") {
+                        println!("hosted v3 exact edit one-time native label: Approve Once / Deny");
+                    } else if choices.first().is_some_and(|v| v == "Approve") {
+                        println!("hosted v3 exact edit plain Approve label refused");
+                    }
+                }
+                if approve.is_none()
                     || v["initialIndex"] != 1
                     || self.decided.contains(&call_id)
                     || self.approvals.values().any(|a| a.call_id == call_id)
@@ -837,7 +858,7 @@ impl StrictSession {
                 {
                     return Err(Failure::Protocol);
                 }
-                let approve = choices[0].as_str().ok_or(Failure::Protocol)?.to_owned();
+                let approve = approve.ok_or(Failure::Protocol)?.to_owned();
                 self.approvals.insert(
                     id.clone(),
                     PendingApproval {
@@ -1018,4 +1039,20 @@ mod edit_mode_tests {
             .is_err()
         );
     }
+    #[test]
+    fn v3_exact_edit_requires_explicit_approve_once_label() {
+        let once = [json!("Approve Once"), json!("Deny")];
+        let plain = [json!("Approve"), json!("Deny")];
+        let broad = [json!("Approve Once"), json!("Deny"), json!("Always Allow")];
+        let edit = SessionMode::ExactEditV3;
+        let legacy = SessionMode::ReadWrite;
+        assert_eq!(approval_choice(edit, "strict_edit", &once), Some("Approve Once"));
+        assert_eq!(approval_choice(edit, "strict_edit", &plain), None);
+        assert_eq!(approval_choice(edit, "strict_edit", &broad), None);
+        assert_eq!(approval_choice(edit, "strict_edit", &once[..1]), None);
+        assert_eq!(approval_choice(legacy, "read", &plain), Some("Approve"));
+        assert_eq!(approval_choice(legacy, "write", &once), Some("Approve Once"));
+        assert_eq!(approval_choice(edit, "write", &plain), Some("Approve"));
+    }
+
 }

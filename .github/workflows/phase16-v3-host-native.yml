@@ -73,7 +73,7 @@ jobs:
           & "$($candidates[0])" exact_edit --nocapture | Tee-Object v3-host-contract.log
           if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-host-contract.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
           & "$($candidates[0])" edit_mode_tests --nocapture | Tee-Object v3-mode-gates.log
-          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-mode-gates.log -SimpleMatch '1 passed; 0 failed')) { exit 1 }
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-mode-gates.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
       - name: Native GPUI exact v3 candidate fixture with synthetic local model and vault
         shell: pwsh
         env:
@@ -83,6 +83,8 @@ jobs:
           bun --no-env-file scripts/strict-gui-v3-edit-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" v3-edit-ui | Tee-Object v3-host-native.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path v3-host-native.log -SimpleMatch 'BUNDLED V3 EXACT EDIT GUI VERIFIED')) { exit 1 }
+          $label=@(Select-String -Path v3-host-native.log -SimpleMatch 'hosted v3 exact edit one-time native label: Approve Once / Deny')
+          if ($label.Count -ne 3) { throw 'Expected three exact one-time edit native labels' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
