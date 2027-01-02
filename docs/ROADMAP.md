@@ -121,3 +121,5 @@ cargo build --release --locked
 - [x] 第八轮：实际 Windows 合成原生按键 / Studio 独立窗口生命周期、实际 Linux GPUI，同 UUID 唯一窗口、草稿保持、组合状态不发送；物理 IME 仍待用户设备。
 - [x] 第八轮：真实 Linux GPUI 修改审查精确当前新侧行定位、自动可见，外部变动/草稿/新忽略规则拒绝，不写盘。
 - [ ] 第八版 0.1.6 最终 Linux release 与 Windows 安装、升级和下载验证；严格安全凭据发行二进制、受限工具范围与独立 profile 的 GUI 集成仍待完成。
+
+- [x] Windows 0.1.5 已发布实际二进制的 [hosted 空闲与首个可见窗口基线](WINDOWS-PERFORMANCE.md)；启动完整渲染、复杂模型和用户设备仍待独立评估。

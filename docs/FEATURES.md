@@ -17,7 +17,7 @@
 | P1 Agent Hub | 原生子 Agent 运行状态、实时输出、父子关联与支持范围内的暂停/恢复/补充/停止，官方 localhost 验证 | 不伪造原生未支持的独立任务接口 |
 | P1 MCP 与 Skills | 真配置管理、独立 MCP 测试、当前已运行会话工具/prompt、真实 EOF 重连、全局/项目 Skills 安装/启停/编辑/调用/备份、真实插件清单和覆盖状态（第八轮），实际 GUI 与 RPC | MCP 逐服务在线/进程/日志不可从当前 RPC 可靠获取；未测试用户未指定远端服务，插件市场暂缓 |
 | P2 软件体验 | Windows 原生浅色三栏、持久布局、13 类设置、真实用量、快捷键、实际 Windows 安装/卸载/上一版升级、真实固定 Runtime、官方发行校验和更新检测；第七轮保存验证及安全退出交接 | 无物理 Windows 多 DPI/IME 数据；不自动执行未确认的安装器；未宣称硬件 GPU 的低 CPU 或内存 |
-| P2 性能 | 实测 100003 历史的分页/搜索，异步 IO，低空闲 CPU；第七轮聚焦成本证实 Linux 软件 Vulkan 约 2Hz 正常 caret 全场呈现，无重复动画循环证据 | 实际 Windows GPU、启动和设备性能待测；不通过关闭输入动画伪造跑分 |
+| P2 性能 | 实测 100003 历史的分页/搜索，异步 IO，低空闲 CPU；第七轮聚焦成本证实 Linux 软件 Vulkan 约 2Hz 正常 caret 全场呈现，无重复动画循环证据 | Windows 0.1.5 hosted 实际 idle/first visible HWND 已测；完整渲染、硬件 GPU 和用户设备待测；不通过关闭输入动画伪造跑分 |
 
 原版非核心 Web/远程/语音/屏幕共享等按用户范围暂不扩展。后文保留每一轮的详细代码、实机截图、命令和发布链接。
 
@@ -284,3 +284,7 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [原生输入和独立窗口](COMPOSER-IME.md)：Windows hosted 的原生 Win32 合成按键和实际 Studio 窗口生命周期、Linux 集成真实窗口测试成功；普通状态正常发送、换行和补全，组合状态不发送，同 UUID 窗口复用、关闭重开、草稿隔离；仍无物理候选输入法和多 DPI 设备验收。
 - [模型目录](MODEL-CATALOG.md) 与 [修改审查导航](REVIEW-NAVIGATION.md)：以实际隔离 GPUI、官方 Runtime、本地数据和精确配置/项目边界验证。
 - [独立严格凭据 / 文件工具实验](https://github.com/linzhelan/omp-studio-rust/tree/phase9-strict-file-rpc)：实际 Linux 和 Windows 各 45 项测试通过，已存系统密钥库的合成 Key 完成真实回环流式回复和每次审批的受限文件读写，缺 vault 或越界失败；Shell/MCP 未获准启动，未声称同用户 OS 隔离。实际 packaged Windows PE 的无 vault 拒绝已验证，但正向完整发行二进制、可信 pin 和安全 GUI 仍待验证，不能将实验当作当前发布功能。
+
+0.1.6 最终源码的 Linux 检查、Clippy、格式化、179 项常规测试（0 failed、14 ignored）通过；另外运行 12 个实际集成测试，均通过：原生完整/节点/编辑分支、只读对话、Git AI、MCP、Agent Hub、崩溃 journal 恢复、模型目录精确测试、真实插件 fixture parser、合成崩溃及独立 Runtime 安装/诊断。精确恢复仅 2 次明确 localhost 请求，模型 2 GET/1 POST/0 invalid，原生插件项目覆盖/禁用报告正确且未改变全局 lock。未向商业模型发请求。最终 release build 及 Windows 软件包验收进行中。
+
+[实际 Windows 0.1.5 发布版性能](WINDOWS-PERFORMANCE.md)：经完整校验的发布 ZIP 在 hosted Windows Server 2025（4 vCPU/16 GiB）的一次实际测试，首个可见 HWND 216.9 ms（不等于完整渲染完成），前台/后台约 15 秒空闲样本，分别 0.615%/0.31% 单核、0.154%/0.077% 主机四核容量，约 52 MiB 工作集、12.8 MiB 私有工作集，正常退出 33.2 ms。仅代表该环境的空闲原生应用，不含模型或用户设备。

@@ -168,3 +168,5 @@ python3 scripts/rpc-smoke.py /path/to/omp
 ![实际 GPUI 独立窗口草稿](docs/composer-popout-linux.png)
 
 仍建议使用上方已经实际验收发布的 0.1.5，0.1.6 正在验证完整构建与 Windows 新安装包。真实账号和用户设备验收仍未完成；实验性严格凭据 Runtime 不随本版自动安装。
+
+[Windows 0.1.5 发布版实测性能与复现脚本](docs/WINDOWS-PERFORMANCE.md)：4 vCPU hosted 单次实测首个可见窗口约 217 ms（并非完整渲染耗时），空闲工作集约 52 MiB；无 AI 模型运行，不能等同于用户设备或复杂任务性能。
