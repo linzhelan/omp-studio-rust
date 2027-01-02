@@ -1,0 +1,156 @@
+name: Publish exact verified 0.1.15 preview
+on:
+  push:
+    branches: [publish-windows-preview-22f3f697]
+    paths: [".github/workflows/publish-windows-preview-22f3f697.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: publish-windows-preview-22f3f697
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/publish-windows-preview-22f3f697' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: linzhelan/omp-studio-rust
+      EXPECTED_SHA: 22f3f697b6f4aa052ca3db585adb8f383d192435
+      WINDOWS_RUN: "53334816375"
+      LINUX_RUN: "53334816369"
+      PACKAGE_ZIP_SHA256: 8e32073e07c502c1ccc70558d53f27389ea1d2810b83bd5f2345436780f09b89
+      PACKAGE_ZIP_BYTES: "209710115"
+      EXPECTED_WIN_RUNTIME_SHA256: 40b4a8e2907233157bf7d46fb61175e7971fa93fcec8c613419fd703d11827c5
+      EXPECTED_WIN_RUNTIME_BYTES: "404296192"
+      RELEASE_TAG: windows-preview-22f3f697
+    steps:
+      - name: Verify and publish exact previously tested artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_main() {
+            test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED_SHA"
+          }
+          check_main
+          for spec in "windows.yml:$WINDOWS_RUN" "linux.yml:$LINUX_RUN"; do
+            workflow="${spec%%:*}"
+            run="${spec#*:}"
+            gh api --method GET "repos/$GH_REPO/actions/workflows/$workflow/runs" \
+              -f branch=main -f head_sha="$EXPECTED_SHA" -f event=push -f per_page=20 > "$RUNNER_TEMP/$(basename "$workflow").json"
+            python3 - "$RUNNER_TEMP/$(basename "$workflow").json" "$run" <<'PY'
+          import json, os, sys
+          records = json.load(open(sys.argv[1], encoding="utf-8"))["workflow_runs"]
+          exact = [r for r in records if r["head_sha"] == os.environ["EXPECTED_SHA"] and r["head_branch"] == "main" and r["event"] == "push"]
+          exact.sort(key=lambda r: r["created_at"], reverse=True)
+          assert exact and str(exact[0]["id"]) == sys.argv[2]
+          assert exact[0]["status"] == "completed" and exact[0]["conclusion"] == "success"
+          print("Exact latest successful main run verified:", sys.argv[2])
+          PY
+          done
+          work="$(mktemp -d "$RUNNER_TEMP/omp-preview-XXXXXXXX")"
+          download_artifact() {
+            local id="$1" name="$2" run="$3" bytes="$4" digest="$5" dest="$6"
+            gh api "repos/$GH_REPO/actions/artifacts/$id" > "$work/$id.json"
+            python3 - "$work/$id.json" "$id" "$name" "$run" "$bytes" "$digest" <<'PY'
+          import json, os, sys
+          a = json.load(open(sys.argv[1], encoding="utf-8"))
+          _, _, aid, name, run, size, digest = sys.argv
+          assert str(a["id"]) == aid and a["name"] == name
+          assert not a["expired"] and str(a["size_in_bytes"]) == size
+          assert a["digest"] == "sha256:" + digest
+          r = a["workflow_run"]
+          assert str(r["id"]) == run and r["head_branch"] == "main" and r["head_sha"] == os.environ["EXPECTED_SHA"]
+          print("Exact tested artifact metadata verified:", name)
+          PY
+            gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$dest"
+            test "$(stat -c %s "$dest")" = "$bytes"
+            printf '%s  %s\n' "$digest" "$dest" | sha256sum -c -
+          }
+          download_artifact 18481676247 OMP-Studio-Windows-x64 "$WINDOWS_RUN" 415090781 6506256f3378b8f9248732d5756399f640581cbbcf0aa46129261ea94e6e3818 "$work/app.zip"
+          download_artifact 18481282126 OMP-Studio-Optional-Runtime-Windows-x64 "$WINDOWS_RUN" 198219364 d929d1fdb881f53206e8a4485485210fd8a1a60adb46c02b5d38ea60c4080538 "$work/windows-ext.zip"
+          download_artifact 18480272764 OMP-Studio-Optional-Runtime-Linux-x64 "$LINUX_RUN" 197058326 1832aec554dc2a594e678caff5fb71f41117098044520a84254e913c43f05746 "$work/linux-ext.zip"
+          python3 - "$work" <<'PY'
+          import hashlib, json, os, pathlib, re, shutil, stat, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          out = root / "release"
+          out.mkdir()
+          required = {"OMP-Studio-Windows-x64.msi", "OMP-Studio-Windows-x64.zip", "SHA256SUMS.txt"}
+          permitted = required | {"PORTABLE-SHA256.txt"}
+          def entries(z):
+              items = z.infolist()
+              assert len(items) == len({e.filename for e in items})
+              assert all(not e.is_dir() and e.file_size <= 450_000_000 and not stat.S_ISLNK(e.external_attr >> 16) for e in items)
+              return {e.filename for e in items}
+          def hash_file(p):
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          with zipfile.ZipFile(root / "app.zip") as z:
+              names = entries(z)
+              assert required <= names <= permitted
+              for name in sorted(required):
+                  with z.open(name) as src, (out / name).open("xb") as dst:
+                      shutil.copyfileobj(src, dst, 1024 * 1024)
+          manifest = {}
+          for line in (out / "SHA256SUMS.txt").read_text(encoding="utf-8-sig").splitlines():
+              match = re.fullmatch(r"([a-fA-F0-9]{64})  (OMP-Studio-Windows-x64\.(?:zip|msi))", line)
+              assert match and match[2] not in manifest
+              manifest[match[2]] = match[1].lower()
+          assert set(manifest) == required - {"SHA256SUMS.txt"}
+          assert manifest["OMP-Studio-Windows-x64.zip"] == os.environ["PACKAGE_ZIP_SHA256"]
+          assert str((out / "OMP-Studio-Windows-x64.zip").stat().st_size) == os.environ["PACKAGE_ZIP_BYTES"]
+          for name, digest in manifest.items():
+              assert hash_file(out / name) == digest
+              print("PUBLIC_ASSET", name, (out / name).stat().st_size, digest)
+          names_common = {"STUDIO-RUNTIME-MANIFEST.json", "UPSTREAM-LICENSE.txt", "CODING-AGENT-THIRD-PARTY-NOTICES.txt", "NATIVE-THIRD-PARTY-NOTICES.txt", "studio-runtime-status-proof.log"}
+          markers = ("ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED", "ACTUAL STUDIO NATIVE MCP REVIEWED DISCONNECT ADAPTER VERIFIED", "ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED", "ACTUAL NATIVE ISOLATED MCP RESTART EXACT REVIEW VERIFIED", "ACTUAL NATIVE KNOWN MCP CONNECT EXACT REVIEW VERIFIED", "ACTUAL STUDIO NATIVE MCP REVIEWED RESTART ADAPTER VERIFIED", "ACTUAL STUDIO NATIVE MCP REVIEWED CONNECT ADAPTER VERIFIED", "STUDIO_MCP_STATUS_READ_ONLY_VERIFIED", "STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED", "1 passed; 0 failed")
+          specs = [
+              ("windows-ext.zip", "Windows", "win32-x64", ".exe", int(os.environ["EXPECTED_WIN_RUNTIME_BYTES"]), os.environ["EXPECTED_WIN_RUNTIME_SHA256"], "c+6r0BWhlQzrrpbYLWVVprZahMP6B2sYlqjylE0BCCgRRYeCsuEPTDl/GqbJlOBjJ6sJbCKm1g+B706i7MVAXg=="),
+              ("linux-ext.zip", "Linux", "linux-x64", "", 403831312, "ca7ad5ae257aecc47100df5ea51cfa6bf306862a17f95ced04ae43257db4a7e2", "RyAW0cOBVI+Z9gGrx7/1arGTKGq48P0d/r0RT3xnXeU6a/UwaDtW9rDeIdH/4JA58xAz+ZhHl8zVKt2wW7Fzmw=="),
+          ]
+          for archive, platform, target, suffix, size, digest, native in specs:
+              exe = "omp-studio-runtime-19.9.2-studio.2-" + target + suffix
+              with zipfile.ZipFile(root / archive) as z:
+                  expected = names_common | {exe} | ({"studio-runtime-stock-proof.log"} if platform == "Windows" else set())
+                  assert entries(z) == expected
+                  assert z.getinfo("STUDIO-RUNTIME-MANIFEST.json").file_size < 10000
+                  receipt = json.loads(z.read("STUDIO-RUNTIME-MANIFEST.json"))
+                  assert receipt == {"schema": 1, "scope": "optional independent development runtime; not upstream-signed", "upstream": "7b1cdd452dae9650787ed1a42058ea1ee646d643", "patch_sha256": "b042e360109aa2b18e000340ba8a0b1ef9f839fb7e501b3f4124bf65986f1fce", "native_package_sha512": native, "bun": "1.5.0", "target": target, "file": exe, "size": size, "sha256": digest}
+                  assert z.getinfo(exe).file_size == size
+                  with z.open(exe) as f:
+                      assert hashlib.file_digest(f, "sha256").hexdigest() == digest
+                  for name in names_common - {"STUDIO-RUNTIME-MANIFEST.json", "studio-runtime-status-proof.log"}:
+                      assert 0 < z.getinfo(name).file_size < 10_000_000 and z.read(name).strip()
+                  assert 0 < z.getinfo("studio-runtime-status-proof.log").file_size < 1000000
+                  proof = z.read("studio-runtime-status-proof.log").decode("utf-8-sig")
+                  assert all(marker in proof for marker in markers)
+                  if platform == "Windows":
+                      assert 0 < z.getinfo("studio-runtime-stock-proof.log").file_size < 1000000
+                      stock = z.read("studio-runtime-stock-proof.log").decode("utf-8-sig")
+                      assert all(m in stock for m in ("STOCK_RUNTIME_EXTENSION_ABSENT", "STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED", "1 passed; 0 failed"))
+                  print("Exact optional native binary and proof verified:", exe, size, digest)
+              name = "OMP-Studio-Optional-Runtime-" + platform + "-x64.zip"
+              shutil.copyfile(root / archive, out / name)
+              manifest[name] = hash_file(out / name)
+              print("PUBLIC_ASSET", name, (out / name).stat().st_size, manifest[name])
+          (out / "SHA256SUMS.txt").write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(manifest.items())), encoding="utf-8")
+          print("PUBLIC_ASSET", "SHA256SUMS.txt", (out / "SHA256SUMS.txt").stat().st_size, hash_file(out / "SHA256SUMS.txt"))
+          PY
+          check_main
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing replacement." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            "$work/release/OMP-Studio-Windows-x64.msi" \
+            "$work/release/OMP-Studio-Windows-x64.zip" \
+            "$work/release/OMP-Studio-Optional-Runtime-Windows-x64.zip" \
+            "$work/release/OMP-Studio-Optional-Runtime-Linux-x64.zip" \
+            "$work/release/SHA256SUMS.txt" \
+            --repo "$GH_REPO" --target "$EXPECTED_SHA" \
+            --title "OMP Studio Rust 0.1.15 Windows Preview" --prerelease --generate-notes
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName,targetCommitish,isPrerelease,isDraft,assets,url
