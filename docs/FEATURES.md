@@ -322,3 +322,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [按作用域管理 marketplace 插件实机验收](PLUGIN-SCOPED-GUI-SMOKE.md)：两处同名记录的项目/全局标识准确；取消不写入；启停只改变指定 registry 与锁文件，陈旧配置拒绝执行，不执行扩展。npm 等未支持来源仍保持只读。
 - 原生 Windows 桌面快捷键、终端焦点隔离、拖动分栏与缩放布局（hosted 单一 DPI）实际验证，见 [Windows 快捷键与布局记录](WINDOWS-SHORTCUTS.md)（物理 IME/多 DPI 尚未验证）。
 - 独立安全 Runtime 的实际 Windows 与 Linux Rust adapter 验收，见 [凭据研究](CREDENTIALS.md)。这不是当前常规模式的安全密钥 GUI；新用户专用 OS 凭据初始化与受限图形对话正在单独验证。
+
+0.1.8 最终候选 Linux 本地五项门禁全部通过：195 项常规测试，16 项默认忽略；随后 14 项实际官方 19.9.2 / 隔离 fixture 全部通过，包括明确写入测试完成标记的 marketplace 作用域变更和实际独立安装 Runtime 版本诊断。Linux release 实际原生 1280×850 窗口启动、设置点击与 WM_DELETE_WINDOW 正常退出，63,681,304 bytes，SHA256 `28596acae41a6252da0316cd9799d7d5c01702cf9f6549ea8fafaf4e66a1812c`；[首页](phase10-release-home.png)、[设置](phase10-release-settings.png)。Windows 主发布流程新增实际原生快捷键/布局与实际 scoped plugin adapter 作为回归门禁；安装与升级详情待 CI 完成后补充。

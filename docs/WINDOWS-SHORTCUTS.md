@@ -20,7 +20,7 @@
 
 ## 复现
 
-专用工作流：`.github/workflows/windows-shortcut-probe.yml`；测试位于 `src/composer_native_tests.rs`，仅 Windows 编译、默认忽略。Windows hosted 独立测试目录环境：
+独立验证使用分支专用工作流（见上方成功 CI）；第十版主工作流增加同一原生回归步骤。测试位于 `src/composer_native_tests.rs`，仅 Windows 编译、默认忽略。Windows hosted 独立测试目录环境：
 
 ```powershell
 $root = Join-Path $env:RUNNER_TEMP ("omp-studio-shortcuts-" + [Guid]::NewGuid().ToString("N"))

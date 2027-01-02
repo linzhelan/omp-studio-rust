@@ -143,5 +143,6 @@ cargo build --release --locked
 - [x] 第十轮：真实 GPUI [准确作用域 marketplace 插件](PLUGIN-SCOPED-GUI-SMOKE.md) 启停、取消与陈旧预览拒绝；未支持来源不得执行，另一作用域始终不变。
 - [x] 第十轮：真实 Windows 原生快捷键、ConPTY 焦点、分栏拖动与窗口尺寸验收；物理 DPI 和真实中文 IME 未覆盖。
 - [x] 第十轮：独立严格凭据 Windows/Linux 实际打包及宿主 E2E，通过加密、有限工具审批与凭据失效。
-- [ ] 第十轮：最终全部门禁、0.1.8 安装与上一版升级、完整发布文件摘要。
+- [x] 第十轮：最终 Linux 本地五项门禁 195 常规 + 14 项实际 fixture，实际 release 窗口及正常退出。
+- [ ] 第十轮：0.1.8 主 Windows/Linux CI、安装、上一版升级、完整发布文件摘要。
 - [ ] 新用户专属安全凭据初始化与受限 GUI 真实生命周期；未完成正式安全凭据交付。

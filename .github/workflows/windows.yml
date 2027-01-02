@@ -42,6 +42,18 @@ jobs:
         run: cargo +stable clippy --all-targets --locked
       - name: Run tests
         run: cargo +stable test --locked
+      - name: Actual isolated Studio shortcuts and responsive layout
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("omp-studio-shortcuts-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_SHORTCUT_TEST_ROOT = $root
+          $env:OMP_STUDIO_HOME = Join-Path $root studio
+          $env:PI_CODING_AGENT_DIR = Join-Path $root agent
+          $env:OMP_CODING_AGENT_DIR = $env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked native_studio_shortcuts_layout_probe -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual isolated Studio shortcut/layout probe failed' }
       - name: Build release
         run: cargo +stable build --release --locked
       - name: Package portable application
@@ -52,6 +64,22 @@ jobs:
           $env:OMP_STUDIO_RUNTIME_TEST_BINARY = (Resolve-Path dist/omp.exe).Path
           $env:OMP_STUDIO_RUNTIME_TEST_ROOT = (Resolve-Path .).Path
           cargo +stable test --locked official_native_fixture_install_and_diagnose -- --ignored --nocapture
+      - name: Actual pinned Windows OMP scoped plugin CLI and Studio adapter
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = (Resolve-Path dist/omp.exe).Path
+          if ((Get-Item $runtime).Length -ne 394484480) { throw 'Wrong runtime size' }
+          $sha = (Get-FileHash $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne '0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04') { throw 'Runtime checksum mismatch' }
+          $build = Join-Path $env:RUNNER_TEMP 'plugin-build.jsonl'
+          cargo +stable test --locked --no-run --message-format=json | Set-Content -Encoding utf8NoBOM $build
+          if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
+          $bin = python -c 'import json,sys; a=[x["executable"] for x in map(json.loads,open(sys.argv[1],encoding="utf-8")) if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="omp-studio" and x.get("profile",{}).get("test") and x.get("executable")];assert len(a)==1,a;print(a[0])' $build
+          if ($LASTEXITCODE -ne 0 -or -not $bin) { throw 'Test executable missing' }
+          python scripts/plugin-catalog-smoke.py $runtime --sha256 $sha --adapter-test-bin $bin
+          if ($LASTEXITCODE -ne 0) { throw 'Actual Windows scoped plugin fixture failed' }
       - name: Preserve verified portable package
         shell: pwsh
         run: |
