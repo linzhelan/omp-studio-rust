@@ -23,3 +23,12 @@ Windows 独立 [CI #53224246059](https://github.com/linzhelan/omp-studio-rust/ac
 额外的实际 Studio 主窗口验收是独立的 opt-in Rust test（不会包含在发布程序）：在新建、显式隔离的 `OMP_STUDIO_IME_TEST_ROOT`，且 `OMP_STUDIO_HOME`、`PI_CODING_AGENT_DIR` 均匹配专属测试目录时，运行 `cargo test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture`。测试创建空项目、缺失的合成 Runtime 和两份不同草稿；直接调用正式 `Studio::submit`，再在正式输入框执行键动作，检查无消息、Agent 或标记文字改变；验证同一会话的独立窗口复用、关闭再打开及草稿隔离。该验收结果以单独 CI 记录为准。
 
 后续收紧：测试正式主窗口通用 InputState secondary Enter 不会产生发送，同时正式独立对话窗口也通过真实 marked range 执行 Enter、Ctrl/Cmd+Enter、Shift+Enter、Tab，验证不改变未提交内容或历史。普通 Cmd+Enter 另外通过原生 GPUI example 的合成键动作验收。
+
+### 最终 Windows 原生验收（源码 `9d858abadcb4a92418ea719092da20c780230306`）
+
+[Windows CI #53225366774](https://github.com/linzhelan/omp-studio-rust/actions/runs/53225366774) 全部通过：格式、全部目标编译、真实 GPUI example 执行、正式 Studio 原生测试。
+
+- 两个实际 Windows GPUI InputState 窗口都成功保留合成的 marked text：测试进程拥有的 HWND 收到真实投递的 Win32 WM_KEYDOWN/VK_RETURN 时没有发送；直接合成 Enter/Ctrl+Enter/Shift+Enter/Tab 不改变标记；提交后正常换行、补全、Enter/Ctrl/Cmd+Enter 发送均通过。
+- 正式 Studio 测试（不是 example 仿造窗口）实际创建合成会话，验证直达 `submit`、Enter、Ctrl+Enter、Shift+Enter 以及通用 secondary Enter 事件不产生消息或 Agent；正式独立窗口实际 marked input 的 Enter/Ctrl/Cmd+Enter/Shift+Enter/Tab 不改变标记或发送历史。
+- 正式独立窗口多次打开相同 UUID 时仅保留一份窗口。真实日志 `Existing popout activation: prior main active=true, reused active=true`，验证复用时原生焦点确实从主窗转到既存独立窗；关闭后重开得到不同窗口句柄，独立草稿与主草稿无覆盖。最终正式测试 1 项通过、0 失败、4.56 秒。
+- 此处是 Windows Server 2025 hosted runner 的合成输入验收，不宣称已测试用户物理输入法键盘、真实候选交互、多 DPI 或用户设备。无模型/账号访问，未调用真实运行时。
