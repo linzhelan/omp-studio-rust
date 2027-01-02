@@ -71,3 +71,14 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 [Windows 托管 CI 53222754056](https://github.com/linzhelan/omp-studio-rust/actions/runs/53222754056) 源提交 `a11049117e196ee84b6a442ffc34a47d10532dfa`，job `164817105664` 实际通过 `windows_real_separate_console_has_no_inherited_output_and_exact_args`（1 passed、0 failed、1.08 秒，含测试日志工件）。小型合成程序核对三个 Console 标准句柄、独立 argv/cwd 及退出值；不运行官方登录、不访问生产 OAuth 或真实凭据。验证原生进程边界，不证明官方凭据存储安全。
 
 最终 0.1.5 Linux release 原生点击验收已实际截图：[模型配置首屏的账号入口](phase7-release-models.png)。使用隔离空配置，无联网登录、无真实凭据。
+
+## 独立 Phase11 严格 Runtime：真实打包与 Windows Rust 适配器验收
+
+此处记录独立的实验性分支和制品，不是官方 OMP 发行，也不意味着当前 Studio 自动安装、替换或接受真实 GUI 密钥。
+
+- [实验性严格 Runtime 独立非最新预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase11)：[实际 Windows/Linux 打包验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748)，两平台通过隔离系统凭据库、明确指定 OpenAI-completions 模型、真实流式响应、受限逐次批准文件读写/拒绝、历史恢复、凭据失效停止；六次预期测试模型 POST，零其他代理尝试或目录发现请求。
+- [实际 Windows Rust adapter E2E](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230014323/job/164840638540)：真实打包 PE，Windows 托管一次性系统凭据库，真实加密导入、精确 profile/session/readiness、流式模型与文件读写逐次审批、拒绝及凭据失效拒绝下一请求，1/1 通过（139.20 秒）；三项普通 gate/route 测试通过。合成密钥未明文落盘或进入工具环境。
+- 已对公开发行文件及所有证据实际完整下载并独立验证 SHA256。Windows PE 394653184 bytes，`d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42`；Linux ELF 394193424 bytes，`7dfe7b2926f53361c09a27634784dd732dcd1afc2b62f10951a64dec6b8a4f27`；发行 SHA256SUMS 651 bytes，`58a71ecacbe1ab0a2999c8391574a189609415f0a997f53ab1b64f89a79518ba`。发行附有确切源码补丁、配方、许可证/第三方 notices 与 CI 溯源记录。**这些是未签名的实验性字节，不是安全沙箱或操作系统隔离证明。**
+- 安全模式只允许已明确配置的 OpenAI-completions 端点，限制真实文件读写及逐次授权，Shell/MCP/扩展不受该模式支持，不能冒充完整 OMP 工具面。当前严格 profile 要求可验证的现有 OS vault key；新用户专属 vault 建立、独立 GUI 配置和实际受限对话工作流仍在验收中。普通官方 Runtime 不会被静默替换、旧配置/数据库不会自动迁移。不要把实验性 exe 覆盖现有 stock OMP 或对真实账号随意尝试。
+
+在受保护图形化工作流实际通过发布门禁前，应用不开放正式密钥录入。真实商业账户和用户设备尚未测试。
