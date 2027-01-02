@@ -73,3 +73,19 @@ MCP 页面将“当前会话能力”“原生配置”和“独立连接测试�
 ## 0.1.14 可选 Runtime 扩展
 
 默认官方 OMP 19.9.2 不改变。用户可以明确选择单独编译、独立校验摘要的 Studio Runtime 开发版；它不是上游官方签名版，也不属于严格模式。设置显示原生管理器的真实会话连接观察与上次 Host 报告，不能用 PID 或工具数量推导在线状态。只有已核验的单个已配置、已连接、独占 stdio 链路支持明确审核后二次确认断开，原生审核一次性且过期、拒绝共享或忙碌状态。操作仅影响当前连接，不修改配置、不主动连接、启动、重启、执行工具或强制杀进程。详见 [Runtime 扩展](../runtime-extension/README.md)。
+
+### 0.1.14 发行与验收（2027-01-03）
+
+已发布 [Windows 预览版 0.1.14](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d5760405)，对应源码 `d57604052be639eec2538e1b2be6f79c766051fe`。安装包和便携包都保留官方 OMP 默认 Runtime；可选开发版独立下载，不会自动安装或覆盖官方文件。
+
+- [Windows x64 MSI 安装包](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d5760405/OMP-Studio-Windows-x64.msi)
+- [Windows x64 便携版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d5760405/OMP-Studio-Windows-x64.zip)
+- [Windows x64 可选 Runtime](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d5760405/OMP-Studio-Optional-Runtime-Windows-x64.zip)
+- [Linux x64 可选 Runtime](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d5760405/OMP-Studio-Optional-Runtime-Linux-x64.zip)
+- [SHA-256 校验清单](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-d5760405/SHA256SUMS.txt)
+
+启用需先完成任务、正常断开现有 OMP 会话，解压可选 Runtime 到独立目录（Linux 为解压的二进制赋予执行权限），在设置的 oh-my-pi Runtime 页面填写「运行时完整路径（留空自动查找）」并点击「保存并检查」。准备一个普通会话，在 MCP 页面刷新「当前会话 MCP 能力」。仅满足单连接断开条件时提供审核及确认按钮；恢复默认使用留空后再次保存检查。可选版本未经上游官方签名，只用于明确选择的普通模式。
+
+实际验收： [Windows](https://github.com/linzhelan/omp-studio-rust/actions/runs/53323496309) 265 项测试、[Linux](https://github.com/linzhelan/omp-studio-rust/actions/runs/53323496392) 279 项测试通过，各有 31 项默认忽略的环境相关测试；实际隔离 stock 兼容、可选 Runtime 原生状态/审核/断开 Rust 适配器与正常临时目录清理均通过。Linux 14/14 官方 Runtime fixtures 通过。Windows 真实 MSI 安装/卸载及从 0.1.13 升级保留本地资料通过。未用真实账户或外部 MCP 服务；本次新增界面并未单独完成 Windows 人工点击验收。最终 Windows hosted 性能测试首个可见窗口 91.6 ms（非首帧），工作集约 52.4 MiB；非前台阶段未获得有效焦点控制，结果不完整。
+
+[发行发布验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53325400902) 核对上述精确 CI 产物、两个可选 Runtime 的 manifest、二进制摘要、许可及原生测试证明后发布。公开下载五个文件后重新计算完整 SHA-256，全部与清单及发行日志相符。
