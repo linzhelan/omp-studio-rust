@@ -1,6 +1,6 @@
 # Dedicated strict v2 profile chooser — Phase 15 development candidate
 
-Status: reviewed next-version development source; not yet in a new released installer, and no production gate change or new runtime approval. The already-reviewed exact Phase 14 Windows PE remains the sole native fixture input (394700800 bytes, SHA-256 `8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f`).
+Status: shipped in the 0.1.10 Windows preview after combined native verification and final release gates; no new runtime pin or production gate changes. The already-reviewed exact Phase 14 Windows PE remains the sole native fixture input (394700800 bytes, SHA-256 `8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f`).
 
 ## User flow
 

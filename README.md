@@ -10,7 +10,7 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 ## Windows 快速开始
 
-1. 第十一版 **0.1.9 Windows 预览已发布**：[MSI 安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-f2dc085e/OMP-Studio-Windows-x64.msi)、[ZIP 免安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-f2dc085e/OMP-Studio-Windows-x64.zip)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-f2dc085e/SHA256SUMS.txt)。实际 Windows 安装/卸载、0.1.8 → 0.1.9 升级保留数据、生产程序入口及完整发布文件校验均通过。无需自行安装 Rust、Node.js 或 Bun；安装前保存文件并结束旧任务。详情见 [Windows 发布列表](https://github.com/linzhelan/omp-studio-rust/releases)。
+1. 第十二版 **0.1.10 Windows 预览已发布**：[MSI 安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/OMP-Studio-Windows-x64.msi)、[ZIP 免安装版](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/OMP-Studio-Windows-x64.zip)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-617b0d47/SHA256SUMS.txt)。实际 Windows 安装/卸载、0.1.9 → 0.1.10 升级保留数据、生产程序入口及完整发布文件校验均通过。无需自行安装 Rust、Node.js 或 Bun；安装前保存文件并结束旧任务。详情见 [Windows 发布列表](https://github.com/linzhelan/omp-studio-rust/releases)。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 模型与服务商 → 登录内置服务商 / 管理账号」。在 Runtime / 账号页主动读取官方服务商，选择具体提供商并确认后，Studio 交由独立控制台或系统终端处理官方登录，不捕获登录输入输出；平台不支持时可复制官方命令手动运行。完成后明确刷新官方账号清单，随后新建对话。官方存储仍可能回退明文。
@@ -19,13 +19,13 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 启用工具的会话默认使用 OMP 原生「每次询问」审批；可显式选择遵循已有 OMP 权限设置。工具可能执行命令、修改项目并连接外部服务。只想聊天时，在「设置」中选「仅对话」再新建会话。 仅对话不等同于秘密隔离，主动调用原生 shell/MCP 等指令仍可能启动子进程；环境变量凭据可能被继承，只使用完全可信的配置。发送附件和提示会将内容交给所选模型。请勿附带密钥。
 
-## 独立安全凭据配置（0.1.9 实验预览）
+## 独立安全凭据配置（0.1.9 起可选实验模式）
 
-Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式生产程序入口与安装升级验收已通过。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md) 与 [实际生产程序安全设置入口](docs/screenshots/windows-019-production-strict-settings.png)。
+Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式生产程序入口与安装升级验收已通过。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md) 与 [0.1.10 实际生产程序安全设置入口](docs/screenshots/windows-0110-production-strict-settings.png)。
 
-下一版开发中：独立专用配置可在图形界面浏览，并逐项核对路由后无需重新输入密钥打开会话。此功能已通过独立及合并后真实 Windows 原生测试、双平台五项 Cargo 验收，但尚未进入 0.1.9 下载包。参见[真实测试与截图](docs/STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
+0.1.10 增强：独立专用配置可在图形界面浏览，并逐项核对路由后无需重新输入密钥打开会话。此功能已通过独立及合并后真实 Windows 原生测试、双平台五项 Cargo 验收，并随 0.1.10 预览提供。参见[真实测试与截图](docs/STRICT-PROFILE-CHOOSER-UI-WINDOWS.md)。
 
-独立对话窗口的 `@` 文件与文件夹补全也已通过 Windows/Linux 原生窗口测试，下一版可无需切回主窗口完成引用。详见[使用与双平台验证](docs/POPOUT-REFERENCES.md)。
+独立对话窗口的 `@` 文件与文件夹补全也已通过 Windows/Linux 原生窗口测试，0.1.10 无需切回主窗口完成引用。详见[使用与双平台验证](docs/POPOUT-REFERENCES.md)。
 
 模型与服务商配置新增保存及删除审核，显示依赖情况，保护正在使用的会话和默认模型，并拒绝过时配置；真实 Windows/Linux 双平台验收已通过，详见[实际操作与验收](docs/PROVIDER-LIFECYCLE.md)。
 

@@ -1,0 +1,15 @@
+{
+  "normal_exit": true,
+  "expected_gate": "Enabled",
+  "entry_opened": true,
+  "profile_runtime_download_absent": true,
+  "synthetic_project_and_bundled_runtime_unchanged": true,
+  "dpi": 96,
+  "dedicated_vault_target_count": 0,
+  "bundled_runtime_sha256": "0FA3F975F36B6A82BDF4D5B5BB0DD9250E88934A2F599F7C180481D374735E04",
+  "visible_gate_notice_verified": false,
+  "stock_vault_target_count": 0,
+  "package_exe_sha256": "E0319F8451F4D9AA24A608D02CF16742E70A8E3132172813441AB9D840D36FA5",
+  "ambient_proxy_attempts": 0,
+  "exact_outbound_firewall_fence": true
+}
