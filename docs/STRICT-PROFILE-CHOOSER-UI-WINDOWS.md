@@ -26,3 +26,13 @@ The list does not read DB contents, start the runtime, call vault/status, open a
 - Verified summary: `actualProfileChooserReuse=true`, `restrictedSession=true`, 9 synthetic loopback model requests, zero model directory/blocked-proxy requests, one empty request/no retry, no persisted synthetic key/master, stock credential slot empty initially/finally, vault loss refused, production gate false and real-user credentials false. No commercial model or real user account was contacted.
 
 This establishes the positive existing-profile native fixture path for the isolated candidate, not approval of a new runtime, release, or broad production rollout. Multi-profile chooser usability and ordinary real-user platform behavior have not been independently exercised in this hosted native test; the host-only tests cover bounded omissions, protected ACLs, exact selection identity and read-only behavior.
+
+### Preserved native chooser screenshots
+
+These are unmodified PNG files copied byte-for-byte from verified artifact 18452719507, which uses only synthetic hosted fixture data: an ephemeral local runner project path, loopback endpoint, synthetic provider/model and a disposable random profile identity. Screenshots show no API key, vault master, actual user's filesystem, account, or credentials.
+
+| Actual native view | Preview | SHA-256 |
+| --- | --- | --- |
+| Local metadata-only chooser | [PNG](screenshots/strict-profile-chooser-16-native-list.png) | `5c04d31fca98314a82d84cd1331b0aedc59835d5cc208ba4af8a02f8f1fc7e14` |
+| Explicit route review after row choice | [PNG](screenshots/strict-profile-chooser-17-native-route-review.png) | `b2cb276bf40a52ba2c167fa9b3293d54994eed8c1687fab3ad6471b7731cf4b4` |
+| Existing profile, separate no-key open action | [PNG](screenshots/strict-profile-chooser-18-native-no-key-open.png) | `e68c7057e857f12f563d4e0d2dba1605866663ee19a59379e9c332370074a685` |
