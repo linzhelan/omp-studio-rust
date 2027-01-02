@@ -1,0 +1,61 @@
+Observed native state: install_initial
+Clicked native control: strict-check-installed
+Observed native state: install_missing
+Clicked native control: strict-download
+Observed native state: install_download_ready
+Clicked native control: strict-download-install
+Observed native state: install_verified
+Clicked native control: strict-configure-after-install
+Observed native state: config_form
+Clicked native control: strict-review
+Observed native state: config_review
+Clicked native control: strict-preflight
+Observed native state: config_bootstrap
+Clicked native control: strict-create
+Observed native state: config_import_review
+Clicked native control: strict-entry-consent
+Observed native state: config_key_entry
+Clicked native control: strict-masked-entry
+Observed native state: config_key_entry
+Observed native state: config_key_entry
+Observed native state: config_key_entry
+Clicked native control: strict-submit
+Observed native state: config_complete
+Clicked native control: strict-copy-profile
+Clicked native control: strict-launch-session
+Observed native state: session_window_open
+Captured native strict session state: capture_empty_warning
+Captured native strict session state: capture_write_review
+Captured native strict session state: capture_vault_loss
+Observed native state: session_verified
+ACTUAL WINDOWS GUI SESSION FLOW VERIFIED
+
+
+running 1 test
+test settings::strict_install_ui::tests::native_windows_strict_install_import_session_fixture ... hosted strict session phase: {"phase":"factory_start","failure":null}
+hosted strict session previous lease released
+hosted strict session runtime fingerprint verified at 5016ms
+hosted strict session profile/status verified at 5124ms
+hosted strict session isolated fixture proxy verified
+hosted strict session final native vault status verified
+hosted strict session phase: {"phase":"child_spawned","failure":null}
+hosted strict session phase: {"phase":"child_ready_verified","failure":null}
+hosted strict session phase: {"phase":"child_state_verified","failure":null}
+hosted strict session ready at 15561ms
+hosted strict session phase: {"phase":"factory_ready","failure":null}
+hosted strict session phase: {"phase":"ui_ready","failure":null}
+actual hosted native strict session startup attested
+actual hosted native strict text delta and final message verified
+actual native GUI empty-output warning persisted after settled; next prompt only explicit
+hosted strict session phase: {"phase":"capture_empty_warning","failure":null}
+hosted strict session phase: {"phase":"capture_write_review","failure":null}
+actual hosted native strict linked read, denied write, exact acknowledged write verified
+hosted strict session phase: {"phase":"worker_failed","failure":"Refused"}
+actual hosted native strict vault loss/no fallback/no write verified
+hosted strict session phase: {"phase":"capture_vault_loss","failure":null}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 221 filtered out; finished in 126.96s
+
+
+BUNDLED STRICT GUI E2E VERIFIED: actual reviewed Windows PE, native install, fresh dedicated per-profile vault, masked import, restricted session, refusal and zero stock changes.
