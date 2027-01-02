@@ -31,6 +31,10 @@ mod strict_acl;
 #[cfg(windows)]
 #[path = "strict_lease.rs"]
 mod strict_lease;
+#[path = "strict_profile_chooser.rs"]
+mod strict_profile_chooser;
+#[allow(unused_imports)]
+pub(crate) use strict_profile_chooser::{ProfileChoiceReview, ProfileChooser, ProfileSummary};
 const MAX_OUTPUT: usize = 8192;
 const MAX_SECRET: usize = 8192;
 const MAX_IMPORT: usize = 16384;

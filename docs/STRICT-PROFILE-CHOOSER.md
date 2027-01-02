@@ -1,0 +1,14 @@
+# 下一阶段可用性：专用 v2 配置选择器（只读 host API）
+
+本独立分支基于已审核 Phase14 Windows 安装 pin 源码 `04040c3319e7ba814e04401741104a14aeeb826e`，不修改当前 GUI/生产门禁/默认 runtime。用户无需记住 64 hex ID 或手抄 provider/model/endpoint。仅未来 GUI 在用户明确点击“已有专用配置”时，通过后台 worker 调用 `ProfileChooser::enumerate_explicit(studio_home)`。它使用当前 reviewed Windows v2 exact pin **metadata only**，不下载或打开运行时，不创建目录，不开启进程，不读 OS vault、native status、系统 key，不获取 profile lock 或访问 referenced project。仅检查 `agent.db` 的存在/普通文件 type metadata（拒绝 reparse/symlink/缺失），不打开内容/读字节，也不核验凭据有效性。目录/manifest/route 均只读，绝不修复/迁移/删除。
+
+## 列表 & 确认
+
+- `ProfileChooser::rows()->&[ProfileSummary]`: 仅 16-hex ID **suffix**、系统报告 manifest creation time（可选、非可信凭据创建时间）及固定“本地清单和公开路由已核验；系统凭据未检查”状态；没有 raw provider/model/endpoint/project/full ID getter，没有 Debug/Serialize。最多扫描256 entries、64 valid rows；超过上限失败关闭不发部分列表；未知/损坏/重复显示 suffix 候选不列出，只有 generic `omitted_count()`。系统时间可能不准，默认按创建时间 descending+suffix 排序。
+- 仅 `choose(index)` 显式选择已显示 row 后，重新核验 Studio/base/profiles 以及选中 profile/agent 的目录 object ID、exact manifest digest、route identity/bytes and release pin。返回仅此时可见的 `ProfileChoiceReview::{profile_id,project,selection,into_parts}`（public route 可含误贴文字，禁止日志/自动显示在列表），含 exact Selection 用于单独 review。再次确认后才由现有 `Manager::production(...).open_existing(id,project,&reviewed)` 进行真实路径/vault status/独占锁核验。Chooser 自身不会打开或恢复 native session。
+- 仅 `strict-managed-v2/profiles`，canonical non-reparse Windows protected DACL host dirs，exact schema3 release/source/digest/profile ID、public route deterministic hash，bounded ≤8192 manifest/model/config read、no-follow handle identity+link count、same-route immutable public file checks；拒绝 alias, hardlink, unknown overlay 等。Windows 短时读取期间持 no-delete 目录 handle/deny-write-delete 公开文件 handle；保存目录 ID 并在用户选择时重新比较。Unix synthetic uses O_NOFOLLOW/dev+ino, no hardlink/writable public files. 不持 profile lock 或跨用户思考时间保留文件 handle。不宣称阻止 OS admin or malicious same-user / unrelated ancestor namespace races。Lexical project check only, no project disk access; actual open_existing will recheck physical path.
+- 如果旧 v1、异常 ACL/route/manifest/未知 profile，fail closed（不会暴露 raw error/路径或修复），不 fallback 到 v1/stock。不存在 base/profile tree 返回空而不创建。
+
+## 验证
+
+Unix actual independent adapter harness 6 chooser tests passed, Windows GNU all-targets typecheck/fmt checked; tests manually generate isolated protected synthetic metadata, *no runtime installed*, no vault. Covers valid list with exact selected model/project and no auto project resolve/native file/lock access; duplicate suffix, absent tree and scan bound, schema/release/hash/oversize/overlay/hardlink invalid omitted, symlink refusal, changed manifest/route/replace same-content directory or parent revalidation. Windows test uses exclusive credential DB handle and only metadata queries, proves no DB content open; actual synthetic protected DACL/broad ACL and no repair test. Actual full Studio Windows CI pending. No production gate or GUI change, next iteration integration separate.

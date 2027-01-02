@@ -1,0 +1,44 @@
+name: Dedicated v2 explicit read-only profile chooser
+on:
+  push:
+    branches: [phase14-dedicated-profile-chooser]
+    paths: ["src/rpc/strict_profile_chooser*.rs", "src/rpc/strict_runtime.rs", ".github/workflows/strict-profile-chooser.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-profile-chooser-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase14-dedicated-profile-chooser'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Actual Studio protected chooser metadata tests, no runtime or vault
+        shell: pwsh
+        run: |
+          cargo +stable test --locked strict_profile_chooser -- --nocapture | Tee-Object strict-profile-chooser.log
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          if (-not (Select-String -Path strict-profile-chooser.log -SimpleMatch '6 passed; 0 failed')) {exit 1}
+          if (-not (Select-String -Path strict-profile-chooser.log -SimpleMatch 'broad_existing_acl_is_omitted_and_unsafe_parent_is_refused_without_rewriting ... ok')) {exit 1}
+          if (-not (Select-String -Path strict-profile-chooser.log -SimpleMatch 'public_listing_is_explicit_bounded_and_no_runtime_vault_or_project_access ... ok')) {exit 1}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-profile-chooser-test-log
+          path: strict-profile-chooser.log
