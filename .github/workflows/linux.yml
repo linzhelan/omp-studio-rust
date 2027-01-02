@@ -154,6 +154,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -B scripts/test-studio-mcp-cleanup.py
           ext="$RUNNER_TEMP/studio-runtime-ext"
           runtime="$ext/omp-studio-runtime-19.9.2-studio.1-linux-x64"
           sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$ext/STUDIO-RUNTIME-MANIFEST.json")"
@@ -169,6 +170,7 @@ jobs:
           grep -F 'ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED' studio-runtime-status-proof.log
           grep -F 'STUDIO_MCP_STATUS_READ_ONLY_VERIFIED' studio-runtime-status-proof.log
           grep -F 'ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED' studio-runtime-status-proof.log
+          grep -F 'STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED' studio-runtime-status-proof.log
       - name: Preserve exact separately tested Runtime files
         shell: bash
         run: |

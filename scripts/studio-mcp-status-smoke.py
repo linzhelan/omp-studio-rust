@@ -6,14 +6,50 @@ acceptance should additionally use a loopback-only namespace/firewall.
 """
 from __future__ import annotations
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import importlib.util
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
 import time
 import uuid
+
+def cleanup_fixture(directory, *, windows=sys.platform == "win32", timeout=30.0):
+    # Windows may still hold the embedded native addon briefly while the
+    # isolated daemon exits. Wait for normal release; never ignore a lock,
+    # terminate unrelated processes, or erase data outside this temp root.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            directory.cleanup()
+            return
+        except PermissionError:
+            remaining = deadline - time.monotonic()
+            if not windows or remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+
+@contextmanager
+def fixture_directory(prefix):
+    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield Path(directory.name)
+    finally:
+        cleanup_fixture(directory)
+        assert not Path(directory.name).exists(), "Fixture directory was not removed"
+
+
+def isolated_fixture(module, root):
+    project, marker, unexpected, env = module.fixture(root)
+    # The upstream daemon is profile-independent by default. The fixture
+    # owns its endpoint and allows normal short idle shutdown instead.
+    env["OMP_DAEMON_DIR"] = str(root / "daemon")
+    env["OMP_DAEMON_IDLE_GRACE_MS"] = "1000"
+    return project, marker, unexpected, env
+
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
@@ -34,8 +70,8 @@ def main():
     spec = importlib.util.spec_from_file_location("mcp_session_fixture", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    with tempfile.TemporaryDirectory(prefix="studio-mcp-status-") as tmp:
-        project, marker, unexpected, env = module.fixture(Path(tmp))
+    with fixture_directory("studio-mcp-status-") as tmp:
+        project, marker, unexpected, env = isolated_fixture(module, tmp)
         sid = str(uuid.uuid4())
         rpc = module.Rpc(runtime, project, env, sid)
         def request_expect(kind, expected=True, **params):
@@ -59,7 +95,11 @@ def main():
             while time.monotonic() < deadline:
                 state, _ = rpc.request("get_state")
                 if args.stock:
+                    # Wait for actual settled native MCP metadata before the
+                    # graceful exit, rather than closing mid-initialization.
+                    state, _, _, _ = module.observe(rpc)
                     assert "studioMcp" not in state, "Stock Runtime unexpectedly reports extension"
+                    assert marker.exists(), "Stock fixture did not start"
                     print("STOCK_RUNTIME_EXTENSION_ABSENT")
                     break
                 observation = state.get("studioMcp")
@@ -105,8 +145,8 @@ def main():
         finally:
             rpc.cleanup()
     if args.studio_test_binary:
-        with tempfile.TemporaryDirectory(prefix="studio-mcp-rust-") as tmp:
-            project, marker, unexpected, env = module.fixture(Path(tmp))
+        with fixture_directory("studio-mcp-rust-") as tmp:
+            project, marker, unexpected, env = isolated_fixture(module, tmp)
             env["OMP_STUDIO_MCP_TEST_RUNTIME"] = str(runtime)
             env["OMP_STUDIO_MCP_TEST_PROJECT"] = str(project)
             if not args.stock:
@@ -126,6 +166,7 @@ def main():
                 if args.exercise_disconnect:
                     assert "ACTUAL STUDIO NATIVE MCP REVIEWED DISCONNECT ADAPTER VERIFIED" in completed.stdout
             assert marker.exists() and not unexpected.exists()
+    print("STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED", flush=True)
 
 if __name__ == "__main__":
     main()

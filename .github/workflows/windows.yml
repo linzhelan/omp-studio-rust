@@ -292,6 +292,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          python -B scripts/test-studio-mcp-cleanup.py
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture cleanup regression failed' }
           $ext = Join-Path $env:RUNNER_TEMP 'studio-runtime-ext'
           $runtime = (Resolve-Path (Join-Path $ext 'omp-studio-runtime-19.9.2-studio.1-win32-x64.exe')).Path
           $receipt = Get-Content (Join-Path $ext 'STUDIO-RUNTIME-MANIFEST.json') -Raw | ConvertFrom-Json
@@ -307,9 +309,9 @@ jobs:
             New-NetFirewallRule -Name $stockRule -DisplayName $stockRule -Direction Outbound -Action Block -Program $stock -Profile Any -Enabled True | Out-Null
             if ((Get-NetFirewallRule -Name $rule).Enabled -ne 'True' -or (Get-NetFirewallRule -Name $stockRule).Enabled -ne 'True') { throw 'Fixture outbound fence unavailable' }
             python scripts/studio-mcp-status-smoke.py --runtime $stock --sha256 $stockSha --stock --studio-test-binary $env:STUDIO_TEST_BINARY 2>&1 | Tee-Object -FilePath studio-runtime-stock-proof.log
-            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-stock-proof.log -SimpleMatch 'STOCK_RUNTIME_EXTENSION_ABSENT')) { throw 'Stock Runtime fallback failed' }
+            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-stock-proof.log -SimpleMatch 'STOCK_RUNTIME_EXTENSION_ABSENT') -or -not (Select-String -Path studio-runtime-stock-proof.log -SimpleMatch 'STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED')) { throw 'Stock Runtime fallback failed' }
             python scripts/studio-mcp-status-smoke.py --runtime $runtime --sha256 $sha --studio-test-binary $env:STUDIO_TEST_BINARY --exercise-disconnect 2>&1 | Tee-Object -FilePath studio-runtime-status-proof.log
-            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'STUDIO_MCP_STATUS_READ_ONLY_VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED')) { throw 'Extended Runtime actual read-only fixture failed' }
+            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'STUDIO_MCP_STATUS_READ_ONLY_VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED')) { throw 'Extended Runtime actual read-only fixture failed' }
           } finally {
             Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
             Remove-NetFirewallRule -Name $stockRule -ErrorAction SilentlyContinue
