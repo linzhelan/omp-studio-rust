@@ -71,5 +71,10 @@ jobs:
           export PI_CODING_AGENT_DIR="$root/agent"
           export OMP_CODING_AGENT_DIR="$root/agent"
           export LIBGL_ALWAYS_SOFTWARE=1
-          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          fi
+          test -f "$VK_ICD_FILENAMES"
           xvfb-run -a -s '-screen 0 1440x1000x24' cargo +stable test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture

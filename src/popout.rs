@@ -151,6 +151,15 @@ pub(crate) fn probe_input(root: AnyView, cx: &App) -> Result<Field> {
 impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
+        let token = chat::composer::current(&self.input, cx);
+        if self.reference_search.as_ref().is_some_and(|search| {
+            token.as_ref() != Some(&search.token)
+        }) {
+            // Invalidate immediately when the text no longer contains the
+            // searched token. An old worker may finish, but cannot attach
+            // its result to a later request.
+            self.reference_search = None;
+        }
         let i = self.session;
         self.studio.update(cx, |s, cx| {
             if let Some(session) = s
@@ -272,16 +281,14 @@ impl Popout {
         });
         self.reference_running = true;
         let query = query.clone();
-        let executor = cx.background_executor().clone();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                chat::references::search(&project, &query)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("文件引用搜索线程异常终止")))
+        });
         cx.spawn(async move |this, cx| {
-            let result = executor
-                .spawn(async move {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        chat::references::search(&project, &query)
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("文件引用搜索线程异常终止")))
-                })
-                .await;
+            let result = task.await;
             let _ = this.update(cx, |p, cx| {
                 p.reference_running = false;
                 if let Some(search) = p.reference_search.as_mut() {
