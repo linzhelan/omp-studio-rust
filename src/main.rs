@@ -404,14 +404,6 @@ impl Studio {
                     }
                     cx.notify();
                 }
-                if id == "prompt"
-                    && matches!(ev, InputEvent::PressEnter { secondary: true })
-                    && this.session.is_some()
-                {
-                    let r = this.submit(w, cx);
-                    this.report(r);
-                    cx.notify();
-                }
                 if matches!(ev, InputEvent::PressEnter { secondary: false }) {
                     let r = match id {
                         "filter" => {

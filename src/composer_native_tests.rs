@@ -106,7 +106,18 @@ fn native_studio_submit_marked_input_probe() {
                     let field=s.fields["prompt"].clone();
                     ensure!(s.store.sessions[i].messages.is_empty()&&s.agents.is_empty(),"actual key action sent marked input");
                     ensure!(field.read(cx).value().as_ref()=="候选文字🙂"&&composer_is_composing(&field,w,cx),"actual key action mutated marked text");
-                    field.update(cx,|input,cx|gpui::EntityInputHandler::replace_text_in_range(input,None,"主草稿",w,cx));
+                    Ok(())
+                }))??;
+                // Generic Input Enter can replace a marked range before emitting
+                // its legacy event. It must never serve as a second send route.
+                handle.update(cx,|_,w,cx|{
+                    w.dispatch_action(Box::new(gpui_component::input::Enter{secondary:true}),cx);
+                })?;
+                Timer::after(Duration::from_millis(150)).await;
+                handle.update(cx,|_,w,cx|studio.update(cx,|s,cx|->Result<()>{
+                    ensure!(s.store.sessions[i].messages.is_empty()&&s.agents.is_empty(),"generic secondary Enter emitted a send");
+                    let field=s.fields["prompt"].clone();
+                    field.update(cx,|input,cx|input.set_value("主草稿",w,cx));
                     s.keep_draft(cx);
                     popout::open(i,cx)?;
                     Ok(())
@@ -115,6 +126,31 @@ fn native_studio_submit_marked_input_probe() {
                 let first=handle.update(cx,|_,_,cx|->Result<AnyWindowHandle>{
                     ensure!(cx.windows().len()==2,"first independent window did not open");
                     studio.read(cx).popout_windows.get(&id).copied().context("first live handle missing")
+                })??;
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    field.update(cx,|input,cx|{
+                        input.focus(w,cx);
+                        gpui::EntityInputHandler::replace_and_mark_text_in_range(input,Some(0.."独立草稿".encode_utf16().count()),"独立候选🙂",None,w,cx);
+                    });
+                    ensure!(composer_is_composing(&field,w,cx),"popout prompt lacks marked range");
+                    Ok(())
+                })??;
+                Timer::after(Duration::from_millis(150)).await;
+                first.update(cx,|_,w,cx|->Result<()>{
+                    for key in ["enter","ctrl-enter","cmd-enter","shift-enter","tab"] {
+                        w.dispatch_keystroke(Keystroke::parse(key)?,cx);
+                    }
+                    Ok(())
+                })??;
+                Timer::after(Duration::from_millis(180)).await;
+                first.update(cx,|root,w,cx|->Result<()>{
+                    let field=popout::probe_input(root,cx)?;
+                    let s=studio.read(cx);
+                    ensure!(s.store.sessions[i].messages.is_empty()&&s.agents.is_empty(),"actual popout sent marked text");
+                    ensure!(field.read(cx).value().as_ref()=="独立候选🙂"&&composer_is_composing(&field,w,cx),"actual popout mutated marked text");
+                    field.update(cx,|input,cx|gpui::EntityInputHandler::replace_text_in_range(input,None,"独立草稿",w,cx));
+                    Ok(())
                 })??;
                 handle.update(cx,|_,w,_|w.activate_window())?;
                 Timer::after(Duration::from_millis(160)).await;

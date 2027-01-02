@@ -224,6 +224,9 @@ async fn exercise(
         field.update(cx,|input,cx|input.set_value("再次发送",w,cx));
         w.dispatch_keystroke(Keystroke::parse("ctrl-enter")?,cx);
         ensure!(view.read(cx).sent==["中文🙂\n","再次发送"],"ordinary Ctrl+Enter did not send committed text once");
+        field.update(cx,|input,cx|input.set_value("平台修饰键发送",w,cx));
+        w.dispatch_keystroke(Keystroke::parse("cmd-enter")?,cx);
+        ensure!(view.read(cx).sent==["中文🙂\n","再次发送","平台修饰键发送"],"ordinary Cmd+Enter did not send committed text once");
         println!("{title}: marked Enter/Ctrl+Enter/Shift+Enter/Tab unchanged; committed newline/completion/send passed");
         Ok(())
     })??;
@@ -248,7 +251,7 @@ fn main() {
                 exercise(cx, second, second_view.clone(), &title2).await?;
                 main.update(cx, |_, _, cx| {
                     ensure!(
-                        main_view.read(cx).sent.len() == 2,
+                        main_view.read(cx).sent.len() == 3,
                         "other window altered main send count"
                     );
                     Ok(())

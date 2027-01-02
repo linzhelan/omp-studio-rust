@@ -96,15 +96,11 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                         .placeholder("发送给此会话…")
                         .default_value(initial.clone())
                 });
-                cx.subscribe_in(
-                    &input,
-                    w,
-                    |panel, _, event: &InputEvent, w, cx| match event {
-                        InputEvent::Change => panel.keep_draft(cx),
-                        InputEvent::PressEnter { secondary: true } => panel.send(w, cx),
-                        _ => {}
-                    },
-                )
+                cx.subscribe_in(&input, w, |panel, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        panel.keep_draft(cx);
+                    }
+                })
                 .detach();
                 let scroll = ScrollHandle::new();
                 scroll.scroll_to_bottom();
@@ -125,6 +121,19 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
         s.popout_windows.insert(id, handle.into());
     });
     Ok(())
+}
+#[cfg(test)]
+pub(crate) fn probe_input(root: AnyView, cx: &App) -> Result<Field> {
+    let root = root
+        .downcast::<Root>()
+        .map_err(|_| anyhow::anyhow!("popout root mismatch"))?;
+    let panel = root
+        .read(cx)
+        .view()
+        .clone()
+        .downcast::<Popout>()
+        .map_err(|_| anyhow::anyhow!("popout view mismatch"))?;
+    Ok(panel.read(cx).input.clone())
 }
 impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
