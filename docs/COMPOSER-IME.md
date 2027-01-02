@@ -32,3 +32,22 @@ Windows 独立 [CI #53224246059](https://github.com/linzhelan/omp-studio-rust/ac
 - 正式 Studio 测试（不是 example 仿造窗口）实际创建合成会话，验证直达 `submit`、Enter、Ctrl+Enter、Shift+Enter 以及通用 secondary Enter 事件不产生消息或 Agent；正式独立窗口实际 marked input 的 Enter/Ctrl/Cmd+Enter/Shift+Enter/Tab 不改变标记或发送历史。
 - 正式独立窗口多次打开相同 UUID 时仅保留一份窗口。真实日志 `Existing popout activation: prior main active=true, reused active=true`，验证复用时原生焦点确实从主窗转到既存独立窗；关闭后重开得到不同窗口句柄，独立草稿与主草稿无覆盖。最终正式测试 1 项通过、0 失败、4.56 秒。
 - 此处是 Windows Server 2025 hosted runner 的合成输入验收，不宣称已测试用户物理输入法键盘、真实候选交互、多 DPI 或用户设备。无模型/账号访问，未调用真实运行时。
+
+
+### 最终 Linux 原生验收及测试夹具复验
+
+重建 Linux 编译环境后，实际 GPUI 两窗口合成输入 example 在 Xvfb 中通过；集成源码的正式 Studio 测试通过（1 项、0 失败、7.49 秒）。测试夹具最初持有 `WindowHandle<Root>` 的可变借用并同步派发需重绘的合成键事件，触发测试夹具自身的借用冲突；已改用非持有 Root 借用的 `AnyWindowHandle`（提交 `32aebd129b174e0ce0615da155958e1d6e9e57b0`），生产代码无变动。该测试夹具修正之后，[Windows CI #53225985941](https://github.com/linzhelan/omp-studio-rust/actions/runs/53225985941) 亦全绿（格式、all-target 编译、实际 Windows GPUI example 和实际 Studio 输入/独立窗口测试）。
+
+Linux 正式测试真实输出：
+
+```text
+Existing popout activation: prior main active=true, reused active=true
+Actual Studio direct and keyboard marked-input rejection; duplicate window reuse, close/reopen and independent drafts passed
+test result: ok. 1 passed; 0 failed; 192 filtered out; finished in 7.49s
+```
+
+以下是同一次真实 Studio 测试窗口的截图，合成空项目与隔离配置、缺失的测试 Runtime，无真实账号或模型操作。分别展示主窗口草稿和重用后的独立窗口独立草稿，不是设计稿，也不表示 Windows 物理输入法候选窗或不同 DPI 的验证。
+
+![实际主窗口与主草稿](composer-main-linux.png)
+
+![实际独立对话窗口与独立草稿](composer-popout-linux.png)
