@@ -3071,10 +3071,10 @@ impl Studio {
         let inv = self.settings_panel.inventory.as_ref()?;
         if inv.project != self.project
             || inv.runtime != self.store.runtime
-            || !inv.mcps.iter().any(|r| {
-                r.scope == row.scope
-                    && r.same_revision(row)
-            })
+            || !inv
+                .mcps
+                .iter()
+                .any(|r| r.scope == row.scope && r.same_revision(row))
         {
             return None;
         }
@@ -3089,24 +3089,40 @@ impl Studio {
     }
 
     fn review_mcp_mutation(&mut self, row: &McpRow, mutation: McpMutation) -> Result<()> {
-        ensure!(!self.settings_panel.busy && self.settings_panel.active_mcp.is_none()
-            && self.settings_panel.mcp_restart.is_none(), "请等待 MCP 操作完成");
-        ensure!(row.scope == self.settings_panel.scope, "范围已改变，请重新选择");
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待 MCP 操作完成"
+        );
+        ensure!(
+            row.scope == self.settings_panel.scope,
+            "范围已改变，请重新选择"
+        );
         let identity = self.mcp_identity(row).context("服务配置已改变，请刷新")?;
         self.settings_panel.mcp_test_pending = None;
         self.settings_panel.confirm_mcp = Some(PendingMcpMutation {
-            row: row.clone(), identity, mutation,
+            row: row.clone(),
+            identity,
+            mutation,
         });
         Ok(())
     }
     fn confirm_mcp_mutation(&mut self) -> Result<()> {
-        let pending = self.settings_panel.confirm_mcp.take().context("请先审核服务配置")?;
-        ensure!(pending.row.scope == self.settings_panel.scope
-            && self.mcp_identity(&pending.row).as_ref() == Some(&pending.identity),
-            "服务配置或范围已改变，请刷新并重新审核");
-        self.settings_work("已保存原生 MCP 配置；未启动、停止或重连任何服务", move |a,p| {
-            native::mutate_mcp(a,p,&pending.row,pending.mutation)
-        })
+        let pending = self
+            .settings_panel
+            .confirm_mcp
+            .take()
+            .context("请先审核服务配置")?;
+        ensure!(
+            pending.row.scope == self.settings_panel.scope
+                && self.mcp_identity(&pending.row).as_ref() == Some(&pending.identity),
+            "服务配置或范围已改变，请刷新并重新审核"
+        );
+        self.settings_work(
+            "已保存原生 MCP 配置；未启动、停止或重连任何服务",
+            move |a, p| native::mutate_mcp(a, p, &pending.row, pending.mutation),
+        )
     }
     fn start_mcp_test(&mut self) -> Result<()> {
         ensure!(
@@ -3628,9 +3644,15 @@ impl Studio {
         }) {
             let row = &pending.row;
             let effect = match pending.mutation {
-                McpMutation::Enable => "将允许 OMP 在以后启动或重新发现 MCP 时连接此服务，可能执行外部程序或联系远端。仅信任的服务才可启用；全局定义启用时移除同名全局禁用项；本次不启动服务。",
-                McpMutation::Disable => "仅修改原生启用配置；不会停止已运行的服务。全局定义关闭时移除同名全局启用项，可能影响项目定义。",
-                McpMutation::Delete => "仅删除此范围内的定义及其附属配置，保留独立账号、其他定义及全局同名覆盖。不会停止正在运行的服务；其他来源仍可能提供同名服务。",
+                McpMutation::Enable => {
+                    "将允许 OMP 在以后启动或重新发现 MCP 时连接此服务，可能执行外部程序或联系远端。仅信任的服务才可启用；全局定义启用时移除同名全局禁用项；本次不启动服务。"
+                }
+                McpMutation::Disable => {
+                    "仅修改原生启用配置；不会停止已运行的服务。全局定义关闭时移除同名全局启用项，可能影响项目定义。"
+                }
+                McpMutation::Delete => {
+                    "仅删除此范围内的定义及其附属配置，保留独立账号、其他定义及全局同名覆盖。不会停止正在运行的服务；其他来源仍可能提供同名服务。"
+                }
             };
             servers = servers.child(card()
                 .child(text(format!("确认{}：{} · {}", pending.mutation.label(), row.scope.label(), row.name)))
@@ -3797,11 +3819,20 @@ impl Studio {
                         .child(action(
                             cx,
                             format!("mcp-toggle-{n}"),
-                            if enabled { "审核后关闭" } else { "审核后启用" },
+                            if enabled {
+                                "审核后关闭"
+                            } else {
+                                "审核后启用"
+                            },
                             move |s, _, _| {
-                                s.review_mcp_mutation(&toggle, if enabled {
-                                    McpMutation::Disable
-                                } else { McpMutation::Enable })
+                                s.review_mcp_mutation(
+                                    &toggle,
+                                    if enabled {
+                                        McpMutation::Disable
+                                    } else {
+                                        McpMutation::Enable
+                                    },
+                                )
                             },
                         ))
                         .child(action(

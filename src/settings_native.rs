@@ -145,7 +145,8 @@ impl McpRow {
         self.fingerprint
     }
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
-        self.name == other.name && self.scope == other.scope
+        self.name == other.name
+            && self.scope == other.scope
             && self.source_path == other.source_path
             && self.override_path == other.override_path
             && self.fingerprint == other.fingerprint
@@ -951,13 +952,17 @@ fn read_override_policy(root: &V, name: &str) -> Result<(bool, bool)> {
     for list in ["disabledServers", "enabledServers"] {
         if let Some(value) = root.get(list) {
             ensure!(
-                value.as_array().is_some_and(|rows| rows.iter().all(V::is_string)),
+                value
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(V::is_string)),
                 "全局 MCP 覆盖列表格式不支持"
             );
         }
     }
-    Ok((override_contains(root, "disabledServers", name),
-        override_contains(root, "enabledServers", name)))
+    Ok((
+        override_contains(root, "disabledServers", name),
+        override_contains(root, "enabledServers", name),
+    ))
 }
 fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
     let source_path = mcp_path(agent, project, scope, false)?;
@@ -1002,8 +1007,17 @@ fn mcp_rows(agent: &Path, project: &Path, scope: Scope) -> Result<Vec<McpRow>> {
                 source_path: source_path.clone(),
                 override_path: override_path.clone(),
                 has_args: v.get("args").is_some(),
-                has_auth_fields: ["env", "headers", "auth", "oauth", "envPolicy",
-                    "envLiteralKeys", "headerPolicy"].iter().any(|k| v.get(k).is_some()),
+                has_auth_fields: [
+                    "env",
+                    "headers",
+                    "auth",
+                    "oauth",
+                    "envPolicy",
+                    "envLiteralKeys",
+                    "headerPolicy",
+                ]
+                .iter()
+                .any(|k| v.get(k).is_some()),
             });
         }
     }
@@ -1193,13 +1207,20 @@ pub fn save_mcp(agent: &Path, project: &Path, edit: McpEdit) -> Result<()> {
     save_config(&path, &root, &old, false)
 }
 /// Apply only the immutable reviewed local definition; never start or stop a service.
-pub fn mutate_mcp(agent: &Path, project: &Path, selected: &McpRow, mutation: McpMutation) -> Result<()> {
+pub fn mutate_mcp(
+    agent: &Path,
+    project: &Path,
+    selected: &McpRow,
+    mutation: McpMutation,
+) -> Result<()> {
     let name = &selected.name;
     name_ok(name)?;
     let p = mcp_path(agent, project, selected.scope, false)?;
     let override_path = mcp_path(agent, project, Scope::User, false)?;
-    ensure!(p == selected.source_path && override_path == selected.override_path,
-        "MCP 配置来源已改变；请刷新并重新审核");
+    ensure!(
+        p == selected.source_path && override_path == selected.override_path,
+        "MCP 配置来源已改变；请刷新并重新审核"
+    );
     let (mut root, old) = read_config(&p, false)?;
     let (user, user_old) = if selected.scope == Scope::Project {
         read_config(&override_path, false)?
@@ -1207,9 +1228,13 @@ pub fn mutate_mcp(agent: &Path, project: &Path, selected: &McpRow, mutation: Mcp
         (root.clone(), None)
     };
     let (blocked, forced) = read_override_policy(&user, name)?;
-    let entry = root["mcpServers"].get(name).context("服务已不存在，请刷新")?;
-    ensure!(entry.is_object() && mcp_fingerprint(entry, blocked, forced) == selected.fingerprint,
-        "服务或全局覆盖已改变；请刷新并重新审核");
+    let entry = root["mcpServers"]
+        .get(name)
+        .context("服务已不存在，请刷新")?;
+    ensure!(
+        entry.is_object() && mcp_fingerprint(entry, blocked, forced) == selected.fingerprint,
+        "服务或全局覆盖已改变；请刷新并重新审核"
+    );
     match mutation {
         McpMutation::Delete => {
             // Keep global override lists: another scope may define the same name.
@@ -1217,7 +1242,10 @@ pub fn mutate_mcp(agent: &Path, project: &Path, selected: &McpRow, mutation: Mcp
         }
         McpMutation::Enable | McpMutation::Disable => {
             let enable = mutation == McpMutation::Enable;
-            ensure!(enable != selected.enabled, "此服务已处于所选配置状态，请刷新");
+            ensure!(
+                enable != selected.enabled,
+                "此服务已处于所选配置状态，请刷新"
+            );
             if enable {
                 validate_mcp_target(entry)?;
             }
@@ -1232,14 +1260,19 @@ pub fn mutate_mcp(agent: &Path, project: &Path, selected: &McpRow, mutation: Mcp
             } else {
                 remove_override(&mut root, "enabledServers", name)?;
             }
-            map_at(&mut root, "mcpServers")?.get_mut(name)
-                .context("服务已不存在")?.as_object_mut()
-                .context("配置不支持")?.insert("enabled".into(), json!(enable));
+            map_at(&mut root, "mcpServers")?
+                .get_mut(name)
+                .context("服务已不存在")?
+                .as_object_mut()
+                .context("配置不支持")?
+                .insert("enabled".into(), json!(enable));
         }
     }
     if selected.scope == Scope::Project {
-        ensure!(bytes(&override_path, MAX_CONFIG)? == user_old,
-            "全局覆盖已被另一程序修改，请刷新后重试");
+        ensure!(
+            bytes(&override_path, MAX_CONFIG)? == user_old,
+            "全局覆盖已被另一程序修改，请刷新后重试"
+        );
     }
     save_config(&p, &root, &old, false)
 }
@@ -2219,40 +2252,70 @@ mod tests {
             "target":{"command":"old","enabled":false,"args":["fixture"],"env":{"X":"SYNTHETIC"}},
             "unrelated":{"command":"keep","enabled":false,"headers":{"other":"SYNTHETIC_OTHER"}}
         },"extra":{"keep":true}});
-        fs::write(&global, r#"{"mcpServers":{"target":{"command":"global","enabled":false}}}"#).unwrap();
+        fs::write(
+            &global,
+            r#"{"mcpServers":{"target":{"command":"global","enabled":false}}}"#,
+        )
+        .unwrap();
         fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
-        let row = mcp_rows(&agent,&project,Scope::Project).unwrap().into_iter().find(|r|r.name=="target").unwrap();
-        assert_eq!(row.hidden_fields_label(), "含参数及认证/环境配置（内容隐藏）");
-        let mut changed=config.clone();
-        changed["mcpServers"]["target"]["command"]=json!("changed");
-        let bytes=serde_json::to_vec(&changed).unwrap();
-        fs::write(&file,&bytes).unwrap();
-        assert!(mutate_mcp(&agent,&project,&row,McpMutation::Enable).is_err());
-        assert!(mutate_mcp(&agent,&project,&row,McpMutation::Delete).is_err());
-        assert_eq!(fs::read(&file).unwrap(),bytes);
-        fs::write(&file,serde_json::to_vec(&config).unwrap()).unwrap();
-        fs::write(&global,r#"{"disabledServers":["target"],"mcpServers":{}}"#).unwrap();
-        assert!(mutate_mcp(&agent,&project,&row,McpMutation::Enable).is_err());
-        fs::write(&global,r#"{"disabledServers":"target","mcpServers":{}}"#).unwrap();
-        assert!(mutate_mcp(&agent,&project,&row,McpMutation::Delete).is_err());
-        fs::write(&global,r#"{"mcpServers":{"target":{"command":"global","enabled":false}}}"#).unwrap();
-        let global_before=fs::read(&global).unwrap();
-        let another=d.path().join("another");
+        let row = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "target")
+            .unwrap();
+        assert_eq!(
+            row.hidden_fields_label(),
+            "含参数及认证/环境配置（内容隐藏）"
+        );
+        let mut changed = config.clone();
+        changed["mcpServers"]["target"]["command"] = json!("changed");
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(mutate_mcp(&agent, &project, &row, McpMutation::Enable).is_err());
+        assert!(mutate_mcp(&agent, &project, &row, McpMutation::Delete).is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        fs::write(&global, r#"{"disabledServers":["target"],"mcpServers":{}}"#).unwrap();
+        assert!(mutate_mcp(&agent, &project, &row, McpMutation::Enable).is_err());
+        fs::write(&global, r#"{"disabledServers":"target","mcpServers":{}}"#).unwrap();
+        assert!(mutate_mcp(&agent, &project, &row, McpMutation::Delete).is_err());
+        fs::write(
+            &global,
+            r#"{"mcpServers":{"target":{"command":"global","enabled":false}}}"#,
+        )
+        .unwrap();
+        let global_before = fs::read(&global).unwrap();
+        let another = d.path().join("another");
         fs::create_dir_all(another.join(".omp")).unwrap();
-        fs::write(another.join(".omp/mcp.json"),serde_json::to_vec(&config).unwrap()).unwrap();
-        assert!(mutate_mcp(&agent,&another,&row,McpMutation::Enable).is_err());
-        mutate_mcp(&agent,&project,&row,McpMutation::Enable).unwrap();
-        let row=mcp_rows(&agent,&project,Scope::Project).unwrap().into_iter().find(|r|r.name=="target").unwrap();
+        fs::write(
+            another.join(".omp/mcp.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        assert!(mutate_mcp(&agent, &another, &row, McpMutation::Enable).is_err());
+        mutate_mcp(&agent, &project, &row, McpMutation::Enable).unwrap();
+        let row = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "target")
+            .unwrap();
         assert!(row.enabled);
-        mutate_mcp(&agent,&project,&row,McpMutation::Disable).unwrap();
-        let row=mcp_rows(&agent,&project,Scope::Project).unwrap().into_iter().find(|r|r.name=="target").unwrap();
+        mutate_mcp(&agent, &project, &row, McpMutation::Disable).unwrap();
+        let row = mcp_rows(&agent, &project, Scope::Project)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "target")
+            .unwrap();
         assert!(!row.enabled);
-        mutate_mcp(&agent,&project,&row,McpMutation::Delete).unwrap();
-        let output:V=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        mutate_mcp(&agent, &project, &row, McpMutation::Delete).unwrap();
+        let output: V = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert!(output["mcpServers"].get("target").is_none());
-        assert_eq!(output["mcpServers"]["unrelated"],config["mcpServers"]["unrelated"]);
-        assert_eq!(output["extra"],config["extra"]);
-        assert_eq!(fs::read(&global).unwrap(),global_before);
+        assert_eq!(
+            output["mcpServers"]["unrelated"],
+            config["mcpServers"]["unrelated"]
+        );
+        assert_eq!(output["extra"], config["extra"]);
+        assert_eq!(fs::read(&global).unwrap(), global_before);
     }
     #[test]
     fn mcp_import_is_atomic_disabled_and_export_excludes_credentials() {

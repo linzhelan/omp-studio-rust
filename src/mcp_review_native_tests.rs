@@ -78,10 +78,14 @@ fn actual_native_mcp_review_stale_guards() {
         "other":{"command":"never-launch-other-mcp","enabled":false,"headers":{"X":"SYNTHETIC_OTHER_ONLY"}}
     },"nativeExtra":{"keep":true}});
     std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
-    let global_original = br#"{"mcpServers":{"target":{"command":"global-synthetic","enabled":false}}}"#;
+    let global_original =
+        br#"{"mcpServers":{"target":{"command":"global-synthetic","enabled":false}}}"#;
     std::fs::write(&global, global_original).unwrap();
     let mut store = Store::default();
-    store.runtime = root.join("missing-synthetic-runtime").to_string_lossy().into_owned();
+    store.runtime = root
+        .join("missing-synthetic-runtime")
+        .to_string_lossy()
+        .into_owned();
     store.update_watch.enabled = false;
     store.readonly = true;
     store.visit(project.clone());
@@ -131,83 +135,182 @@ fn actual_native_mcp_review_stale_guards() {
                     })
                 })?;
                 wait_panel(handle, &studio, cx, true).await?;
-                let initial=std::fs::read(&path)?;
-                handle.update(cx, |_, _, cx| studio.update(cx, |s, _| -> Result<()> {
-                    let row=s.settings_panel.inventory.as_ref().unwrap().mcps.iter()
-                        .find(|r|r.name=="target" && r.scope==Scope::Project).unwrap().clone();
-                    ensure!(s.agents.is_empty() && !row.enabled, "unexpected initial state");
-                    s.review_mcp_mutation(&row,McpMutation::Enable)?;
-                    ensure!(s.settings_panel.confirm_mcp.is_some() && std::fs::read(&path)?==initial,
-                        "review wrote before confirmation");
-                    s.settings_panel.confirm_mcp=None;
-                    ensure!(s.confirm_mcp_mutation().is_err(),"cancelled review accepted");
-                    s.review_mcp_mutation(&row,McpMutation::Enable)?;
-                    s.confirm_mcp_mutation()?;
-                    Ok(())
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                let after=read_native(&path)?;
-                ensure!(after["mcpServers"]["target"]["enabled"]==true &&
-                    after["mcpServers"]["target"]["env"]==original["mcpServers"]["target"]["env"]
-                    && after["mcpServers"]["other"]==original["mcpServers"]["other"], "enable changed wrong fields");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_|->Result<()> {
-                    let row=s.settings_panel.inventory.as_ref().unwrap().mcps.iter()
-                        .find(|r|r.name=="target" && r.scope==Scope::Project).unwrap().clone();
-                    s.review_mcp_mutation(&row,McpMutation::Disable)?;
-                    std::fs::write(&global,br#"{"enabledServers":["target"],"mcpServers":{}}"#)?;
-                    s.confirm_mcp_mutation()
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(read_native(&path)?==after,"stale effective override wrote config");
-                std::fs::write(&global,global_original)?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_|->Result<()> {
-                    let row=s.settings_panel.inventory.as_ref().unwrap().mcps.iter()
-                        .find(|r|r.name=="target" && r.scope==Scope::Project).unwrap().clone();
-                    s.review_mcp_mutation(&row,McpMutation::Delete)?;
-                    let mut changed=after.clone();
-                    changed["mcpServers"]["target"]["args"]=json!(["new-fixture"]);
-                    std::fs::write(&path,serde_json::to_vec(&changed)?)?;
-                    s.confirm_mcp_mutation()
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                let changed=read_native(&path)?;
-                ensure!(changed["mcpServers"]["target"]["args"]==json!(["new-fixture"]),"stale delete changed config");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|{s.refresh_settings();cx.notify();}))?;
-                wait_panel(handle,&studio,cx,false).await?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_|->Result<()>{
-                    let row=s.settings_panel.inventory.as_ref().unwrap().mcps.iter()
-                        .find(|r|r.name=="target" && r.scope==Scope::Project).unwrap().clone();
-                    s.review_mcp_mutation(&row,McpMutation::Disable)?;
-                    s.confirm_mcp_mutation()
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(read_native(&path)?["mcpServers"]["target"]["enabled"]==false,"explicit disable not saved");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_|->Result<()>{
-                    let row=s.settings_panel.inventory.as_ref().unwrap().mcps.iter()
-                        .find(|r|r.name=="target" && r.scope==Scope::Project).unwrap().clone();
-                    s.review_mcp_mutation(&row,McpMutation::Delete)?;
-                    s.confirm_mcp_mutation()
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                let final_value=read_native(&path)?;
-                ensure!(final_value["mcpServers"].get("target").is_none()
-                    && final_value["mcpServers"]["other"]==original["mcpServers"]["other"]
-                    && final_value["nativeExtra"]==original["nativeExtra"]
-                    && std::fs::read(&global)?==global_original, "unrelated definitions changed");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_| -> Result<()> {
-                    ensure!(s.agents.is_empty() && s.settings_panel.active_mcp.is_none(), "unexpected runtime/probe");
-                    Ok(())
-                }))??;
-                ensure!(!agent_dir.join("agent.db").exists(),"unexpected account DB");
-                Ok::<(),anyhow::Error>(())
-            }.await;
+                let initial = std::fs::read(&path)?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        let row = s
+                            .settings_panel
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .mcps
+                            .iter()
+                            .find(|r| r.name == "target" && r.scope == Scope::Project)
+                            .unwrap()
+                            .clone();
+                        ensure!(
+                            s.agents.is_empty() && !row.enabled,
+                            "unexpected initial state"
+                        );
+                        s.review_mcp_mutation(&row, McpMutation::Enable)?;
+                        ensure!(
+                            s.settings_panel.confirm_mcp.is_some()
+                                && std::fs::read(&path)? == initial,
+                            "review wrote before confirmation"
+                        );
+                        s.settings_panel.confirm_mcp = None;
+                        ensure!(
+                            s.confirm_mcp_mutation().is_err(),
+                            "cancelled review accepted"
+                        );
+                        s.review_mcp_mutation(&row, McpMutation::Enable)?;
+                        s.confirm_mcp_mutation()?;
+                        Ok(())
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                let after = read_native(&path)?;
+                ensure!(
+                    after["mcpServers"]["target"]["enabled"] == true
+                        && after["mcpServers"]["target"]["env"]
+                            == original["mcpServers"]["target"]["env"]
+                        && after["mcpServers"]["other"] == original["mcpServers"]["other"],
+                    "enable changed wrong fields"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        let row = s
+                            .settings_panel
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .mcps
+                            .iter()
+                            .find(|r| r.name == "target" && r.scope == Scope::Project)
+                            .unwrap()
+                            .clone();
+                        s.review_mcp_mutation(&row, McpMutation::Disable)?;
+                        std::fs::write(
+                            &global,
+                            br#"{"enabledServers":["target"],"mcpServers":{}}"#,
+                        )?;
+                        s.confirm_mcp_mutation()
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    read_native(&path)? == after,
+                    "stale effective override wrote config"
+                );
+                std::fs::write(&global, global_original)?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        let row = s
+                            .settings_panel
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .mcps
+                            .iter()
+                            .find(|r| r.name == "target" && r.scope == Scope::Project)
+                            .unwrap()
+                            .clone();
+                        s.review_mcp_mutation(&row, McpMutation::Delete)?;
+                        let mut changed = after.clone();
+                        changed["mcpServers"]["target"]["args"] = json!(["new-fixture"]);
+                        std::fs::write(&path, serde_json::to_vec(&changed)?)?;
+                        s.confirm_mcp_mutation()
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                let changed = read_native(&path)?;
+                ensure!(
+                    changed["mcpServers"]["target"]["args"] == json!(["new-fixture"]),
+                    "stale delete changed config"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| {
+                        s.refresh_settings();
+                        cx.notify();
+                    })
+                })?;
+                wait_panel(handle, &studio, cx, false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        let row = s
+                            .settings_panel
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .mcps
+                            .iter()
+                            .find(|r| r.name == "target" && r.scope == Scope::Project)
+                            .unwrap()
+                            .clone();
+                        s.review_mcp_mutation(&row, McpMutation::Disable)?;
+                        s.confirm_mcp_mutation()
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    read_native(&path)?["mcpServers"]["target"]["enabled"] == false,
+                    "explicit disable not saved"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        let row = s
+                            .settings_panel
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .mcps
+                            .iter()
+                            .find(|r| r.name == "target" && r.scope == Scope::Project)
+                            .unwrap()
+                            .clone();
+                        s.review_mcp_mutation(&row, McpMutation::Delete)?;
+                        s.confirm_mcp_mutation()
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                let final_value = read_native(&path)?;
+                ensure!(
+                    final_value["mcpServers"].get("target").is_none()
+                        && final_value["mcpServers"]["other"] == original["mcpServers"]["other"]
+                        && final_value["nativeExtra"] == original["nativeExtra"]
+                        && std::fs::read(&global)? == global_original,
+                    "unrelated definitions changed"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        ensure!(
+                            s.agents.is_empty() && s.settings_panel.active_mcp.is_none(),
+                            "unexpected runtime/probe"
+                        );
+                        Ok(())
+                    })
+                })??;
+                ensure!(
+                    !agent_dir.join("agent.db").exists(),
+                    "unexpected account DB"
+                );
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
             match result {
-                Ok(()) => { finished.store(true,Ordering::Release); println!("ACTUAL NATIVE MCP REVIEW HANDLERS VERIFIED"); }
+                Ok(()) => {
+                    finished.store(true, Ordering::Release);
+                    println!("ACTUAL NATIVE MCP REVIEW HANDLERS VERIFIED");
+                }
                 Err(e) => eprintln!("isolated native MCP fixture failed: {e:#}"),
             }
-            let _=handle.update(cx,|_,w,_|w.remove_window());
-            let _=cx.update(|cx|cx.quit());
-        }).detach();
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
-    assert!(success.load(Ordering::Acquire),"actual native MCP fixture failed");
+    assert!(
+        success.load(Ordering::Acquire),
+        "actual native MCP fixture failed"
+    );
 }
