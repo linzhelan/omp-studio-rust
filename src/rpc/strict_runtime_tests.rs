@@ -338,3 +338,251 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
         "unchanged"
     );
 }
+
+/// Actual verified experimental PE, disposable hosted Windows OS vault only.
+/// This test cannot be enabled by the production entry point and will refuse
+/// to run on a normal Windows machine. The Bun wrapper checks/creates/deletes
+/// the initially empty synthetic vault slot; Rust never reads the master key.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires guarded hosted-only bundled artifact/vault fixture"]
+fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
+    use std::net::{SocketAddr, TcpStream};
+    assert!(disposable_hosted(), "fresh hosted Windows runner required");
+    assert!(
+        !production_available(),
+        "experimental test cannot enable production"
+    );
+    let temp = PathBuf::from(std::env::var("RUNNER_TEMP").unwrap())
+        .canonicalize()
+        .unwrap();
+    let root = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_ROOT").unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(
+        root.starts_with(&temp) && root != temp,
+        "fixture must be runner-local"
+    );
+    let studio = root.join("studio");
+    let project = root.join("project");
+    let sha = std::env::var("OMP_STRICT_FIXTURE_SHA").unwrap();
+    assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut digest = [0u8; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&sha[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let size = std::env::var("OMP_STRICT_FIXTURE_BYTES")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let port = std::env::var("OMP_STRICT_FIXTURE_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let proxy_port = std::env::var("OMP_STRICT_FIXTURE_PROXY_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert!(port != 0 && proxy_port != 0 && port != proxy_port);
+    let pin = ReleasePin {
+        release: "hosted-experimental-bundled-only",
+        source_commit: "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+        file_name: "omp-bundled-test.exe",
+        size,
+        sha256: digest,
+        signed_artifact_reviewed: false,
+        vault_lifecycle_reviewed: false,
+    };
+    let review = Manager::at(&studio, pin)
+        .expect("fixture byte pin")
+        .plan_fresh(&project, "studio", "test")
+        .expect("dedicated profile review");
+    let profile = review
+        .confirm_bootstrap()
+        .expect("bundled encrypted bootstrap and exact status");
+    println!("actual strict adapter bootstrap/status verified");
+    let mut entry = profile
+        .review_import()
+        .expect("exact preflight before review")
+        .confirm();
+    assert!(entry.push("synthetic-bundled-adapter-key-not-real"));
+    let mut profile = entry
+        .submit()
+        .expect("actual strict stdin encrypted import");
+    println!("actual strict adapter import verified");
+    profile
+        .install_bundled_fixture_route(port, proxy_port)
+        .expect("exact loopback models/config bytes");
+    let mut session = profile
+        .start_new_session()
+        .expect("actual strict ready attestation and native state through adapter");
+    println!("actual strict adapter ready/profile/session/tools verified");
+
+    fn approval(
+        session: &mut StrictSession,
+        tool: &str,
+        path: &str,
+        content: Option<&str>,
+    ) -> Approval {
+        let end = Instant::now() + Duration::from_secs(35);
+        loop {
+            assert!(Instant::now() < end, "missing strict file approval");
+            if let Some(Event::Approval(review)) = session
+                .next_event(Duration::from_millis(200))
+                .expect("actual native approval event")
+            {
+                assert_eq!(review.tool(), tool);
+                assert_eq!(review.path(), path);
+                assert_eq!(review.content(), content);
+                return review;
+            }
+        }
+    }
+    fn settle(session: &mut StrictSession, marker: Option<&str>) {
+        let end = Instant::now() + Duration::from_secs(35);
+        let mut found = marker.is_none();
+        loop {
+            assert!(Instant::now() < end, "strict prompt did not settle");
+            match session
+                .next_event(Duration::from_millis(200))
+                .expect("actual native message/settlement event")
+            {
+                Some(Event::Message(v)) if v["type"] == "message_end" => {
+                    if let Some(m) = marker {
+                        // This is a deterministic synthetic fixture response,
+                        // not a real provider or log of raw tool/user content.
+                        found |= serde_json::to_string(&v["message"]["content"])
+                            .unwrap()
+                            .contains(m);
+                    }
+                }
+                Some(Event::Settled) => {
+                    assert!(found, "expected synthetic model reply missing");
+                    return;
+                }
+                Some(Event::Approval(_)) => panic!("unexpected approval"),
+                _ => {}
+            }
+        }
+    }
+    session
+        .prompt("ADAPTER_TEXT")
+        .expect("literal prompt accepted");
+    settle(&mut session, Some("Bundled adapter text."));
+    session.prompt("ADAPTER_READ").expect("read request");
+    let review = approval(&mut session, "read", "source.txt", None);
+    session
+        .answer(review, true)
+        .expect("one-time read approval");
+    settle(&mut session, Some("Bundled adapter read."));
+    session
+        .prompt("ADAPTER_DENY")
+        .expect("denied write request");
+    let review = approval(
+        &mut session,
+        "write",
+        "denied.txt",
+        Some("Must not write denied."),
+    );
+    session.answer(review, false).expect("explicit deny");
+    settle(&mut session, None);
+    assert!(!project.join("denied.txt").exists());
+    session
+        .prompt("ADAPTER_WRITE")
+        .expect("approved write request");
+    let review = approval(
+        &mut session,
+        "write",
+        "written.txt",
+        Some("Bundled adapter write.\n"),
+    );
+    session
+        .answer(review, true)
+        .expect("one-time write approval");
+    settle(&mut session, None);
+    assert_eq!(
+        fs::read_to_string(project.join("written.txt")).unwrap(),
+        "Bundled adapter write.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("source.txt")).unwrap(),
+        "Bundled fixture source."
+    );
+    println!("actual strict adapter stream, read/write approval and deny verified");
+
+    session
+        .prompt("ADAPTER_LOSS")
+        .expect("pending loss request");
+    let review = approval(
+        &mut session,
+        "write",
+        "lost.txt",
+        Some("Never write after vault loss."),
+    );
+    // The owned synthetic slot is removed by the same guarded hosted wrapper,
+    // never by the adapter or a user-machine command.
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /fixture/revoke HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
+    session
+        .answer(review, true)
+        .expect("explicit approval sent after synthetic vault removal");
+    let end = Instant::now() + Duration::from_secs(35);
+    let mut disconnected = false;
+    loop {
+        assert!(
+            Instant::now() < end,
+            "runtime did not terminate or settle after vault loss"
+        );
+        match session.next_event(Duration::from_millis(200)) {
+            Err(_) => {
+                disconnected = true;
+                break;
+            }
+            Ok(Some(Event::Settled | Event::Aborted)) => break,
+            Ok(Some(Event::Approval(_))) => panic!("unexpected post-loss approval"),
+            _ => {}
+        }
+    }
+    assert!(
+        !project.join("lost.txt").exists(),
+        "vault loss permitted file mutation"
+    );
+    if disconnected {
+        assert!(
+            session.prompt("ADAPTER_POST_LOSS").is_err(),
+            "disconnected adapter replayed prompt"
+        );
+    } else {
+        if session.prompt("ADAPTER_POST_LOSS").is_ok() {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(
+                    Instant::now() < end,
+                    "runtime never refused request after vault loss"
+                );
+                match session.next_event(Duration::from_millis(200)) {
+                    Err(_) => break,
+                    Ok(Some(Event::Settled | Event::Message(_) | Event::Approval(_))) => {
+                        panic!("post-loss request accepted")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(!production_available());
+    println!(
+        "actual bundled strict adapter verified vault loss refused file write and subsequent inference"
+    );
+}

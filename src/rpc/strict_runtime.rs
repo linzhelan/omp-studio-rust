@@ -344,6 +344,8 @@ struct Layout {
     tmp: PathBuf,
     natives: PathBuf,
     sterile: PathBuf,
+    #[cfg(all(test, windows))]
+    fixture_route: Option<BundledFixtureRoute>,
 }
 impl Layout {
     fn at(root: PathBuf) -> Self {
@@ -356,6 +358,8 @@ impl Layout {
             tmp: root.join("tmp"),
             natives: root.join("natives"),
             sterile: root.join("sterile"),
+            #[cfg(all(test, windows))]
+            fixture_route: None,
             root,
         }
     }
@@ -376,6 +380,16 @@ impl Layout {
         // No agent-dir dotenv, external model URLs, brokers, custom settings
         // or extension overlays until their complete route is separately reviewed.
         for path in [&self.agent, &self.home, &self.config, &self.sterile] {
+            #[cfg(all(test, windows))]
+            if path == &self.agent {
+                if let Some(fixture) = &self.fixture_route {
+                    fixture.verify(path)?;
+                    no_overlay_with(path, true, |_, name| {
+                        Ok(matches!(name, "models.yml" | "config.yml"))
+                    })?;
+                    continue;
+                }
+            }
             no_overlay(path, true)?;
         }
         // Native global config root is HOME/.omp for this isolated HOME.
@@ -409,6 +423,13 @@ impl Layout {
     }
 }
 fn no_overlay(path: &Path, managed: bool) -> Result<()> {
+    no_overlay_with(path, managed, |_, _| Ok(false))
+}
+fn no_overlay_with(
+    path: &Path,
+    managed: bool,
+    allow_fixture: impl Fn(&Path, &str) -> Result<bool>,
+) -> Result<()> {
     // Inspect names only, never user .env contents. Conservative denial of
     // project/profile config sources known to influence OMP at launch.
     for (index, entry) in fs::read_dir(path)
@@ -441,7 +462,9 @@ fn no_overlay(path: &Path, managed: bool) -> Result<()> {
                         | "skills"
                 ))
         {
-            return Err(Failure::Profile);
+            if !allow_fixture(path, name)? {
+                return Err(Failure::Profile);
+            }
         }
     }
     Ok(())
@@ -697,6 +720,25 @@ impl Profile {
         if strict {
             cmd.env(PROFILE_ENV, &self.manifest.id);
         }
+        #[cfg(all(test, windows))]
+        if rpc {
+            if let Some(fixture) = &self.layout.fixture_route {
+                let proxy = format!("http://127.0.0.1:{}", fixture.proxy_port);
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                    "PI_PROXY",
+                ] {
+                    cmd.env(key, &proxy);
+                }
+                cmd.env("NO_PROXY", "127.0.0.1,localhost")
+                    .env("no_proxy", "127.0.0.1,localhost");
+            }
+        }
         if !rpc {
             // Operational network denial proxy, NOT an OS network sandbox.
             for k in [
@@ -727,6 +769,77 @@ impl Profile {
         Ok(cmd)
     }
 }
+// Explicit hosted test-only route. Production does not compile this field,
+// writer, exception, or proxy injection. Never accept config bytes from a
+// real profile; the fixture writes exact generated non-secret loopback files.
+#[cfg(all(test, windows))]
+struct BundledFixtureRoute {
+    models: [u8; 32],
+    config: [u8; 32],
+    proxy_port: u16,
+}
+#[cfg(all(test, windows))]
+impl BundledFixtureRoute {
+    fn verify(&self, dir: &Path) -> Result<()> {
+        for (name, hash) in [("models.yml", self.models), ("config.yml", self.config)] {
+            let path = dir.join(name);
+            let meta = plain(&path, false)?;
+            if meta.len() > 8192 {
+                return Err(Failure::Profile);
+            }
+            let mut file = File::open(path).map_err(|_| Failure::Profile)?;
+            if hash_file(&mut file, meta.len())? != hash {
+                return Err(Failure::Profile);
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(all(test, windows))]
+fn disposable_hosted() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        && std::env::var("RUNNER_OS").as_deref() == Ok("Windows")
+        && std::env::var("STUDIO_DISPOSABLE_HOSTED_PROBE").as_deref() == Ok("1")
+}
+#[cfg(all(test, windows))]
+impl Profile {
+    fn install_bundled_fixture_route(&mut self, port: u16, proxy_port: u16) -> Result<()> {
+        if !disposable_hosted()
+            || port == 0
+            || proxy_port == 0
+            || port == proxy_port
+            || self.manifest.selection != Selection::new("studio", "test")?
+        {
+            return Err(Failure::Disabled);
+        }
+        self.layout.verify()?;
+        let models = serde_json::to_vec(&serde_json::json!({"providers":{"studio":{
+            "baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions","auth":"apiKey",
+            "models":[{"id":"test","name":"Local synthetic","reasoning":false,"input":["text"],
+                "contextWindow":131072,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]
+        }}})).map_err(|_| Failure::Profile)?;
+        let config = serde_json::to_vec(&serde_json::json!({"modelRoles":{"default":"studio/test"},
+            "retry":{"enabled":false},"compaction":{"enabled":false},"marketplace":{"autoUpdate":"off"},
+            "tools":{"approval":{"read":"allow","write":"allow"}}})).map_err(|_| Failure::Profile)?;
+        for (name, bytes) in [("models.yml", &models), ("config.yml", &config)] {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.layout.agent.join(name))
+                .map_err(|_| Failure::Profile)?;
+            file.write_all(bytes).map_err(|_| Failure::Profile)?;
+            file.sync_all().map_err(|_| Failure::Profile)?;
+        }
+        self.layout.fixture_route = Some(BundledFixtureRoute {
+            models: Sha256::digest(&models).into(),
+            config: Sha256::digest(&config).into(),
+            proxy_port,
+        });
+        self.layout.verify()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Status {
