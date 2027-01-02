@@ -10,8 +10,8 @@ pub(crate) mod probe;
 mod updates;
 use super::*;
 use native::{
-    Auth, Inventory, McpEdit, McpRow, ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow,
-    Transport,
+    Auth, Inventory, McpEdit, McpRow, PluginKind, PluginRow, PluginScope, PluginState,
+    ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow, Transport,
 };
 use std::sync::{
     Arc,
@@ -166,6 +166,7 @@ pub struct Panel {
     loaded_project: PathBuf,
     model_page: usize,
     favorites_only: bool,
+    model_detail: Option<String>,
     catalog_confirm: bool,
     provider_api: String,
     provider_auth: Auth,
@@ -174,7 +175,9 @@ pub struct Panel {
     reasoning: bool,
     images: bool,
     editing_provider: Option<String>,
+    editing_model: Option<native::ConfigModel>,
     confirm_provider: Option<String>,
+    confirm_model: Option<(String, native::ConfigModel)>,
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
     confirm_mcp: Option<(Scope, String)>,
@@ -192,6 +195,10 @@ pub struct Panel {
     skill_update_pending: Option<SkillRow>,
     skill_restore_pending: Option<SkillRow>,
     skill_update_ready: Option<native::PreparedSkillUpdate>,
+    plugin_confirm: Option<(PathBuf, String, PathBuf)>,
+    plugin_report: Option<PluginReport>,
+    plugin_filter: Option<PluginScope>,
+    plugin_status: String,
     probe_pending: Option<native::ModelRow>,
     active_probe: Option<ActiveProbe>,
     probe_result: Option<(String, String, bool)>,
@@ -209,6 +216,13 @@ pub struct Panel {
     auth_login_unresolved: bool,
     runtime_restore_pending: Option<String>,
     pending_runtime_field: Option<String>,
+}
+struct PluginReport {
+    project: PathBuf,
+    runtime: String,
+    agent: PathBuf,
+    at: String,
+    rows: Vec<PluginRow>,
 }
 struct McpRestart {
     index: usize,
@@ -432,6 +446,10 @@ impl Studio {
             return;
         }
         self.settings_panel.catalog_confirm = false;
+        self.settings_panel.plugin_confirm = None;
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.probe_pending = None;
+        self.settings_panel.probe_result = None;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
         if !self.project.is_dir() && self.settings_panel.scope != Scope::User {
@@ -447,6 +465,8 @@ impl Studio {
                 .is_some_and(|inv| inv.runtime != self.store.runtime)
         {
             self.clear_skill_context();
+            self.settings_panel.plugin_report = None;
+            self.settings_panel.plugin_status.clear();
         }
         self.settings_panel.busy = true;
         self.settings_panel.attempted = true;
@@ -609,7 +629,9 @@ impl Studio {
         cx: &mut C,
     ) {
         self.settings_panel.editing_provider = None;
+        self.settings_panel.editing_model = None;
         self.settings_panel.confirm_provider = None;
+        self.settings_panel.confirm_model = None;
         self.settings_panel.provider_api = api.into();
         self.settings_panel.provider_auth = if local { Auth::None } else { Auth::Env };
         self.settings_panel.discovery = local;
@@ -641,6 +663,8 @@ impl Studio {
         self.set("provider_url", row.url.clone(), w, cx);
         self.set("provider_env", "", w, cx);
         let model = index.and_then(|i| row.models.get(i));
+        self.settings_panel.editing_model = model.cloned();
+        self.settings_panel.confirm_model = None;
         self.settings_panel.reasoning = model.is_some_and(|m| m.reasoning);
         self.settings_panel.images = model.is_some_and(|m| m.images);
         self.set(
@@ -675,6 +699,10 @@ impl Studio {
         );
     }
     fn apply_provider(&mut self, cx: &C) -> Result<()> {
+        ensure!(
+            self.settings_panel.active_probe.is_none(),
+            "等待模型连接测试结束后再修改配置"
+        );
         let edit = ProviderEdit {
             id: self.val("provider_id", cx).trim().into(),
             url: self.val("provider_url", cx).trim().into(),
@@ -690,12 +718,67 @@ impl Studio {
             reasoning: self.settings_panel.reasoning,
             images: self.settings_panel.images,
             editing: self.settings_panel.editing_provider.clone(),
+            expected_model: self.settings_panel.editing_model.clone(),
         };
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
         self.settings_work(
-            "服务商配置已保存；新会话使用最新 OMP 配置",
+            "服务商配置已保存；新会话使用最新 OMP 配置。编辑已保存模型时请重新选择该行以获取最新版本",
             move |agent, _| native::save_provider(agent, edit),
         )
     }
+    fn remove_configured_model(&mut self) -> Result<()> {
+        ensure!(
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型测试结束；历史必须可保存"
+        );
+        let (provider, selected) = self
+            .settings_panel
+            .confirm_model
+            .clone()
+            .context("请先确认删除的手动模型")?;
+        let key = format!("{provider}/{}", selected.id);
+        ensure!(
+            self.store.model != key,
+            "该模型仍是 Studio 默认模型，请先选择新的默认模型"
+        );
+        ensure!(
+            !self.agents.iter().any(|(index, a)| a.state.current == key
+                || (!a.state.ready && a.state.current.is_empty())
+                || self
+                    .store
+                    .sessions
+                    .get(*index)
+                    .is_some_and(|s| s.model == key)),
+            "该模型仍被运行中的 OMP 会话使用，或连接目标尚未明确；请先结束/断开会话"
+        );
+        ensure!(
+            !self
+                .store
+                .sessions
+                .iter()
+                .any(|s| !s.deleted && s.model == key && s.scheduled.is_some()),
+            "该模型仍有定时任务，请先取消或完成"
+        );
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
+        if self.settings_panel.editing_provider.as_deref() == Some(provider.as_str())
+            && self
+                .settings_panel
+                .editing_model
+                .as_ref()
+                .is_some_and(|m| m.id == selected.id)
+        {
+            self.settings_panel.editing_provider = None;
+            self.settings_panel.editing_model = None;
+        }
+        self.settings_work(
+            "已仅删除手动模型定义；服务商、凭据和其它配置保留（原生发现或覆盖仍可能列出该模型）",
+            move |agent, _| native::delete_model(agent, &provider, &selected),
+        )
+    }
+
     fn edit_mcp(&mut self, row: &McpRow, w: &mut Window, cx: &mut C) {
         self.settings_panel.scope = row.scope;
         self.settings_panel.mcp_transport = row.transport;
@@ -736,6 +819,7 @@ impl Studio {
         panel.confirm_skill = None;
         panel.skill_update_pending = None;
         panel.skill_restore_pending = None;
+        panel.plugin_confirm = None;
         self.discard_skill_stage();
     }
     fn change_settings_scope(&mut self, scope: Scope, cx: &C) -> Result<()> {
@@ -1275,6 +1359,11 @@ impl Studio {
             self.settings_panel.active_probe.is_none(),
             "请等待当前测试完成"
         );
+        ensure!(
+            self.settings_panel.auth_login_wait.is_none()
+                && !self.settings_panel.auth_login_unresolved,
+            "请完成并确认独立账号登录窗口结束，再发送模型测试"
+        );
         let target = self
             .settings_panel
             .probe_pending
@@ -1292,9 +1381,14 @@ impl Studio {
             "模型目录已改变，请刷新后重试"
         );
         let agent = inv.agent.clone();
+        let stamp = inv
+            .models_stamp
+            .clone()
+            .context("无法核验模型配置版本，请刷新本地配置")?;
         let project = self.project.clone();
-        let runtime = self.store.runtime.clone();
-        let expected_runtime = runtime.clone();
+        let expected_runtime = self.store.runtime.clone();
+        let binary = rpc::resolve_binary(&expected_runtime)?;
+        let runtime = binary.to_str().context("Runtime 路径无法读取")?.to_owned();
         let key = target.key();
         let display_key = key.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1310,13 +1404,23 @@ impl Studio {
                         native::agent_dir(&project)? == agent,
                         "OMP 配置目录已改变，请刷新"
                     );
-                    probe::test_model(
+                    ensure!(
+                        native::model_stamp(&agent)? == stamp,
+                        "模型配置已改变；未发送测试请求，请刷新并重新确认"
+                    );
+                    let result = probe::test_model(
                         &runtime,
                         &target.provider,
                         &target.id,
                         &target.key(),
                         &cancel,
-                    )
+                    );
+                    ensure!(
+                        native::agent_dir(&project)? == agent
+                            && native::model_stamp(&agent)? == stamp,
+                        "测试期间模型配置已改变；旧配置的结果不能证明当前连接"
+                    );
+                    result
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("测试进程异常终止")));
                 Ok((result, cancel.load(Ordering::Acquire)))
@@ -1328,7 +1432,9 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|p| p.cancel.load(Ordering::Acquire));
                 s.settings_panel.active_probe = None;
-                if s.store.runtime != expected_runtime {
+                if s.store.runtime != expected_runtime
+                    || rpc::resolve_binary(&s.store.runtime).ok().as_ref() != Some(&binary)
+                {
                     return;
                 }
                 let (message, success) = if cancelled {
@@ -2055,8 +2161,8 @@ impl Studio {
         let inv = state.inventory.as_ref();
         let mut catalog = card()
             .child(section_title(
-                if inv.is_some_and(|i|i.online_catalog) {"本次查询的 OMP 模型目录"}else{"本地配置模型"},
-                if inv.is_some_and(|i|i.online_catalog) {"仅来自本次明确触发的 OMP 查询，可能为缓存目录，不代表实际连接成功。"}else{"只读取 models.yml / models.yaml 中的自定义模型，不启动 OMP、不联系提供商；内置/发现模型须明确查询。"},
+                if inv.is_some_and(|i|i.online_catalog) {"OMP 模型目录与本地配置"}else{"本地配置模型"},
+                if inv.is_some_and(|i|i.online_catalog) {"明确查询的 OMP 目录可能使用缓存；未列出的本地定义仍可查看，均不等于实际连接成功。"}else{"只读取 models.yml / models.yaml 中的自定义模型，不启动 OMP、不联系提供商；内置/发现模型须明确查询。"},
             ))
             .child(settings_row().child(btn(cx,"登录内置服务商 / 管理账号",I::Globe,|s,_,_|{s.settings_panel.select_runtime();s.refresh_settings();Ok(())})))
             .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("model_search"))).child(btn(
@@ -2152,6 +2258,8 @@ impl Studio {
                 let k = key.clone();
                 let set_key = key.clone();
                 let test_target = (**m).clone();
+                let detail_key = key.clone();
+                let detail_open = state.model_detail.as_deref() == Some(key.as_str());
                 catalog = catalog.child(
                     settings_row()
                         .border_b_1()
@@ -2170,17 +2278,28 @@ impl Studio {
                                     })
                                     .truncate(),
                                 )
-                                .child(
-                                    hint(format!(
-                                        "{} · 上下文 {} · 输出 {}{}",
-                                        key,
-                                        m.context_window,
-                                        m.max_tokens,
-                                        if m.reasoning { " · 思考" } else { "" }
-                                    ))
-                                    .truncate(),
-                                ),
+                                .child(hint(format!("{} · {}", key, m.limits_label())).truncate())
+                                .child(hint(m.source_label(inv.online_catalog))),
                         )
+                        .child(action(
+                            cx,
+                            format!("model-detail-{key}"),
+                            if detail_open {
+                                "收起详情"
+                            } else {
+                                "详情"
+                            },
+                            move |s, _, _| {
+                                if s.settings_panel.model_detail.as_deref()
+                                    == Some(detail_key.as_str())
+                                {
+                                    s.settings_panel.model_detail = None;
+                                } else {
+                                    s.settings_panel.model_detail = Some(detail_key.clone());
+                                }
+                                Ok(())
+                            },
+                        ))
                         .child(action(
                             cx,
                             format!("fav-{key}"),
@@ -2220,12 +2339,28 @@ impl Studio {
                                 ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
                                 s.store.model = set_key.clone();
                                 s.set("model", set_key.clone(), w, cx);
+                                s.info("已设置新会话默认模型；当前会话模型不变，连接能力仍需验证");
                                 s.dirty = true;
                                 s.save();
                                 Ok(())
                             },
                         )),
                 );
+                if detail_open {
+                    let mut detail = card()
+                        .p_2()
+                        .gap_1()
+                        .child(text(format!(
+                            "{} · {}",
+                            key,
+                            m.source_label(inv.online_catalog)
+                        )))
+                        .child(hint(m.limits_label()));
+                    for line in m.detail_lines() {
+                        detail = detail.child(hint(line).whitespace_normal());
+                    }
+                    catalog = catalog.child(detail);
+                }
             }
             if models.is_empty() {
                 catalog = catalog.child(empty_state(
@@ -2314,10 +2449,11 @@ impl Studio {
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
             .when(state.provider_auth==Auth::Env,|d|d.child(field(self,"provider_env","API Key 环境变量名（如 MY_PROVIDER_KEY，不填写密钥本身）")))
             .child(hint("内置服务商请使用独立 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 不采集密钥。环境变量不提供隔离：原生 shell、MCP 和扩展可能继承；仅对话模式中主动执行相关原生命令仍可能暴露变量。请只在完全可信配置中使用。"))
-            .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
+            .child(field(self,"provider_model","模型 ID（启用发现或仅修改已有服务商时可留空）"))
+            .when(state.editing_model.is_some(),|d|d.child(hint("当前编辑已选手动模型。保持原模型 ID，若需新模型请从服务商行选择编辑 / 添加模型。空 Token 参数由 OMP 原生决定。")))
             .child(field(self,"provider_label","模型显示名（可选）"))
-            .child(settings_row().child(field(self,"provider_context","上下文 Token").flex_1().min_w(px(140.)))
-                .child(field(self,"provider_output","最大输出 Token").flex_1().min_w(px(140.))))
+            .child(settings_row().child(field(self,"provider_context","上下文 Token（留空由 OMP 决定）").flex_1().min_w(px(140.)))
+                .child(field(self,"provider_output","最大输出 Token（留空由 OMP 决定）").flex_1().min_w(px(140.))))
             .child(settings_row()
                 .child(choice(cx,"provider-reasoning","推理能力",state.reasoning,|s,_,_|{s.settings_panel.reasoning = !s.settings_panel.reasoning;Ok(())}))
                 .child(choice(cx,"provider-images","图片输入",state.images,|s,_,_|{s.settings_panel.images = !s.settings_panel.images;Ok(())}))
@@ -2373,6 +2509,12 @@ impl Studio {
                 );
                 for (index, m) in p.models.iter().enumerate() {
                     let p_copy = p.clone();
+                    let delete_provider = p.id.clone();
+                    let delete_model = m.clone();
+                    let confirming = state
+                        .confirm_model
+                        .as_ref()
+                        .is_some_and(|(id, row)| id == &p.id && row.id == m.id);
                     providers = providers.child(
                         settings_row()
                             .pl_4()
@@ -2386,8 +2528,26 @@ impl Studio {
                                     s.edit_provider(&p_copy, Some(index), w, cx);
                                     Ok(())
                                 },
+                            ))
+                            .child(action(
+                                cx,
+                                format!("delete-model-{}/{}", p.id, m.id),
+                                "删除模型",
+                                move |s, _, _| {
+                                    s.settings_panel.confirm_provider = None;
+                                    s.settings_panel.confirm_model =
+                                        Some((delete_provider.clone(), delete_model.clone()));
+                                    Ok(())
+                                },
                             )),
                     );
+                    if confirming {
+                        providers=providers.child(card().child(title(format!("只删除手动模型 {}/{}？",p.id,m.id)))
+                            .child(hint("仅移除选中的原生 models 定义；不删除服务商、账号凭据、其它模型、发现配置或覆盖规则。该模型可能因发现/覆盖继续出现；历史及其模型选择保留。若是 Studio 默认或活跃/定时会话模型，请先安全改选。"))
+                            .child(settings_row()
+                                .child(action(cx,"delete-config-model-cancel","取消",|s,_,_|{s.settings_panel.confirm_model=None;Ok(())}))
+                                .child(action(cx,"delete-config-model-confirm","确认仅删除此模型",|s,_,_|s.remove_configured_model()))));
+                    }
                 }
             }
             if inv.providers.is_empty() {
@@ -3088,14 +3248,245 @@ impl Studio {
             move |agent, project| native::apply_skill_update(agent, project, prepared),
         )
     }
+    fn query_installed_plugin_report(&mut self) -> Result<()> {
+        let confirmed = self
+            .settings_panel
+            .plugin_confirm
+            .as_ref()
+            .context("请先明确确认本地 OMP 插件查询")?;
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待其他配置操作完成"
+        );
+        ensure!(!self.project_io_busy(&self.project), "请等待项目后台操作");
+        let inventory = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新本地 OMP 配置")?;
+        ensure!(
+            inventory.project == self.project
+                && inventory.runtime == self.store.runtime
+                && confirmed.0 == inventory.project
+                && confirmed.1 == inventory.runtime
+                && confirmed.2 == inventory.agent,
+            "项目、Runtime 或配置目录已改变，请刷新和重新确认"
+        );
+        let project = self.project.clone();
+        let runtime = self.store.runtime.clone();
+        let agent = inventory.agent.clone();
+        let p = project.clone();
+        let r = runtime.clone();
+        let a = agent.clone();
+        self.settings_panel.plugin_confirm = None;
+        self.settings_panel.plugin_report = None;
+        self.settings_panel.plugin_status = "正在运行明确请求的本地插件列表命令…".into();
+        self.settings_panel.busy = true;
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    native::installed_plugins(&runtime, &project, &agent)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("插件查询后台操作异常终止")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.settings_panel.busy = false;
+                if s.project != p
+                    || s.store.runtime != r
+                    || !s
+                        .settings_panel
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|i| i.agent == a)
+                {
+                    s.settings_panel.plugin_report = None;
+                    s.settings_panel.plugin_status.clear();
+                    s.settings_panel.attempted = false;
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.settings_panel.plugin_status.clear();
+                        s.settings_panel.plugin_report = Some(PluginReport {
+                            project: p,
+                            runtime: r,
+                            agent: a,
+                            at: data::now(),
+                            rows,
+                        });
+                        s.info("已读取 OMP 本地插件注册信息；未加载或运行插件");
+                    }
+                    Err(error) => {
+                        s.settings_panel.plugin_status = format!("{error:#}");
+                        s.report(Err(error));
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
+    fn plugin_settings_card(&self, cx: &C) -> Div {
+        let state = &self.settings_panel;
+        let report = state.plugin_report.as_ref().filter(|report| {
+            report.project == self.project
+                && report.runtime == self.store.runtime
+                && state.inventory.as_ref().is_some_and(|i| {
+                    i.project == report.project
+                        && i.runtime == report.runtime
+                        && i.agent == report.agent
+                })
+        });
+        let mut card = card()
+            .child(section_title(
+                "已安装插件 · OMP 原生",
+                "主动查询官方 19.9.2 本地注册信息（包 / 本地链接、全局或项目市场记录），不查询在线市场，不自动启动扩展。配置启用仅表示 OMP 列表报告状态，不代表文件健康或当前会话已加载。",
+            ))
+            .child(settings_row()
+                .child(btn(cx, if report.is_some() { "重新读取原生插件" } else { "读取原生插件" }, I::Redo2, |s, _, _| {
+                    ensure!(!s.settings_panel.busy, "请等待其他配置操作完成");
+                    let inv = s.settings_panel.inventory.as_ref().context("请先刷新本地 OMP 配置")?;
+                    ensure!(inv.project == s.project && inv.runtime == s.store.runtime, "项目或 Runtime 已改变，请刷新");
+                    s.settings_panel.plugin_confirm = Some((inv.project.clone(), inv.runtime.clone(), inv.agent.clone()));
+                    Ok(())
+                }))
+                .child(btn(cx, "官方插件列表", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 插件", &["plugin", "list"], w, cx)))
+                .child(btn(cx, "插件诊断", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 诊断", &["plugin", "doctor"], w, cx))));
+        if state.plugin_confirm.as_ref().is_some_and(|(p, r, a)| {
+            p == &self.project
+                && r == &self.store.runtime
+                && state.inventory.as_ref().is_some_and(|i| &i.agent == a)
+        }) {
+            card = card.child(col().p_3().gap_2().border_1().border_color(rgb(0xe1c68e)).rounded_md()
+                .child(hint("仅对可信的当前 Runtime/项目执行 omp --version 与 omp plugin list --json。OMP 会读取本地配置及插件注册文件，可能产生日志；不安装、更新、启停插件或导入扩展，不查询在线市场。Studio 仅保留安全列表字段，不显示插件路径、设置、凭据默认值或原始输出。"))
+                .child(settings_row()
+                    .child(action(cx, "plugin-query-cancel", "取消", |s, _, _| { s.settings_panel.plugin_confirm = None; Ok(()) }))
+                    .child(action(cx, "plugin-query-confirm", "确认读取本地列表", |s, _, _| s.query_installed_plugin_report()))));
+        }
+        if !state.plugin_status.is_empty() {
+            card = card.child(note(
+                &state.plugin_status,
+                if state.busy { DIM } else { RED },
+            ));
+        }
+        if let Some(report) = report {
+            card = card
+                .child(hint(format!(
+                    "上次明确查询：{} · 共 {} 条原生记录。状态不是持续监控，外部更改后请重新查询。",
+                    report.at,
+                    report.rows.len()
+                )))
+                .child(
+                    group()
+                        .child(tab(
+                            cx,
+                            "全部插件",
+                            state.plugin_filter.is_none(),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = None;
+                                Ok(())
+                            },
+                        ))
+                        .child(tab(
+                            cx,
+                            "全局插件",
+                            state.plugin_filter == Some(PluginScope::User),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = Some(PluginScope::User);
+                                Ok(())
+                            },
+                        ))
+                        .child(tab(
+                            cx,
+                            "项目插件",
+                            state.plugin_filter == Some(PluginScope::Project),
+                            |s, _, _| {
+                                s.settings_panel.plugin_filter = Some(PluginScope::Project);
+                                Ok(())
+                            },
+                        )),
+                );
+            let matching = report
+                .rows
+                .iter()
+                .filter(|row| state.plugin_filter.is_none_or(|scope| scope == row.scope))
+                .collect::<Vec<_>>();
+            for row in matching.iter().take(120) {
+                let mut versions = row
+                    .versions
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if row.versions.len() > 5 {
+                    versions.push_str(&format!(" · 另有 {} 版本", row.versions.len() - 5));
+                }
+                let color = match row.state {
+                    PluginState::Enabled => GREEN,
+                    PluginState::Disabled => DIM,
+                    PluginState::Mixed => RED,
+                };
+                let mut item = col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w(px(185.))
+                    .child(text(&row.id))
+                    .child(hint(format!(
+                        "{} · {} · 版本 {} · {} 条记录",
+                        row.scope.label(),
+                        row.kind.label(),
+                        versions,
+                        row.record_count
+                    )));
+                if row.kind == PluginKind::Package {
+                    item = item.child(hint(match row.feature_count {
+                        Some(n) => format!("OMP 报告选择了 {n} 项特性（此项目生效配置可能含覆盖）"),
+                        None => "特性由 OMP 默认值决定；此项目生效配置可能含覆盖".into(),
+                    }));
+                }
+                if row.shadowed_by_project {
+                    item = item.child(
+                        hint("OMP 报告当前项目安装优先；全局记录被覆盖").text_color(rgb(DIM)),
+                    );
+                }
+                card = card.child(
+                    settings_row()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(item)
+                        .child(
+                            text(row.state.label())
+                                .text_color(rgb(color))
+                                .text_size(px(12.)),
+                        ),
+                );
+            }
+            if matching.is_empty() {
+                card = card.child(hint(
+                    "此查询范围没有 OMP 返回的注册记录。其他来源请使用官方技能 / 插件界面。",
+                ));
+            }
+            if matching.len() > 120 {
+                card = card.child(hint(
+                    "界面仅显示前 120 条；可切换范围，或打开官方插件列表查看完整结果。",
+                ));
+            }
+        } else if state.plugin_status.is_empty() {
+            card = card.child(hint("尚未查询。普通设置刷新不会运行 OMP 插件命令。"));
+        }
+        card.child(hint("启停、卸载或升级请使用官方 OMP 管理入口，并核对作用域。现有会话不会因本列表而重启或加载插件。"))
+    }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let mut list=card().child(section_title("已安装 Skills","仅扫描原生全局/项目技能文件夹，不启动 OMP 或插件发现；其他来源请通过明确打开的 OMP 官方界面管理。目录开启不代表当前会话一定加载。"))
             .child(self.setting_scope(cx))
             .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("skill_search"))).child(btn(cx,"刷新列表",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
-            .child(settings_row().child(btn(cx,"插件列表",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 插件",&["plugin","list"],w,cx)))
-                .child(btn(cx,"插件诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 诊断",&["plugin","doctor"],w,cx)))
-                .child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
+            .child(settings_row().child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
         if let Some(inv) = state.inventory.as_ref() {
             let q = self.val("skill_search", cx).to_lowercase();
             let rows = inv.skills.iter().filter(|r| {
@@ -3319,7 +3710,11 @@ impl Studio {
                     })
                 },
             ));
-        let mut result = col().gap_4().child(list).child(install);
+        let mut result = col()
+            .gap_4()
+            .child(self.plugin_settings_card(cx))
+            .child(list)
+            .child(install);
         if let Some(pending) = &state.skill_update_pending {
             if let Some(receipt) = &pending.provenance {
                 result=result.child(card().child(title(format!("检查 {} 更新",pending.name)))
@@ -3515,6 +3910,7 @@ impl Studio {
             .child(section.label())
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.settings_panel.section = section;
+                s.settings_panel.plugin_confirm = None;
                 if !s.error {
                     s.status.clear();
                 }

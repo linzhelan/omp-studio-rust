@@ -5,6 +5,9 @@
 mod agent_smoke;
 #[path = "rpc/native_entries.rs"]
 mod native_entries;
+#[cfg(test)]
+#[path = "rpc/recovery.rs"]
+mod recovery;
 pub use native_entries::{EntryPage, EntrySelection};
 #[path = "rpc/native_fork.rs"]
 mod native_fork;
@@ -195,6 +198,10 @@ pub struct Agent {
     phase: Phase,
     session_id: String,
     expected_native_file: Option<PathBuf>,
+    // OMP announces a path before the first turn creates its journal.
+    // Keep it separately from the verified, persisted file binding.
+    announced_native_file: Option<PathBuf>,
+    require_existing_journal: bool,
     next_id: u64,
     frame_limit: usize,
     waiting: VecDeque<V>,
@@ -337,10 +344,26 @@ impl Agent {
             }
             Some(file)
         } else if let Some(binding) = &s.native_session_file {
-            Some(native_fork::journal_header(binding, &s.id, &s.project)?.0)
+            Some(
+                native_fork::journal_header(binding, &s.id, &s.project)
+                    .with_context(|| {
+                        format!("已保存的 OMP 原生会话文件缺失或不匹配：{}。请恢复原文件或显式新建对话，未自动发送任务", binding.display())
+                    })?
+                    .0,
+            )
         } else {
             None
         };
+        // Existing user/assistant/tool history without a binding is a legacy
+        // conversation, not proof that the same UUID still has its context.
+        // Capture this at START, before this connection can queue a new prompt.
+        let require_existing_journal = expected_native_file.is_some()
+            || s.messages.iter().any(|message| {
+                matches!(
+                    message.role.as_str(),
+                    "你" | "OMP" | "未完成的回复" | "调用工具" | "工具结果"
+                )
+            });
         let program = resolve_binary(path)?;
         let mut c = command(&program);
         #[cfg(unix)]
@@ -449,6 +472,8 @@ impl Agent {
             phase: Phase::AwaitReady,
             session_id: s.id.clone(),
             expected_native_file,
+            announced_native_file: None,
+            require_existing_journal,
             next_id: 0,
             frame_limit: FRAME_LIMIT,
             waiting: VecDeque::new(),
@@ -537,10 +562,27 @@ impl Agent {
     }
     pub fn send(&mut self, mut value: V) -> Result<()> {
         ensure!(
-            !self.stdout_closed && !self.stopping.load(Ordering::Acquire),
+            !self.stdout_closed
+                && self.child_exit.is_none()
+                && !self.stopping.load(Ordering::Acquire),
             "OMP 已断开"
         );
         let kind = string(&value["type"]).to_owned();
+        // Do not add a new user task if a previously verified journal has
+        // disappeared while the connection was alive. Keep abort/cancellation
+        // and non-prompt controls available to stop or inspect current work.
+        if matches!(
+            kind.as_str(),
+            "prompt" | "abort_and_prompt" | "steer" | "follow_up" | "resume"
+        ) {
+            if let Some(file) = &self.expected_native_file {
+                ensure!(
+                    std::fs::symlink_metadata(file)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()),
+                    "已绑定的 OMP 原生会话文件已不可访问；未发送新任务。请断开并恢复原文件"
+                );
+            }
+        }
         self.state.validate_worker_command(&value)?;
         if kind == "extension_ui_response" {
             let id = value["id"].clone();
@@ -626,7 +668,103 @@ impl Agent {
         Ok(())
     }
 
-    fn handshake(&mut self, frame: &V) -> Result<()> {
+    /// Verify native journal identity rather than trusting a UUID and path
+    /// advertised by OMP. New sessions legitimately have no on-disk file until
+    /// their first completed turn. Existing sessions must never silently start
+    /// a new context under the same UUID if their journal is missing.
+    fn bind_native_journal(&mut self, s: &mut Session) -> Result<bool> {
+        let Some(path) = self.announced_native_file.as_ref() else {
+            return Ok(false);
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && self.expected_native_file.is_none() =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error).context("此前核验的原生会话文件不可访问"),
+        }
+        let (file, header) = native_fork::journal_header(path, &s.id, &s.project)?;
+        if let Some(origin) = &s.fork_origin {
+            native_fork::verify_origin(&header, origin)?;
+        }
+        ensure!(
+            self.expected_native_file
+                .as_ref()
+                .is_none_or(|expected| expected == &file),
+            "OMP 原生会话文件发生变化，已断开以保护历史"
+        );
+        if let Some(saved) = &s.native_session_file {
+            ensure!(
+                saved.canonicalize().ok().as_ref() == Some(&file),
+                "本地原生会话文件绑定发生变化"
+            );
+        }
+        // The caller marks Session dirty on every received frame, including
+        // get_state/prompt_result. Persist the canonical verified path there.
+        let changed = s.native_session_file.as_ref() != Some(&file);
+        s.native_session_file = Some(file.clone());
+        self.expected_native_file = Some(file);
+        Ok(changed)
+    }
+
+    fn verify_native_state(&mut self, s: &mut Session, data: &V) -> Result<()> {
+        ensure!(
+            data["sessionId"].as_str() == Some(self.session_id.as_str()),
+            "OMP 加载了不同的原生会话；已停止，未向错误会话发送任务"
+        );
+        let reported = data["sessionFile"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = reported {
+            ensure!(
+                path.is_absolute() && path.extension().is_some_and(|e| e == "jsonl"),
+                "OMP 返回的原生会话路径无效"
+            );
+            if let Some(expected) = &self.expected_native_file {
+                ensure!(
+                    path.canonicalize().ok().as_ref() == Some(expected),
+                    "OMP 未加载此前核验的原生会话文件，已断开"
+                );
+            } else if let Some(previous) = &self.announced_native_file {
+                // Do not accept a new prospective path in the same connection.
+                // Canonical equivalence is allowed once the file is created.
+                ensure!(
+                    &path == previous
+                        || path
+                            .canonicalize()
+                            .ok()
+                            .zip(previous.canonicalize().ok())
+                            .is_some_and(|(a, b)| a == b),
+                    "OMP 更改了原生会话路径，已断开"
+                );
+            }
+            self.announced_native_file = Some(path);
+            // Read the bounded header during the initial handshake or first
+            // idle state of a lazy journal, not on every state refresh.
+            if self.phase == Phase::AwaitState
+                || (self.expected_native_file.is_none() && data["isSettled"] == true)
+            {
+                self.bind_native_journal(s)?;
+            }
+        } else {
+            ensure!(
+                self.expected_native_file.is_none() && self.announced_native_file.is_none(),
+                "OMP 不再报告此前核验的原生会话路径，已断开"
+            );
+        }
+        if self.require_existing_journal && self.expected_native_file.is_none() {
+            bail!(
+                "本地已有对话记录，但未找到可核验的 OMP 原生会话文件；为避免把历史误当作仍在模型上下文中，未恢复或发送任务。请恢复原 OMP 会话文件/配置目录，或显式新建对话并检查、复制需要的内容"
+            );
+        }
+        Ok(())
+    }
+
+    fn handshake(&mut self, s: &mut Session, frame: &V) -> Result<()> {
         let kind = string(&frame["type"]);
         if kind == "ready" {
             ensure!(self.phase == Phase::AwaitReady, "收到重复 OMP ready 帧");
@@ -681,20 +819,7 @@ impl Agent {
                     );
                 }
                 if frame["success"] == true {
-                    ensure!(
-                        frame["data"]["sessionId"].as_str() == Some(self.session_id.as_str()),
-                        "OMP 加载了不同的原生会话；已停止，未向错误会话发送任务"
-                    );
-                    if let Some(expected) = &self.expected_native_file {
-                        ensure!(
-                            frame["data"]["sessionFile"]
-                                .as_str()
-                                .and_then(|path| Path::new(path).canonicalize().ok())
-                                .as_ref()
-                                == Some(expected),
-                            "OMP 未加载此前核验的原生分支文件，已断开"
-                        );
-                    }
+                    self.verify_native_state(s, &frame["data"])?;
                     if self.phase == Phase::AwaitState {
                         self.phase = Phase::Running;
                         self.state.ready = true;
@@ -714,12 +839,40 @@ impl Agent {
         Ok(())
     }
 
-    fn fail(&mut self, s: &mut Session, detail: String) -> Result<bool> {
+    fn fail(&mut self, s: &mut Session, mut detail: String) -> Result<bool> {
+        // Fence pending writes immediately. Already accepted/in-flight bytes
+        // remain ambiguous; no prompt or approval is ever automatically replayed.
+        self.stopping.store(true, Ordering::Release);
+        self.output.take();
+        // A crash can happen after OMP created a valid journal but before its
+        // final get_state arrived. Preserve only the already-observed path
+        // with verified ID/project; never guess a candidate or overwrite a binding.
+        if self.phase == Phase::Running
+            && self.expected_native_file.is_none()
+            && self.announced_native_file.is_some()
+        {
+            if let Err(error) = self.bind_native_journal(s) {
+                detail.push_str(&format!("\n原生会话文件未能核验：{error:#}"));
+            }
+        }
         if !self.state.partial.is_empty() {
             s.add("未完成的回复", std::mem::take(&mut self.state.partial));
         }
+        let never_sent = self
+            .waiting
+            .iter()
+            .filter(|value| {
+                matches!(
+                    string(&value["type"]),
+                    "prompt" | "abort_and_prompt" | "steer" | "follow_up" | "resume"
+                )
+            })
+            .count();
+        if never_sent > 0 {
+            s.add("错误", format!("有 {never_sent} 条任务仍在启动队列，确定未写入 RPC；未自动重发。请从本地记录检查并复制需要的原文。"));
+        }
         if self.state.busy || !self.state.prompts.is_empty() || !self.state.requests.is_empty() {
-            s.add("错误", "运行中断：部分任务或审批的最终结果未知。不会自动重新发送；重新连接将恢复 OMP 原生会话，请先检查状态。");
+            s.add("错误", "运行中断：其余已送出或等待交互的任务/审批最终结果未知。不会自动重新发送；重新连接只尝试核验原 OMP 会话文件，请先检查状态。");
         }
         self.state.turn_failed = true;
         self.state.ready = false;
@@ -865,7 +1018,7 @@ impl Agent {
             match self.rx.try_recv() {
                 Ok(Incoming::Frame(v)) => {
                     changed = true;
-                    if let Err(e) = self.handshake(&v) {
+                    if let Err(e) = self.handshake(s, &v) {
                         return self.fail(s, format!("{e:#}"));
                     }
                     if v["type"] == "extension_ui_request"
@@ -884,6 +1037,32 @@ impl Agent {
                     {
                         return self
                             .fail(s, "OMP 待处理交互过多，已断开；未自动提交任何审批".into());
+                    }
+                    // v19.9.2 creates the lazy journal before its successful
+                    // prompt_result. Bind it before publishing settlement to the
+                    // snapshot tracker. Aborted/failed turns may still have saved
+                    // partial native records; verify them if present.
+                    let correlated_prompt_result = v["type"] == "prompt_result"
+                        && self.state.prompts.contains(string(&v["id"]));
+                    if self.phase == Phase::Running
+                        && (correlated_prompt_result
+                            || (self.expected_native_file.is_none()
+                                && v["type"] == "session_settled"))
+                    {
+                        if let Err(error) = self.bind_native_journal(s) {
+                            return self.fail(s, format!("{error:#}"));
+                        }
+                        if self.expected_native_file.is_none()
+                            && self.state.modern
+                            && correlated_prompt_result
+                            && v["status"] == "completed"
+                            && v["agentInvoked"] == true
+                        {
+                            return self.fail(
+                                s,
+                                "OMP 报告任务结束，但原生会话文件没有保存；无法确认可恢复的历史。请检查 OMP 存储，未自动重试".into(),
+                            );
+                        }
                     }
                     let refresh = self.state.apply_with_budget(s, v, budget);
                     if let Some(reply) = refresh {

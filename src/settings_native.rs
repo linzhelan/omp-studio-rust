@@ -3,12 +3,19 @@
 //! site/src/docs/pages/customize/mcp.mdx. Never read auth exports or persist keys.
 use crate::{data, rpc};
 use anyhow::{Context, Result, bail, ensure};
+#[path = "settings_model_catalog.rs"]
+mod model_catalog;
+pub use model_catalog::ModelRow;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 #[path = "settings_auth.rs"]
 mod auth_posture;
 #[path = "settings_local.rs"]
 mod local_config;
+#[path = "settings_plugins.rs"]
+mod plugin_catalog;
 pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
+pub use plugin_catalog::{PluginKind, PluginRow, PluginScope, PluginState, installed_plugins};
 #[path = "settings_skill.rs"]
 mod skill_update;
 use serde_json::{Map, Value as V, json};
@@ -68,31 +75,6 @@ impl Transport {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelRow {
-    pub provider: String,
-    pub id: String,
-    #[serde(default)]
-    pub selector: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub context_window: u64,
-    #[serde(default)]
-    pub max_tokens: u64,
-    #[serde(default)]
-    pub reasoning: bool,
-}
-impl ModelRow {
-    pub fn key(&self) -> String {
-        if self.selector.is_empty() {
-            format!("{}/{}", self.provider, self.id)
-        } else {
-            self.selector.clone()
-        }
-    }
-}
 #[derive(Clone, Debug, Default)]
 pub struct ConfigModel {
     pub id: String,
@@ -101,6 +83,10 @@ pub struct ConfigModel {
     pub output: u64,
     pub reasoning: bool,
     pub images: bool,
+    /// Exact original JSON model entry digest for stale edit/delete protection.
+    pub fingerprint: [u8; 32],
+    pub declared_input: Option<Vec<String>>,
+    pub chat_kind: bool,
 }
 #[derive(Clone, Debug)]
 pub struct ProviderRow {
@@ -148,6 +134,7 @@ pub struct Inventory {
     pub project: PathBuf,
     pub runtime: String,
     pub models: Vec<ModelRow>,
+    pub models_stamp: Option<ModelStamp>,
     pub providers: Vec<ProviderRow>,
     pub mcps: Vec<McpRow>,
     pub skills: Vec<SkillRow>,
@@ -174,14 +161,45 @@ fn drain(mut reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
     }
     Ok((out, truncated))
 }
-fn command_output(mut command: Command, duration: Duration) -> Result<String> {
+fn command_output_with_diagnostics(
+    mut command: Command,
+    duration: Duration,
+    observe_stderr: bool,
+) -> Result<(String, bool)> {
     let mut child = command
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if observe_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .spawn()
         .context("无法启动外部程序")?;
     let mut stdout = child.stdout.take().context("无法读取程序输出")?;
+    let warn_rx = if observe_stderr {
+        let mut stderr = child.stderr.take().context("无法读取诊断状态")?;
+        let (warn_tx, warn_rx) = std::sync::mpsc::channel();
+        // Only diagnostic presence; never retain or display provider stderr.
+        thread::spawn(move || {
+            let mut seen = false;
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => seen |= buffer[..n].iter().any(|b| !b.is_ascii_whitespace()),
+                    Err(_) => {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            let _ = warn_tx.send(seen);
+        });
+        Some(warn_rx)
+    } else {
+        None
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(drain(&mut stdout));
@@ -213,15 +231,21 @@ fn command_output(mut command: Command, duration: Duration) -> Result<String> {
         .recv_timeout(Duration::from_secs(2))
         .context("程序输出未关闭")??;
     ensure!(!truncated, "程序输出超过 8 MiB，请缩小查询范围");
-    String::from_utf8(bytes).context("程序输出不是 UTF-8")
+    let output = String::from_utf8(bytes).context("程序输出不是 UTF-8")?;
+    let has_diagnostics =
+        warn_rx.is_some_and(|rx| rx.recv_timeout(Duration::from_secs(2)).unwrap_or(true));
+    Ok((output, has_diagnostics))
 }
-fn omp(runtime: &str, project: &Path, args: &[&str], seconds: u64) -> Result<String> {
+fn command_output(command: Command, duration: Duration) -> Result<String> {
+    command_output_with_diagnostics(command, duration, false).map(|(out, _)| out)
+}
+fn omp(runtime: &str, project: &Path, args: &[&str], seconds: u64) -> Result<(String, bool)> {
     let mut command = rpc::command(rpc::resolve_binary(runtime)?);
     command.args(args);
     if project.is_dir() {
         command.current_dir(project);
     }
-    command_output(command, Duration::from_secs(seconds))
+    command_output_with_diagnostics(command, Duration::from_secs(seconds), true)
 }
 
 fn known_name(name: &str) -> bool {
@@ -379,6 +403,16 @@ fn model_path(agent: &Path, create: bool) -> Result<PathBuf> {
     );
     Ok(yml)
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelStamp {
+    path: PathBuf,
+    digest: Option<[u8; 32]>,
+}
+pub fn model_stamp(agent: &Path) -> Result<ModelStamp> {
+    let path = model_path(agent, false)?;
+    let digest = bytes(&path, MAX_CONFIG)?.map(|raw| Sha256::digest(raw).into());
+    Ok(ModelStamp { path, digest })
+}
 fn read_config(path: &Path, yaml: bool) -> Result<(V, Option<Vec<u8>>)> {
     let old = bytes(path, MAX_CONFIG)?;
     let value = match old.as_ref() {
@@ -420,6 +454,9 @@ fn save_config(path: &Path, root: &V, old: &Option<Vec<u8>>, yaml: bool) -> Resu
     data::atomic(path, &content)
 }
 
+fn model_fingerprint(value: &V) -> [u8; 32] {
+    Sha256::digest(value.to_string().as_bytes()).into()
+}
 fn provider_rows(agent: &Path) -> Result<Vec<ProviderRow>> {
     let (data, _) = read_config(&model_path(agent, false)?, true)?;
     let mut list = Vec::new();
@@ -442,6 +479,9 @@ fn provider_rows(agent: &Path) -> Result<Vec<ProviderRow>> {
                         images: m["input"]
                             .as_array()
                             .is_some_and(|r| r.iter().any(|x| x.as_str() == Some("image"))),
+                        fingerprint: model_fingerprint(m),
+                        declared_input: model_catalog::declared_input(&m["input"]),
+                        chat_kind: m["kind"].is_null() || m["kind"] == "chat",
                     })
                 })
                 .collect();
@@ -472,6 +512,8 @@ pub struct ProviderEdit {
     pub discovery: bool,
     pub ollama: bool,
     pub editing: Option<String>,
+    /// Some only when the user selected an existing manual model row.
+    pub expected_model: Option<ConfigModel>,
 }
 pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
     name_ok(&edit.id)?;
@@ -490,17 +532,15 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
         "请选择 OMP 支持的 API 类型"
     );
     ensure!(
-        !edit.model.is_empty() || edit.discovery,
-        "填写模型 ID，或启用模型自动发现"
-    );
-    ensure!(
-        edit.model.len() <= 300
-            && !edit
-                .model
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()),
+        edit.model.is_empty() || model_catalog::valid_model_id(&edit.model),
         "模型 ID 不能包含空白或控制字符"
     );
+    if let Some(expected) = &edit.expected_model {
+        ensure!(
+            edit.editing.as_deref() == Some(edit.id.as_str()) && expected.id == edit.model,
+            "编辑已有模型时不可重命名模型 ID 或切换服务商；要新增模型请重新选择添加"
+        );
+    }
     let path = model_path(agent, true)?;
     let (mut root, old) = read_config(&path, true)?;
     let providers = map_at(&mut root, "providers")?;
@@ -547,6 +587,16 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let config = provider.as_object_mut().context("旧配置格式不支持")?;
+    ensure!(
+        !edit.model.is_empty()
+            || edit.discovery
+            || (exists
+                && config
+                    .get("models")
+                    .and_then(V::as_array)
+                    .is_some_and(|rows| !rows.is_empty())),
+        "新服务商需填写模型 ID，或启用原生模型发现；已有手动模型可仅编辑服务商参数"
+    );
     let changed_url =
         exists && config.get("baseUrl").and_then(V::as_str) != Some(edit.url.as_str());
     let changed_api = exists && config.get("api").and_then(V::as_str) != Some(edit.api.as_str());
@@ -613,28 +663,51 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
         config.remove("discovery");
     }
     if !edit.model.is_empty() {
-        let context = if edit.context.is_empty() {
-            128000
-        } else {
-            edit.context.parse::<u64>().context("上下文长度不是整数")?
+        // Official OMP model definitions make both limits optional. Do
+        // not invent a context/output budget; blank explicitly removes
+        // the override and the native model registry resolves its defaults.
+        let limit = |text: &str| -> Result<Option<u64>> {
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let value = text.parse::<u64>().context("Token 上限不是整数")?;
+            ensure!((1..=10_000_000).contains(&value), "Token 上限超出有效范围");
+            Ok(Some(value))
         };
-        let output = if edit.output.is_empty() {
-            8192
-        } else {
-            edit.output.parse::<u64>().context("输出上限不是整数")?
-        };
+        let context = limit(&edit.context)?;
+        let output = limit(&edit.output)?;
         ensure!(
-            (1..=10000000).contains(&context) && (1..=context).contains(&output),
-            "上下文长度和输出上限不合法"
+            context.zip(output).is_none_or(|(c, o)| o <= c),
+            "输出上限不能大于填写的上下文长度"
         );
         let rows = config
             .entry("models")
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("已有模型列表格式不支持")?;
-        let old_model = rows
+        let matching: Vec<_> = rows
             .iter()
-            .position(|m| m["id"].as_str() == Some(edit.model.as_str()));
+            .enumerate()
+            .filter(|(_, m)| m["id"].as_str() == Some(edit.model.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        ensure!(
+            matching.len() <= 1,
+            "配置中存在重复模型 ID，请在 OMP 原生配置修复"
+        );
+        let old_model = matching.first().copied();
+        if let Some(expected) = &edit.expected_model {
+            let i = old_model.context("选中的原生模型已不存在，请刷新")?;
+            ensure!(
+                model_fingerprint(&rows[i]) == expected.fingerprint,
+                "原生模型已被其他操作修改，请重新选择后编辑"
+            );
+        } else {
+            ensure!(
+                old_model.is_none(),
+                "此模型已经存在，请在已写入列表选择编辑模型"
+            );
+        }
         let mut model = old_model
             .map(|i| rows[i].clone())
             .unwrap_or_else(|| json!({}));
@@ -648,17 +721,36 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
                 edit.label
             }),
         );
-        object.insert("contextWindow".into(), json!(context));
-        object.insert("maxTokens".into(), json!(output));
-        object.insert("reasoning".into(), json!(edit.reasoning));
-        object.insert(
-            "input".into(),
-            if edit.images {
-                json!(["text", "image"])
+        for (field, value) in [("contextWindow", context), ("maxTokens", output)] {
+            if let Some(n) = value {
+                object.insert(field.into(), json!(n));
             } else {
-                json!(["text"])
-            },
-        );
+                object.remove(field);
+            }
+        }
+        object.insert("reasoning".into(), json!(edit.reasoning));
+        // The toggle edits only the image capability, preserving native
+        // modalities the simplified GUI does not understand (audio/video).
+        if let Some(old_input) = object.get_mut("input") {
+            let array = old_input
+                .as_array_mut()
+                .context("原生 input 不是数组，请先修复配置")?;
+            if !edit.images {
+                array.retain(|mode| mode != "image");
+            } else if !array.iter().any(|mode| mode == "image") {
+                array.push(json!("image"));
+            }
+            ensure!(!array.is_empty(), "模型 input 不能为空；请审核原生配置");
+        } else if edit.images || old_model.is_none() {
+            object.insert(
+                "input".into(),
+                if edit.images {
+                    json!(["text", "image"])
+                } else {
+                    json!(["text"])
+                },
+            );
+        }
         if let Some(i) = old_model {
             rows[i] = model;
         } else {
@@ -668,6 +760,37 @@ pub fn save_provider(agent: &Path, edit: ProviderEdit) -> Result<()> {
     providers.insert(edit.id, provider);
     save_config(&path, &root, &old, true)
 }
+/// Remove only the exact selected manual model definition. Keep provider,
+/// credentials, discovery and overrides untouched, even for its last model.
+pub fn delete_model(agent: &Path, provider: &str, selected: &ConfigModel) -> Result<()> {
+    name_ok(provider)?;
+    ensure!(model_catalog::valid_model_id(&selected.id), "无效的模型 ID");
+    let path = model_path(agent, false)?;
+    let (mut root, old) = read_config(&path, true)?;
+    let providers = map_at(&mut root, "providers")?;
+    let provider_config = providers
+        .get_mut(provider)
+        .context("服务商已不存在，请刷新")?;
+    let rows = provider_config
+        .get_mut("models")
+        .and_then(V::as_array_mut)
+        .context("手动模型列表不存在")?;
+    let found: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["id"] == selected.id)
+        .map(|(i, _)| i)
+        .collect();
+    ensure!(found.len() == 1, "模型已不存在或配置中有重复 ID，请刷新");
+    let i = found[0];
+    ensure!(
+        model_fingerprint(&rows[i]) == selected.fingerprint,
+        "模型配置已变更，请重新确认删除"
+    );
+    rows.remove(i);
+    save_config(&path, &root, &old, true)
+}
+
 pub fn delete_provider(agent: &Path, id: &str) -> Result<()> {
     name_ok(id)?;
     let path = model_path(agent, false)?;
@@ -1506,14 +1629,19 @@ fn configured_models(providers: &[ProviderRow]) -> Vec<ModelRow> {
     providers
         .iter()
         .flat_map(|provider| {
-            provider.models.iter().map(|model| ModelRow {
-                provider: provider.id.clone(),
-                id: model.id.clone(),
-                selector: format!("{}/{}", provider.id, model.id),
-                name: model.name.clone(),
-                context_window: model.context,
-                max_tokens: model.output,
-                reasoning: model.reasoning,
+            provider.models.iter().filter_map(|model| {
+                if !model.chat_kind {
+                    return None;
+                }
+                ModelRow::configured(
+                    &provider.id,
+                    &model.id,
+                    &model.name,
+                    model.context,
+                    model.output,
+                    model.reasoning,
+                    model.declared_input.clone(),
+                )
             })
         })
         .collect()
@@ -1534,10 +1662,18 @@ pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inve
             .warnings
             .push("无法安全判断 OMP 凭据加密偏好；未读取账号凭据或数据库".into()),
     }
+    let stamp = model_stamp(&agent).ok();
     match provider_rows(&agent) {
         Ok(rows) => {
             inv.models = configured_models(&rows);
             inv.providers = rows;
+            if stamp.is_some() && model_stamp(&agent).ok() == stamp {
+                inv.models_stamp = stamp.clone();
+            } else {
+                inv.warnings.push(
+                    "模型配置读取期间改变或无法核验，请刷新；暂不可确认连接测试目标。".into(),
+                );
+            }
         }
         Err(e) => inv.warnings.push(format!("自定义服务商配置：{e}")),
     }
@@ -1551,16 +1687,34 @@ pub fn inventory(runtime: String, project: PathBuf, online: bool) -> Result<Inve
             &["models", "--json", "--no-extensions"],
             45,
         )
-        .and_then(|out| {
-            serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析模型列表"))
-        })
-        .and_then(|root| {
-            serde_json::from_value::<Vec<ModelRow>>(root["models"].clone())
-                .map_err(|_| anyhow::anyhow!("模型目录响应格式不支持"))
+        .and_then(|(out, diagnostics)| {
+            let root =
+                serde_json::from_str::<V>(&out).map_err(|_| anyhow::anyhow!("无法解析模型列表"))?;
+            let (models, skipped) = model_catalog::parse_catalog(&root)?;
+            Ok((models, skipped, diagnostics))
         }) {
-            Ok(models) => {
-                inv.models = models;
+            Ok((models, skipped, diagnostics)) => {
+                if inv.models_stamp.is_some() && model_stamp(&agent).ok() != inv.models_stamp {
+                    inv.models_stamp = None;
+                    inv.warnings.push(
+                        "查询目录期间本地模型配置已改变；本次结果未必匹配当前配置，请刷新。".into(),
+                    );
+                }
+                let count = models.len();
+                inv.models = model_catalog::merge_catalog(models, std::mem::take(&mut inv.models));
                 inv.online_catalog = true;
+                if diagnostics {
+                    inv.warnings.push("OMP 目录查询返回诊断（可能有发现或配置项失败）；只显示实际返回的模型与本地配置，未输出原始诊断。".into());
+                }
+                if skipped > 0 {
+                    inv.warnings.push(format!(
+                        "跳过 {skipped} 个无效或重复模型目录条目；不能将目录当作完整提供商列表。"
+                    ));
+                }
+                if count == 0 {
+                    inv.warnings
+                        .push("本次 OMP 目录未列出模型；本地配置仍可查看，但未确认可用。".into());
+                }
             }
             Err(e) => inv
                 .warnings
@@ -1605,6 +1759,9 @@ mod tests {
                 output: 1024,
                 reasoning: false,
                 images: false,
+                fingerprint: [0; 32],
+                declared_input: None,
+                chat_kind: true,
             }],
         }];
         let list = configured_models(&rows);
@@ -1612,6 +1769,50 @@ mod tests {
         assert_eq!(list[0].key(), "my-local/model");
         assert_eq!(list[0].context_window, 4096);
         assert!(configured_models(&[]).is_empty());
+    }
+    #[test]
+    #[ignore = "requires verified official OMP and isolated localhost model catalog fixture"]
+    fn official_omp_discovery_catalog_and_probe_loopback() {
+        let runtime = std::env::var("OMP_STUDIO_LOCAL_TEST_RUNTIME").unwrap();
+        assert!(std::env::var_os("PI_CODING_AGENT_DIR").is_some());
+        let project = tempfile::tempdir().unwrap();
+        let local = inventory(runtime.clone(), project.path().to_owned(), false).unwrap();
+        assert!(
+            local
+                .models
+                .iter()
+                .any(|m| m.key() == "my-fixture/manual-only")
+        );
+        assert!(
+            !local
+                .models
+                .iter()
+                .any(|m| m.key() == "my-fixture/discovered-only")
+        );
+        assert!(!local.online_catalog);
+        let online = inventory(runtime.clone(), project.path().to_owned(), true).unwrap();
+        assert!(online.online_catalog, "{}", online.warnings.join("; "));
+        let discovered = online
+            .models
+            .iter()
+            .find(|m| m.key() == "my-fixture/discovered-only")
+            .unwrap();
+        assert_eq!(discovered.source, model_catalog::Source::Catalog);
+        assert_eq!(discovered.context_window, 8192);
+        assert_eq!(discovered.max_tokens, 1234);
+        assert!(discovered.detail_lines()[2].contains("不能当作免费"));
+        let result = super::super::probe::test_model(
+            &runtime,
+            &discovered.provider,
+            &discovered.id,
+            &discovered.key(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            result.exact_ok,
+            "local model fixture must respond exactly OK"
+        );
     }
     #[test]
     fn config_preserves_others_and_rejects_raw_key() {
@@ -1633,6 +1834,7 @@ mod tests {
             discovery: false,
             ollama: false,
             editing: None,
+            expected_model: None,
         };
         assert!(save_provider(d.path(), edit(Auth::Env)).is_err());
         save_provider(d.path(), edit(Auth::None)).unwrap();
@@ -1649,6 +1851,67 @@ mod tests {
                 .all(|r| r.id != "local-test")
         );
     }
+    #[test]
+    fn selective_model_edit_delete_keep_native_fields_and_refuse_stale_row() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("models.yml");
+        let root = json!({"providers":{"custom":{"baseUrl":"http://127.0.0.1:11434/v1",
+            "api":"openai-completions","auth":"none","models":[
+                {"id":"first","name":"Old","contextWindow":32100,"maxTokens":4096,"input":["text","image","audio"],"supportsTools":true},
+                {"id":"second","name":"Other","contextWindow":8000}
+            ]}},"other":true});
+        fs::write(&path, serde_yaml::to_string(&root).unwrap()).unwrap();
+        let old = provider_rows(d.path()).unwrap()[0].models[0].clone();
+        let make_edit = |expected_model| ProviderEdit {
+            id: "custom".into(),
+            url: "http://127.0.0.1:11434/v1".into(),
+            api: "openai-completions".into(),
+            model: "first".into(),
+            label: "Renamed".into(),
+            context: String::new(),
+            output: String::new(),
+            reasoning: false,
+            images: false,
+            env: String::new(),
+            auth: Auth::Retain,
+            discovery: false,
+            ollama: false,
+            editing: Some("custom".into()),
+            expected_model,
+        };
+        assert!(
+            save_provider(d.path(), make_edit(None)).is_err(),
+            "adding duplicate must not overwrite"
+        );
+        save_provider(d.path(), make_edit(Some(old.clone()))).unwrap();
+        let (value, _) = read_config(&path, true).unwrap();
+        let first = &value["providers"]["custom"]["models"][0];
+        assert!(first.get("contextWindow").is_none() && first.get("maxTokens").is_none());
+        assert_eq!(first["input"], json!(["text", "audio"]));
+        assert_eq!(first["supportsTools"], true);
+        assert_eq!(
+            value["providers"]["custom"]["models"][1],
+            root["providers"]["custom"]["models"][1]
+        );
+        assert_eq!(value["providers"]["custom"]["auth"], "none");
+        assert!(save_provider(d.path(), make_edit(Some(old.clone()))).is_err());
+        assert!(delete_model(d.path(), "custom", &old).is_err());
+        let current = provider_rows(d.path()).unwrap()[0].models[0].clone();
+        delete_model(d.path(), "custom", &current).unwrap();
+        let (value, _) = read_config(&path, true).unwrap();
+        assert_eq!(
+            value["providers"]["custom"]["models"],
+            json!([root["providers"]["custom"]["models"][1]])
+        );
+        assert_eq!(value["providers"]["custom"]["auth"], "none");
+        assert_eq!(value["other"], true);
+        let remaining = provider_rows(d.path()).unwrap()[0].models[0].clone();
+        delete_model(d.path(), "custom", &remaining).unwrap();
+        let (value, _) = read_config(&path, true).unwrap();
+        assert_eq!(value["providers"]["custom"]["models"], json!([]));
+        assert_eq!(value["providers"]["custom"]["auth"], "none");
+    }
+
     #[test]
     fn mcp_disabled_on_save_and_reference_only() {
         let d = tempfile::tempdir().unwrap();

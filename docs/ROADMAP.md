@@ -108,4 +108,9 @@ cargo build --release --locked
 - [x] 第七轮：真实 Git 工作树创建、打开、安全移除、保留分支及拒绝风险状态；文件右键菜单、附件/引用不自动发送和未保存保护；双会话后台审批/完成提醒；实际 Linux GPUI 本地验证。
 - [x] 第七轮：Windows 原生文件定位、更新退出交接的合成 fixture 已通过，不自动执行安装包。
 - [x] 第七轮：最终 0.1.5 Linux 五项门禁通过，168 项常规测试及 8 项实际官方 Runtime 集成 smoke；真实原生 Release 工作台/设置/模型页点击、截图、正常关闭通过。
-- [ ] 第七轮：完整 0.1.5 最终 Windows 发布门禁、MSI 升级和下载完整性验证。
+- [x] 第七轮：0.1.5 Windows 五项门禁、真实 MSI 升级和 Runtime 验证；官方发行已发布，实际文件下载摘要见 FEATURES.md。
+
+第七版 0.1.5 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952291)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53223952199)。第八轮继续真实原生会话文件绑定/安全重连、模型目录和管理、插件清单、输入组件/多窗口及修改审查精确定位；严格凭据工具模式仍为独立实验。
+
+- [x] 第八轮：官方原生模型目录参数和价目详情、明确本地配置来源及目录部分失败；逐手动模型安全编辑/删除和默认/活动模型保护。实际官方 OMP localhost discovery 与精确模型连接测试通过。
+- [ ] 第八轮：完整 GPUI 目录详情、逐模型编辑删除实际点击与 Windows 验收；真实商业提供商的模型可用性、能力及费用须按用户授权环境验证。

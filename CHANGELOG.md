@@ -1,6 +1,6 @@
 # 更新记录
 
-## 0.1.5 · 第七版 Windows 预览（候选）
+## 0.1.5 · [第七版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-8a63c1bf)
 
 - 模型页首屏提供账号管理入口，选择具体官方提供商后明确确认，以独立系统控制台/终端启动官方登录；Studio 不从内置 PTY 捕获登录输入/输出。外部终端不可用时复制官方命令，完成后主动刷新账号，不把退出码误称登录成功。
 - 文件页和聊天侧栏真实右键菜单：相对/绝对路径、系统定位、安全文本编辑（平台支持范围内）、引用/附件仅进入同项目当前草稿、不自动发送，保护未保存编辑和陈旧路径。
@@ -9,6 +9,8 @@
 - Windows 已校验安装文件安全交接：原生定位、工作台原子保存并读回、检查活动任务和终端标签、明确正常退出，手动启动安装；不擅自执行 MSI。
 - 测量证实 Linux 软件 Vulkan 聚焦时主要是 500ms caret 导致的完整画面软件合成，并非应用无限刷新；保留 IME 与正常光标体验。新 Windows DPI awareness 检测不冒充多物理缩放实测。
 - 安全凭据研究继续；严格实验 Windows CI 真实通过，不将有限 CLI 与数据库证明冒称完整安全 GUI。
+
+- Windows/Linux 正式 CI 五项门禁通过，实际 Windows 原生 PerMonitorV2 awareness、hosted 单一 96 DPI 两种尺寸、独立 Runtime 诊断、干净安装/卸载和 0.1.4 → 0.1.5 MSI 升级保留合成配置。
 
 ## 0.1.4 · [第六版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991)
 

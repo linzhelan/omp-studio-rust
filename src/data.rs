@@ -191,7 +191,7 @@ pub struct Session {
     pub cost: f64,
     pub scheduled: Option<(i64, String)>,
     pub fork_origin: Option<ForkOrigin>,
-    /// File identity confirmed during a native fork, including its source.
+    /// Canonical native journal identity verified during connection, a completed turn, or fork.
     pub native_session_file: Option<PathBuf>,
 }
 #[derive(Deserialize, Serialize, Clone, Default)]
