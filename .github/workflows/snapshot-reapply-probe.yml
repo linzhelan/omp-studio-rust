@@ -34,16 +34,8 @@ jobs:
           key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-studio-v1-
-      - name: Format authored source
-        run: cargo +stable fmt
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: formatted-review-source
-          path: |
-            src/timeline.rs
-            src/timeline/snapshot.rs
-            src/timeline/native_revision_test.rs
+      - name: Formatting
+        run: cargo +stable fmt --check
       - name: Check all targets
         run: cargo +stable check --all-targets --locked
       - name: Run snapshot and review unit tests

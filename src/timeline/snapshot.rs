@@ -1170,7 +1170,10 @@ pub enum RevisionDirection {
 }
 impl RevisionDirection {
     pub fn eligible(self, current: Current) -> bool {
-        matches!((self, current), (Self::Restore, Current::Ready) | (Self::Reapply, Current::Restored))
+        matches!(
+            (self, current),
+            (Self::Restore, Current::Ready) | (Self::Reapply, Current::Restored)
+        )
     }
     fn states(self, change: &Change) -> (&State, &State) {
         match self {
@@ -1222,11 +1225,16 @@ fn validate_revision_state(state: &State) -> Result<()> {
     match state {
         State::Missing => Ok(()),
         State::Text { contents, mode } => {
-            ensure!(contents.len() as u64 <= MAX_TEXT && !contents.contains('\0'),
-                "快照文本无效、含二进制内容或超出 2 MB");
+            ensure!(
+                contents.len() as u64 <= MAX_TEXT && !contents.contains('\0'),
+                "快照文本无效、含二进制内容或超出 2 MB"
+            );
             #[cfg(unix)]
-            ensure!(mode.unix.is_some_and(|bits| bits <= 0o777 && (bits & 0o222 == 0) == mode.readonly),
-                "快照文件权限记录无效");
+            ensure!(
+                mode.unix
+                    .is_some_and(|bits| bits <= 0o777 && (bits & 0o222 == 0) == mode.readonly),
+                "快照文件权限记录无效"
+            );
             #[cfg(not(unix))]
             ensure!(mode.unix.is_none(), "快照文件权限记录不适用于当前平台");
             Ok(())
@@ -1345,7 +1353,9 @@ fn change_version(
             .find(|c| &c.path == path)
             .context("未记录的文件")?;
         ensure!(
-            change.before.restorable() && change.after.restorable() && change.before != change.after,
+            change.before.restorable()
+                && change.after.restorable()
+                && change.before != change.after,
             "文件没有完整快照：{}",
             path.display()
         );
@@ -1839,14 +1849,28 @@ mod tests {
             fs::write(root.join("added"), "recorded added text\n").unwrap();
             Snapshot::finish(&root, &store, &id).unwrap();
             let review = ReviewData::load(&root, &store, &id).unwrap();
-            let paths = review.changes.iter().map(|c| c.path.clone()).collect::<Vec<_>>();
+            let paths = review
+                .changes
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>();
             assert_eq!(paths.len(), 3);
             let backup = temp.path().join("backup");
             let prior = recover(&review, &paths, &backup).unwrap();
             assert!(prior.is_file());
             let restored = ReviewData::load(&root, &store, &id).unwrap();
-            assert!(restored.changes.iter().all(|c| c.current == Current::Restored));
-            assert!(restored.changes.iter().all(|c| RevisionDirection::Reapply.eligible(c.current)));
+            assert!(
+                restored
+                    .changes
+                    .iter()
+                    .all(|c| c.current == Current::Restored)
+            );
+            assert!(
+                restored
+                    .changes
+                    .iter()
+                    .all(|c| RevisionDirection::Reapply.eligible(c.current))
+            );
 
             // Reapply is one file at a time even if a caller bypasses the UI.
             assert!(reapply(&restored, &paths, &backup).is_err());
@@ -1854,9 +1878,15 @@ mod tests {
             fs::write(root.join("modified"), "later user edit").unwrap();
             assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
             assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
-            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "later user edit");
+            assert_eq!(
+                fs::read_to_string(root.join("modified")).unwrap(),
+                "later user edit"
+            );
             assert!(!root.join("added").exists());
-            assert_eq!(fs::read_to_string(root.join("deleted")).unwrap(), "my original file\n");
+            assert_eq!(
+                fs::read_to_string(root.join("deleted")).unwrap(),
+                "my original file\n"
+            );
             fs::write(root.join("modified"), "my preexisting edit\n").unwrap();
             // A newly created directory is not a proven missing file.
             fs::create_dir(root.join("added")).unwrap();
@@ -1868,7 +1898,8 @@ mod tests {
             for path in &paths {
                 let applied = reapply(&restored, std::slice::from_ref(path), &backup).unwrap();
                 assert!(applied.is_file() && applied != prior);
-                let recorded: serde_json::Value = serde_json::from_slice(&fs::read(&applied).unwrap()).unwrap();
+                let recorded: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&applied).unwrap()).unwrap();
                 assert_eq!(recorded["direction"], "reapply");
                 let files = recorded["files"].as_array().unwrap();
                 assert_eq!(files.len(), 1);
@@ -1879,12 +1910,26 @@ mod tests {
                     assert_eq!(entry[2]["contents"], "recorded task end\n");
                 }
             }
-            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "recorded task end\n");
-            assert_eq!(fs::read_to_string(root.join("added")).unwrap(), "recorded added text\n");
+            assert_eq!(
+                fs::read_to_string(root.join("modified")).unwrap(),
+                "recorded task end\n"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("added")).unwrap(),
+                "recorded added text\n"
+            );
             assert!(!root.join("deleted").exists());
-            assert_eq!(fs::read_to_string(root.join("untouched")).unwrap(), "unrelated user content\n");
+            assert_eq!(
+                fs::read_to_string(root.join("untouched")).unwrap(),
+                "unrelated user content\n"
+            );
             let applied_review = ReviewData::load(&root, &store, &id).unwrap();
-            assert!(applied_review.changes.iter().all(|c| c.current == Current::Ready));
+            assert!(
+                applied_review
+                    .changes
+                    .iter()
+                    .all(|c| c.current == Current::Ready)
+            );
             assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
             assert_eq!(fs::read_dir(&backup).unwrap().count(), 4);
 
@@ -1895,7 +1940,10 @@ mod tests {
             Snapshot::invalidate(&root, &store, &id, "fixture overlap").unwrap();
             assert!(reapply(&restored, &[PathBuf::from("modified")], &backup).is_err());
             assert_eq!(fs::read_dir(&backup).unwrap().count(), 5);
-            assert_eq!(fs::read_to_string(root.join("modified")).unwrap(), "my preexisting edit\n");
+            assert_eq!(
+                fs::read_to_string(root.join("modified")).unwrap(),
+                "my preexisting edit\n"
+            );
             assert!(!root.join("added").exists());
         }
     }
@@ -1950,11 +1998,17 @@ mod tests {
         let restored = ReviewData::load(&root, &store, &id).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(reapply(&restored, &paths, &backup).is_err());
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), "original");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         reapply(&restored, &paths, &backup).unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), "recorded");
     }
 

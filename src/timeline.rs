@@ -1,10 +1,10 @@
 // Native GPUI task-change review, with explicit confirmation for verified
 // single-file and batch recovery. The engine is independent of the UI.
 mod diff;
-mod navigation;
-mod snapshot;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod native_revision_test;
+mod navigation;
+mod snapshot;
 use super::*;
 use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
 pub(super) use navigation::{verified_document, verify_editor};
@@ -773,11 +773,17 @@ impl Studio {
         );
         let review = self.snapshot.as_ref().context("没有快照")?;
         ensure!(
-            review.completed && !review.loading && review.project == self.project
-                && review.request == request && !paths.is_empty(),
+            review.completed
+                && !review.loading
+                && review.project == self.project
+                && review.request == request
+                && !paths.is_empty(),
             "快照已切换或没有可应用的版本"
         );
-        ensure!(self.snapshot_origin(&review.id).is_some(), "此快照不再关联当前项目的会话");
+        ensure!(
+            self.snapshot_origin(&review.id).is_some(),
+            "此快照不再关联当前项目的会话"
+        );
         ensure!(
             paths.iter().all(|path| review
                 .changes
@@ -787,9 +793,12 @@ impl Studio {
         );
         // Reapply is deliberately one file at a time: it is a new explicit
         // write of the recorded task result, not a replay of the task.
-        ensure!(direction != RevisionDirection::Reapply || paths.len() == 1,
-            "每次仅可重新应用一个文件，请逐项审查");
-        self.snapshot.as_mut().context("没有快照")?.confirm = Some(RevisionConfirm { paths, direction });
+        ensure!(
+            direction != RevisionDirection::Reapply || paths.len() == 1,
+            "每次仅可重新应用一个文件，请逐项审查"
+        );
+        self.snapshot.as_mut().context("没有快照")?.confirm =
+            Some(RevisionConfirm { paths, direction });
         Ok(())
     }
     fn apply_revision(&mut self, request: Uuid, cx: &mut C) -> Result<()> {
@@ -817,25 +826,41 @@ impl Studio {
         );
         let review = self.snapshot.as_ref().context("没有快照")?;
         ensure!(
-            review.project == root && !review.loading && review.request == request && review.completed,
+            review.project == root
+                && !review.loading
+                && review.request == request
+                && review.completed,
             "项目或快照已切换、仍在读取或未完成"
         );
-        ensure!(self.snapshot_origin(&review.id).is_some(), "此快照不再关联当前项目的会话");
-        let confirmation = review.confirm.as_ref().context("请先确认应用快照版本")?.clone();
+        ensure!(
+            self.snapshot_origin(&review.id).is_some(),
+            "此快照不再关联当前项目的会话"
+        );
+        let confirmation = review
+            .confirm
+            .as_ref()
+            .context("请先确认应用快照版本")?
+            .clone();
         let paths = confirmation.paths;
         let direction = confirmation.direction;
         ensure!(
-            paths.iter().all(|path| review.changes.iter().any(|c| &c.path == path && direction.eligible(c.current))),
+            paths.iter().all(|path| review
+                .changes
+                .iter()
+                .any(|c| &c.path == path && direction.eligible(c.current))),
             "文件状态已变化，请重新审查"
         );
         let id = review.id.clone();
         let request = Uuid::new_v4();
         // Reserve the overlapping project before launching any disk writes.
         // Root's gate also protects accepted prompts and local write actions.
-        let ticket = self.begin_project_io(&root, match direction {
-            RevisionDirection::Restore => "恢复快照",
-            RevisionDirection::Reapply => "重新应用快照",
-        })?;
+        let ticket = self.begin_project_io(
+            &root,
+            match direction {
+                RevisionDirection::Restore => "恢复快照",
+                RevisionDirection::Reapply => "重新应用快照",
+            },
+        )?;
         let Some(mut review) = self.snapshot.take() else {
             self.end_project_io(&root, ticket);
             anyhow::bail!("快照已关闭");
@@ -856,8 +881,12 @@ impl Studio {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let backup = home().join("snapshot-recovery");
                     match direction {
-                        RevisionDirection::Restore => snapshot::recover(&review.data, &paths, &backup),
-                        RevisionDirection::Reapply => snapshot::reapply(&review.data, &paths, &backup),
+                        RevisionDirection::Restore => {
+                            snapshot::recover(&review.data, &paths, &backup)
+                        }
+                        RevisionDirection::Reapply => {
+                            snapshot::reapply(&review.data, &paths, &backup)
+                        }
                     }
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("快照写入任务异常终止，请检查恢复备份")));
@@ -900,7 +929,8 @@ impl Studio {
                 match outcome {
                     Ok(backup) => s.info(format!(
                         "已{} {count} 个文件，操作前备份：{}。如原文件仍在编辑器中，请重新打开。",
-                        direction.label(), backup.display()
+                        direction.label(),
+                        backup.display()
                     )),
                     Err(error) => s.report(Err(error)),
                 }
@@ -1035,7 +1065,11 @@ impl Studio {
                                             .iter()
                                             .cloned()
                                             .collect();
-                                        s.confirm_revision(paths, RevisionDirection::Restore, request)
+                                        s.confirm_revision(
+                                            paths,
+                                            RevisionDirection::Restore,
+                                            request,
+                                        )
                                     },
                                 ))
                             })
@@ -1068,7 +1102,16 @@ impl Studio {
                 review.confirm = None;
                 Ok(())
             });
-            let confirm = primary_btn(cx, if reapply {"确认重新应用"} else {"确认恢复"}, if reapply {I::Redo2} else {I::Undo2}, move |s, _, cx| s.apply_revision(request, cx));
+            let confirm = primary_btn(
+                cx,
+                if reapply {
+                    "确认重新应用"
+                } else {
+                    "确认恢复"
+                },
+                if reapply { I::Redo2 } else { I::Undo2 },
+                move |s, _, cx| s.apply_revision(request, cx),
+            );
             #[cfg(all(test, any(windows, target_os = "linux")))]
             let cancel = native_revision_test::mark("cancel".into(), cancel);
             #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -1247,10 +1290,14 @@ impl Studio {
                     .child("打开当前文件")
                     .child(icon(I::ArrowRight)),
                 );
-            } else if matches!(change.after, State::Missing) || matches!(change.before, State::Missing) {
+            } else if matches!(change.after, State::Missing)
+                || matches!(change.before, State::Missing)
+            {
                 actions = actions.child(hint("当前文件不存在时，可重新应用或恢复已记录版本"));
             }
-            if self.save_enabled && (change.current == Current::Ready || change.current == Current::Restored) {
+            if self.save_enabled
+                && (change.current == Current::Ready || change.current == Current::Restored)
+            {
                 let direction = if change.current == Current::Ready {
                     RevisionDirection::Restore
                 } else {
@@ -1258,16 +1305,29 @@ impl Studio {
                 };
                 let p = path.clone();
                 let restoring = direction == RevisionDirection::Restore;
-                let action = click(cx, format!("snapshot-{}-{n}", if restoring {"restore"} else {"reapply"}), move |s, _, _| {
-                    s.confirm_revision(vec![p.clone()], direction, request)
-                })
+                let action = click(
+                    cx,
+                    format!(
+                        "snapshot-{}-{n}",
+                        if restoring { "restore" } else { "reapply" }
+                    ),
+                    move |s, _, _| s.confirm_revision(vec![p.clone()], direction, request),
+                )
                 .p_1()
                 .text_color(rgb(if restoring { RED } else { BLUE }))
-                .child(if restoring { "恢复此文件" } else { "重新应用本轮改动" })
+                .child(if restoring {
+                    "恢复此文件"
+                } else {
+                    "重新应用本轮改动"
+                })
                 .child(icon(if restoring { I::Undo2 } else { I::Redo2 }));
                 #[cfg(all(test, any(windows, target_os = "linux")))]
                 let action = native_revision_test::mark(
-                    format!("{}:{}", if restoring {"restore"} else {"reapply"}, path.display()),
+                    format!(
+                        "{}:{}",
+                        if restoring { "restore" } else { "reapply" },
+                        path.display()
+                    ),
                     action,
                 );
                 actions = actions.child(spacer()).child(action);

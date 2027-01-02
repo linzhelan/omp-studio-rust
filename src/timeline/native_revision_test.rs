@@ -2,17 +2,15 @@
 //! Never runs a model or opens the regular profile.
 // Explicit imports avoid GPUI's procedural `test` macro; this is the
 // standard Rust test starting a genuine native Application.
-use super::{Current, RevisionDirection, ReviewData, Snapshot, snapshot};
+use super::{Current, ReviewData, RevisionDirection, Snapshot, snapshot};
 use crate::{Store, Studio, StudioAssets, composer_keys, home};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    AnyWindowHandle, Application, AsyncApp, Bounds, Div, Entity, Stateful, Timer,
-    TitlebarOptions, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AnyWindowHandle, Application, AsyncApp, Bounds, Div, Entity, Stateful, Timer, TitlebarOptions,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 use serde_json::Value as V;
-use std::{path::{Path, PathBuf}, time::Duration};
-use uuid::Uuid;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -23,6 +21,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use uuid::Uuid;
 
 const TITLE: &str = "Studio synthetic revision probe";
 static MARKERS: Mutex<BTreeMap<String, (i32, i32)>> = Mutex::new(BTreeMap::new());
@@ -48,7 +51,10 @@ pub(super) fn mark(id: String, action: Stateful<Div>) -> Div {
                 {
                     markers.insert(
                         id.clone(),
-                        ((x * w.scale_factor()).round() as i32, (y * w.scale_factor()).round() as i32),
+                        (
+                            (x * w.scale_factor()).round() as i32,
+                            (y * w.scale_factor()).round() as i32,
+                        ),
                     );
                 }
             }
@@ -57,17 +63,29 @@ pub(super) fn mark(id: String, action: Stateful<Div>) -> Div {
 }
 
 fn coordinates(id: &str) -> Result<(i32, i32)> {
-    MARKERS.lock().map_err(|_| anyhow::anyhow!("native marker lock"))?
-        .get(id).copied().context(format!("native control not rendered: {id}"))
+    MARKERS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("native marker lock"))?
+        .get(id)
+        .copied()
+        .context(format!("native control not rendered: {id}"))
 }
 
 #[cfg(windows)]
 fn native_click(id: &str) -> Result<()> {
     use std::ffi::c_void;
     #[repr(C)]
-    struct Point { x: i32, y: i32 }
+    struct Point {
+        x: i32,
+        y: i32,
+    }
     #[repr(C)]
-    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn FindWindowW(class: *const u16, name: *const u16) -> *mut c_void;
@@ -80,7 +98,7 @@ fn native_click(id: &str) -> Result<()> {
         fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
     }
     let title: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
-    let (x,y) = coordinates(id)?;
+    let (x, y) = coordinates(id)?;
     // Actual desktop input, only inside the synthetic process-owned HWND.
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
@@ -92,13 +110,33 @@ fn native_click(id: &str) -> Result<()> {
             SetForegroundWindow(hwnd);
             std::thread::sleep(Duration::from_millis(150));
         }
-        ensure!(GetForegroundWindow() == hwnd, "revision HWND not foreground");
-        let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-        ensure!(GetClientRect(hwnd, &mut rect) != 0 && x > rect.left && x < rect.right
-            && y > rect.top && y < rect.bottom, "revision control outside client");
+        ensure!(
+            GetForegroundWindow() == hwnd,
+            "revision HWND not foreground"
+        );
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        ensure!(
+            GetClientRect(hwnd, &mut rect) != 0
+                && x > rect.left
+                && x < rect.right
+                && y > rect.top
+                && y < rect.bottom,
+            "revision control outside client"
+        );
         let mut p = Point { x, y };
-        ensure!(ClientToScreen(hwnd, &mut p) != 0 && SetCursorPos(p.x,p.y) != 0, "native mouse positioning failed");
-        ensure!(GetForegroundWindow() == hwnd, "focus changed before revision click");
+        ensure!(
+            ClientToScreen(hwnd, &mut p) != 0 && SetCursorPos(p.x, p.y) != 0,
+            "native mouse positioning failed"
+        );
+        ensure!(
+            GetForegroundWindow() == hwnd,
+            "focus changed before revision click"
+        );
         mouse_event(0x0002, 0, 0, 0, 0);
         mouse_event(0x0004, 0, 0, 0, 0);
     }
@@ -113,21 +151,47 @@ fn native_click(id: &str) -> Result<()> {
         ensure!(out.status.success(), "xdotool native input failed");
         Ok(String::from_utf8(out.stdout)?)
     }
-    let (x,y) = coordinates(id)?;
-    let found = xdo(&["search", "--onlyvisible", "--name", "^Studio synthetic revision probe$"])?;
+    let (x, y) = coordinates(id)?;
+    let found = xdo(&[
+        "search",
+        "--onlyvisible",
+        "--name",
+        "^Studio synthetic revision probe$",
+    ])?;
     let windows: Vec<_> = found.split_whitespace().collect();
-    ensure!(windows.len() == 1, "revision native window missing or ambiguous");
+    ensure!(
+        windows.len() == 1,
+        "revision native window missing or ambiguous"
+    );
     let window = windows[0];
-    ensure!(xdo(&["getwindowpid", window])?.trim().parse::<u32>()? == std::process::id(),
-        "revision X11 window not owned by test");
+    ensure!(
+        xdo(&["getwindowpid", window])?.trim().parse::<u32>()? == std::process::id(),
+        "revision X11 window not owned by test"
+    );
     let geometry = xdo(&["getwindowgeometry", "--shell", window])?;
     let field = |key: &str| -> Result<i32> {
-        geometry.lines().find_map(|row| row.strip_prefix(key)).context("native geometry missing")?
-            .parse::<i32>().context("invalid native geometry")
+        geometry
+            .lines()
+            .find_map(|row| row.strip_prefix(key))
+            .context("native geometry missing")?
+            .parse::<i32>()
+            .context("invalid native geometry")
     };
-    ensure!(x > 0 && y > 0 && x < field("WIDTH=")? && y < field("HEIGHT=")?,
-        "revision control outside native window");
-    xdo(&["mousemove", "--window", window, &x.to_string(), &y.to_string(), "sleep", "0.1", "click", "1"])?;
+    ensure!(
+        x > 0 && y > 0 && x < field("WIDTH=")? && y < field("HEIGHT=")?,
+        "revision control outside native window"
+    );
+    xdo(&[
+        "mousemove",
+        "--window",
+        window,
+        &x.to_string(),
+        &y.to_string(),
+        "sleep",
+        "0.1",
+        "click",
+        "1",
+    ])?;
     Ok(())
 }
 
@@ -151,12 +215,19 @@ async fn wait_state(
 
 fn state(s: &Studio, current: Current) -> bool {
     !s.project_io_busy(&s.project)
-        && s.snapshot.as_ref().is_some_and(|r| !r.loading && r.load_error.is_none()
-        && r.changes.len() == 1 && r.changes[0].current == current)
+        && s.snapshot.as_ref().is_some_and(|r| {
+            !r.loading
+                && r.load_error.is_none()
+                && r.changes.len() == 1
+                && r.changes[0].current == current
+        })
 }
 fn confirmation(s: &Studio, direction: RevisionDirection) -> bool {
-    s.snapshot.as_ref().is_some_and(|r| r.confirm.as_ref().is_some_and(|c|
-        c.direction == direction && c.paths == [PathBuf::from("modified.txt")]))
+    s.snapshot.as_ref().is_some_and(|r| {
+        r.confirm
+            .as_ref()
+            .is_some_and(|c| c.direction == direction && c.paths == [PathBuf::from("modified.txt")])
+    })
 }
 fn count_backups(dir: &Path) -> Result<usize> {
     Ok(fs::read_dir(dir)?.count())
@@ -165,12 +236,18 @@ fn count_backups(dir: &Path) -> Result<usize> {
 #[test]
 #[ignore = "run only in a fresh isolated native GUI fixture profile"]
 fn native_studio_review_reapply_probe() {
-    let root = PathBuf::from(std::env::var_os("OMP_STUDIO_REVISION_TEST_ROOT").expect("isolated revision fixture required"));
+    let root = PathBuf::from(
+        std::env::var_os("OMP_STUDIO_REVISION_TEST_ROOT")
+            .expect("isolated revision fixture required"),
+    );
     assert!(root.is_absolute() && root.is_dir());
     let studio_dir = root.join("studio");
     let agent_dir = root.join("agent");
     assert_eq!(home(), studio_dir);
-    assert_eq!(std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from), Some(agent_dir.clone()));
+    assert_eq!(
+        std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from),
+        Some(agent_dir.clone())
+    );
     assert!(!studio_dir.exists() && !agent_dir.exists());
     fs::create_dir(&agent_dir).unwrap();
     let project = root.join("project");
@@ -188,7 +265,10 @@ fn native_studio_review_reapply_probe() {
 
     let mut store = Store::default();
     store.restore_session_on_startup = true;
-    store.runtime = root.join("missing-synthetic-runtime").to_string_lossy().into_owned();
+    store.runtime = root
+        .join("missing-synthetic-runtime")
+        .to_string_lossy()
+        .into_owned();
     store.readonly = true;
     store.update_watch.enabled = false;
     store.visit(project.clone());
@@ -285,5 +365,8 @@ fn native_studio_review_reapply_probe() {
             let _=cx.update(|cx|cx.quit());
         }).detach();
     });
-    assert!(success.load(Ordering::Acquire),"native revision GUI probe failed");
+    assert!(
+        success.load(Ordering::Acquire),
+        "native revision GUI probe failed"
+    );
 }
