@@ -1,14 +1,22 @@
-# Manual strict Runtime promotion (disabled, no automatic release)
+# Manual strict Runtime promotion (reviewed pins, no automatic release)
 This standalone branch prepares promotion of the exact known tested phase11
-CI artifacts, not a rebuild. **Not enabled:** verify_ci.sh contains explicit
-UNAPPROVED pins; it fails before any network request. No release or tag created.
-Only after independently reviewed exact-artifact Studio adapter E2E and explicit root
-authorization may the pins be replaced by the immutable run ID, job ID/name and
-head SHA. A reviewed success must establish the adapter actually used the same PE
-fingerprint, not merely a green unrelated check. No arbitrary caller-provided pins.
+CI artifacts, not a rebuild. Root authorized preparing exact adapter pins, not
+dispatching yet. No release or tag created. Reviewed actual Windows Rust adapter
+run 53230014323, job 164840638540 (windows), head
+8f3e0c4efdf6b10811bfd53a4070029ddd67c154, proof artifact 18438081929
+(size 48008 bytes, SHA256 7237d647548d08b79aefc90f8716707073b3809e04a003f81bb352cc618ec926;
+expires 2027-01-09 01:38:15Z). Actual 139.20s test passed on exact
+Phase11 Windows PE 394653184 B SHA256 d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42;
+archive digest verified by adapter workflow. Actual synthetic strict bootstrap,
+status/import, SSE, approved read/write and deny, loss of vault blocked write
+and subsequent inference, no persisted synthetic key. Source/test pin:
+https://github.com/linzhelan/omp-studio-rust/blob/8f3e0c4efdf6b10811bfd53a4070029ddd67c154/experiments/strict-adapter/verified-test-artifact.json
+Adapter run: https://github.com/linzhelan/omp-studio-rust/actions/runs/53230014323
+Original build run: https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748
+The preflight verifies actual immutable pin and proof ZIP positive marker.
 
 The workflow is manual-dispatch-only on refs/heads/phase11-runtime-promotion,
-requires exact confirmation string, and will fail closed while pins absent. GitHub
+requires exact confirmation string and fails closed if any immutable evidence differs. GitHub
 workflow_dispatch requires the workflow file be present on the default branch to
 be dispatchable. This independent branch is deliberately not merged; root can
 select the branch only after deliberate default-branch workflow enablement or
@@ -38,5 +46,5 @@ trusted runner and job permissions id-token:write and attestations:write, verifi
 attestation output; none requested here and none exists. The original proven build
 artifact digest and immutable workflow/job provenance are retained in the evidence doc.
 
-Local synthetic verifier test and bash syntax tests run. No actual promotion API
+Local synthetic verifier test and bash syntax tests run. Actual proof archive check is part of the unexecuted promotion preflight. No actual promotion API
 calls executed. No provider or user data touched.
