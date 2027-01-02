@@ -699,6 +699,53 @@ impl Studio {
         self.finish_open_file(line, w, cx)?;
         self.focus_field("editor", w, cx);
         self.info(format!("已定位当前文件第 {line} 行（与差异新版本一致）"));
+
+        // InputState positions the caret immediately, but its scroll math initially
+        // uses the old layout. The Files page and success banner change the
+        // viewport after the click. Re-reveal the same caret after the new
+        // layout is drawn; never move a newer caret or reopen/replace a draft.
+        let field = self.fields["editor"].clone();
+        let revision = self
+            .doc_watch
+            .as_ref()
+            .context("编辑器状态不完整")?
+            .revision;
+        let status = self.status.clone();
+        let project = self.project.clone();
+        let target = gpui_component::input::Position::new((line - 1) as u32, 0);
+        cx.on_next_frame(w, move |_, w, cx| {
+            // GPUI executes next-frame callbacks before drawing. Schedule the
+            // second one after a new frame containing the editor's actual bounds.
+            cx.on_next_frame(w, move |s, w, cx| {
+                if s.page != Files
+                    || s.project != project
+                    || s.status != status
+                    || !matches!(s.doc_view, EditorView::Edit)
+                    || s.doc.as_ref().is_none_or(|d| d.path != path)
+                    || s.doc_watch.as_ref().is_none_or(|d| d.revision != revision)
+                    || s.fields
+                        .get("editor")
+                        .is_none_or(|f| f.entity_id() != field.entity_id())
+                    || !w.is_window_active()
+                    || !field.read(cx).focus_handle(cx).is_focused(w)
+                    || field.read(cx).cursor_position() != target
+                    || s.document_dirty(&path, cx)
+                    || composer_is_composing(&field, w, cx)
+                {
+                    return;
+                }
+                field.update(cx, |state, cx| {
+                    let selection =
+                        gpui::EntityInputHandler::selected_text_range(state, true, w, cx);
+                    if selection.is_some_and(|selection| selection.range.is_empty())
+                        && state.cursor_position() == target
+                    {
+                        state.set_cursor_position(target, w, cx);
+                    }
+                });
+            });
+            cx.notify();
+        });
         Ok(())
     }
     fn finish_open_file(&mut self, line: usize, w: &mut Window, cx: &mut C) -> Result<()> {
