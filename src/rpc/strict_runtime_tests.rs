@@ -236,15 +236,21 @@ for line in sys.stdin:
 "#;
 #[cfg(unix)]
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
+    fixture_for_protocol(VaultProtocol::ExistingStockV1)
+}
+#[cfg(unix)]
+fn fixture_for_protocol(
+    protocol: VaultProtocol,
+) -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let studio = root.join("studio");
     private_new(&studio).unwrap();
-    let base = studio.join(ROOT_NAME);
-    private_new(&base).unwrap();
+    let base = studio.join(protocol.root_name());
+    private_new_for(&base, protocol).unwrap();
     let runtime = base.join("runtime");
-    private_new(&runtime).unwrap();
+    private_new_for(&runtime, protocol).unwrap();
     let executable = runtime.join("fake-omp");
     fs::write(&executable, FAKE).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -252,11 +258,13 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
         release: "synthetic-only",
         source_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         file_name: "fake-omp",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: FAKE.len() as u64,
         sha256: Sha256::digest(FAKE.as_bytes()).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
-        protocol: VaultProtocol::ExistingStockV1,
+        protocol,
     };
     let project = root.join("project");
     private_new(&project).unwrap();
@@ -271,7 +279,7 @@ fn new_profile(studio: &Path, project: &Path, pin: ReleasePin) -> Profile {
         .unwrap();
     assert!(
         !studio
-            .join(ROOT_NAME)
+            .join(pin.protocol.root_name())
             .join("profiles")
             .join(review.profile_id())
             .exists()
@@ -541,6 +549,8 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
             release: "hosted-experimental-dedicated-v2-only",
             source_commit: Box::leak(source_commit.into_boxed_str()),
             file_name: "omp-dedicated-v2-fixture.exe",
+            asset_name: "synthetic-test-file",
+            release_url: "",
             size,
             sha256: digest,
             published_provenance_reviewed: false,
@@ -849,6 +859,8 @@ fn install_verifies_before_creating_and_never_overwrites() {
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
@@ -909,6 +921,8 @@ fn install_rejects_symlink_source_and_destination() {
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
@@ -957,10 +971,10 @@ fn versioned_vault_status_and_bootstrap_are_exact() {
 #[test]
 #[ignore = "explicit local Python3 synthetic process only; not OS vault proof"]
 fn dedicated_v2_protocol_refuses_v1_markers_and_manifest() {
-    let (_tmp, studio, project, v1pin) = fixture();
-    let pin = ReleasePin {
-        protocol: VaultProtocol::DedicatedV2,
-        ..v1pin
+    let (_tmp, studio, project, pin) = fixture_for_protocol(VaultProtocol::DedicatedV2);
+    let v1pin = ReleasePin {
+        protocol: VaultProtocol::ExistingStockV1,
+        ..pin
     };
     let review = Manager::at(&studio, pin)
         .unwrap()
@@ -972,12 +986,23 @@ fn dedicated_v2_protocol_refuses_v1_markers_and_manifest() {
     let id = profile.manifest.id.clone();
     let path = profile.layout.agent.clone();
     drop(profile);
-    assert!(
-        Manager::at(&studio, v1pin)
+    assert!(Manager::at(&studio, v1pin).is_err());
+    let manifest_path = studio
+        .join(ROOT_NAME_V2)
+        .join("profiles")
+        .join(&id)
+        .join("manifest.json");
+    let original = fs::read(&manifest_path).unwrap();
+    let mut modified: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    modified["schema"] = serde_json::json!(2);
+    fs::write(&manifest_path, serde_json::to_vec(&modified).unwrap()).unwrap();
+    assert!(matches!(
+        Manager::at(&studio, pin)
             .unwrap()
-            .open_existing(&id, &project, &fixture_selection())
-            .is_err()
-    );
+            .open_existing(&id, &project, &fixture_selection()),
+        Err(Failure::Profile)
+    ));
+    fs::write(&manifest_path, original).unwrap();
     fs::write(path.join("fixture-scenario"), "stock-status").unwrap();
     assert!(matches!(
         Manager::at(&studio, pin)
@@ -1010,4 +1035,69 @@ fn dedicated_v2_protocol_refuses_v1_markers_and_manifest() {
     next_settle(&mut session);
     assert!(!project.join("out.txt").exists());
     session.close().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_acl() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let studio = root.join("synthetic-broad-parent");
+    strict_acl::create_broad_test_directory(&studio).unwrap();
+    let pin = ReleasePin {
+        release: "synthetic-acl-only",
+        source_commit: "1111111111111111111111111111111111111111",
+        file_name: "omp-dedicated-v2-fixture.exe",
+        asset_name: "test.exe",
+        release_url: "",
+        size: 12,
+        sha256: Sha256::digest(b"fixture-test").into(),
+        published_provenance_reviewed: false,
+        vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::DedicatedV2,
+    };
+    let source = root.join("fixture-selected.exe");
+    fs::write(&source, b"fixture-test").unwrap();
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Missing
+    );
+    assert_eq!(
+        install_with_pin(&studio, &source, pin).unwrap(),
+        RuntimeInstallOutcome::Installed
+    );
+    let base = studio.join(ROOT_NAME_V2);
+    strict_acl::verify_directory(&base, true).unwrap();
+    strict_acl::verify_directory(&base.join("runtime"), true).unwrap();
+    strict_acl::verify_file(&base.join("runtime").join(pin.file_name)).unwrap();
+    let profiles = base.join("profiles");
+    private_dir_for(&profiles, pin.protocol).unwrap();
+    let id = "a".repeat(64);
+    let layout = Layout::at(profiles.join(id), pin.protocol);
+    layout.create().unwrap();
+    layout.verify_dirs().unwrap();
+    let native_dir = layout.home.join(".omp");
+    fs::create_dir(&native_dir).unwrap();
+    strict_acl::verify_directory(&native_dir, false).unwrap();
+    let inherited_db = layout.agent.join("agent.db");
+    fs::write(&inherited_db, b"synthetic no credentials").unwrap();
+    strict_acl::verify_file(&inherited_db).unwrap();
+    layout.verify_dirs().unwrap();
+    // Broad existing v2 root rejected; no overwrite, permission repair, or
+    // stock root creation. Repeat check must still reject unchanged DACL.
+    let other = root.join("other");
+    private_new(&other).unwrap();
+    let unsafe_base = other.join(ROOT_NAME_V2);
+    strict_acl::create_broad_test_directory(&unsafe_base).unwrap();
+    let preserve = unsafe_base.join("existing-marker");
+    fs::write(&preserve, b"do not rewrite").unwrap();
+    assert_eq!(
+        installed_with_pin(&other, pin),
+        RuntimeInstallState::Rejected
+    );
+    assert!(install_with_pin(&other, &source, pin).is_err());
+    assert!(strict_acl::verify_directory(&unsafe_base, true).is_err());
+    assert_eq!(fs::read(&preserve).unwrap(), b"do not rewrite");
+    assert!(!unsafe_base.join("runtime").exists());
+    assert!(!other.join(ROOT_NAME).exists());
 }

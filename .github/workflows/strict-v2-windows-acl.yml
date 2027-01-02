@@ -1,0 +1,43 @@
+name: Fresh strict-managed-v2 Windows ACL boundary
+on:
+  push:
+    branches: [phase12-v2-windows-acl]
+    paths: ["src/rpc/strict_acl.rs", "src/rpc/strict_runtime.rs", "src/rpc/strict_runtime_tests.rs", "Cargo.toml", ".github/workflows/strict-v2-windows-acl.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-v2-windows-acl-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase12-v2-windows-acl'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Actual Studio Windows ACL tests, synthetic directory and bytes only
+        shell: pwsh
+        run: |
+          cargo +stable test --locked rpc::strict_runtime::tests -- --nocapture | Tee-Object strict-v2-windows-acl.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path strict-v2-windows-acl.log -SimpleMatch 'dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_acl ... ok')) { exit 1 }
+          if (-not (Select-String -Path strict-v2-windows-acl.log -SimpleMatch '7 passed; 0 failed')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-v2-windows-acl-test-log
+          path: strict-v2-windows-acl.log
