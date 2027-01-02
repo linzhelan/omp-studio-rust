@@ -19,3 +19,6 @@ experiments/omp-v19.9.2-strict-egress/** text eol=lf
 
 experiments/omp-v19.9.2-strict-dedicated-v2/** text eol=lf
 .github/workflows/experimental-strict-dedicated-v2.yml text eol=lf
+
+experiments/strict-runtime-promotion/** text eol=lf
+.github/workflows/promote-experimental-strict-runtime.yml text eol=lf

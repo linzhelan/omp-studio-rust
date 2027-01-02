@@ -1,0 +1,74 @@
+name: Explicitly promote verified experimental dedicated v2 strict runtime
+on:
+  push:
+    branches: [phase12-runtime-promotion]
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Exact explicit authorization: PROMOTE_PHASE12_EXPERIMENTAL_STRICT_RUNTIME'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: phase12-experimental-runtime-promotion
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: >-
+      github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase12-runtime-promotion' && ((github.event_name == 'workflow_dispatch' && inputs.confirm == 'PROMOTE_PHASE12_EXPERIMENTAL_STRICT_RUNTIME') || (github.event_name == 'push' && github.event.after == github.sha && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.head_commit.message == 'release: PROMOTE_PHASE12_EXPERIMENTAL_STRICT_RUNTIME'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Validate branch authorization and unchanged authorization commit tree
+        env:
+          PROMOTION_CONFIRM: ${{ inputs.confirm }}
+        run: bash experiments/strict-runtime-promotion/authorize.sh
+      - name: Check integrity verifier with synthetic files
+        run: |
+          cd experiments/strict-runtime-promotion
+          python3 -B -m unittest -v test_verify_artifact.py
+      - name: Require exact green build and independently reviewed adapter gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash experiments/strict-runtime-promotion/verify_ci.sh
+      - name: Retrieve exact verified retained artifacts and verify hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash experiments/strict-runtime-promotion/retrieve.sh "$RUNNER_TEMP/phase12-verified"
+  publish-experimental:
+    needs: verify
+    if: >-
+      github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase12-runtime-promotion' && ((github.event_name == 'workflow_dispatch' && inputs.confirm == 'PROMOTE_PHASE12_EXPERIMENTAL_STRICT_RUNTIME') || (github.event_name == 'push' && github.event.after == github.sha && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.head_commit.message == 'release: PROMOTE_PHASE12_EXPERIMENTAL_STRICT_RUNTIME'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Re-validate branch authorization and unchanged authorization commit tree
+        env:
+          PROMOTION_CONFIRM: ${{ inputs.confirm }}
+        run: bash experiments/strict-runtime-promotion/authorize.sh
+      - name: Re-verify exact CI proof and artifact bytes (no artifact substitution)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash experiments/strict-runtime-promotion/verify_ci.sh
+          bash experiments/strict-runtime-promotion/retrieve.sh "$RUNNER_TEMP/phase12-verified"
+      - name: Collect exact source patch, upstream licenses and build recipe
+        run: bash experiments/strict-runtime-promotion/prepare_notices.sh "$RUNNER_TEMP/phase12-verified/assets" "$RUNNER_TEMP/phase12-notices"
+      - name: Create draft experimental release, verify remote digests, then publish non-latest prerelease only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTION_CONFIRM: ${{ inputs.confirm }}
+        run: bash experiments/strict-runtime-promotion/promote.sh "$RUNNER_TEMP/phase12-verified/assets"
