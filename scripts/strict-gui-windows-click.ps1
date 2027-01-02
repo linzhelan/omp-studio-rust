@@ -38,6 +38,9 @@ public static class StrictGuiNative {
  }
  public delegate bool EnumProc(IntPtr h,IntPtr data);
  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h,EnumProc callback,IntPtr param);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback,IntPtr param);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint threadId,ref GUIINFO info);
  [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent,IntPtr child);
  [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr h);
@@ -79,17 +82,46 @@ function Wait-Stage([string]$Stage,[int]$Timeout=90,[int]$Length=-1) {
     }
     throw "Timed out waiting for native state $Stage"
 }
+$script:lastMain=[IntPtr]::Zero
+function Is-StudioWindow([IntPtr]$h){
+    if ($h -eq 0 -or -not [StrictGuiNative]::IsWindow($h) -or -not [StrictGuiNative]::IsWindowVisible($h)){return $false}
+    [uint32]$pidOfWindow=0
+    [StrictGuiNative]::GetWindowThreadProcessId($h,[ref]$pidOfWindow)|Out-Null
+    if ($pidOfWindow -ne $StudioPid){return $false}
+    $class=[Text.StringBuilder]::new(256)
+    [StrictGuiNative]::GetClassName($h,$class,256)|Out-Null
+    if ($class.ToString() -eq '#32770'){return $false} # native modal, never main
+    $rect=New-Object StrictGuiNative+RECT
+    if (-not [StrictGuiNative]::GetClientRect($h,[ref]$rect)){return $false}
+    return ($rect.Right-$rect.Left -ge 300 -and $rect.Bottom-$rect.Top -ge 250)
+}
 function Find-Main {
     $until=(Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $until) {
-        $p=Get-Process -Id $StudioPid -ErrorAction SilentlyContinue
-        if (-not $p){throw 'Native GUI process exited'}
-        $p.Refresh()
-        if ($p.MainWindowHandle -ne 0) { return [IntPtr]$p.MainWindowHandle }
+        if (-not (Get-Process -Id $StudioPid -ErrorAction SilentlyContinue)){throw 'Native GUI process exited'}
+        if (Is-StudioWindow $script:lastMain){return $script:lastMain}
+        # MainWindowHandle is stale/may refer to a hidden small modal after
+        # native file picker close. Enumerate actual owned visible windows.
+        $script:strictTop=[Collections.Generic.List[IntPtr]]::new()
+        $callback=[StrictGuiNative+EnumProc]{param($candidate,$unused)
+            if (Is-StudioWindow $candidate){$script:strictTop.Add($candidate)}
+            return $true
+        }
+        [StrictGuiNative]::EnumWindows($callback,[IntPtr]::Zero)|Out-Null
+        if ($script:strictTop.Count -gt 0){
+            $preferred=@($script:strictTop|Where-Object {
+                $title=[Text.StringBuilder]::new(256)
+                [StrictGuiNative]::GetWindowText($_,$title,256)|Out-Null
+                $title.ToString().StartsWith('OMP Studio')
+            })
+            if ($preferred.Count -eq 1){$script:lastMain=$preferred[0];return $script:lastMain}
+            if ($script:strictTop.Count -eq 1){$script:lastMain=$script:strictTop[0];return $script:lastMain}
+        }
         Start-Sleep -Milliseconds 150
     }
-    throw 'Native GUI window not found'
+    throw 'Owned visible native Studio window not found'
 }
+
 function Place-Main {
     $h=Find-Main
     [StrictGuiNative]::ShowWindow($h,9)|Out-Null
@@ -104,7 +136,10 @@ function Place-Main {
     Start-Sleep -Milliseconds 650
 }
 function Capture([string]$Name) {
+    Start-Sleep -Milliseconds 450
     $h=Find-Main
+    [StrictGuiNative]::SetForegroundWindow($h)|Out-Null
+    Start-Sleep -Milliseconds 180
     $r=New-Object StrictGuiNative+RECT
     if (-not [StrictGuiNative]::GetClientRect($h,[ref]$r)) {throw 'Native screenshot client rect unavailable'}
     $origin=New-Object StrictGuiNative+POINT;$origin.X=0;$origin.Y=0
