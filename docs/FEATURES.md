@@ -359,3 +359,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 严格文件路径独立候选 [53266591296](https://github.com/linzhelan/omp-studio-rust/actions/runs/53266591296)：Windows/Linux 53 项各自通过并实际验证忽略规则、过期审批拒绝、原始 UTF-8 BOM/CRLF 字节及 SHA-256；没有生产启用、发行或新运行时审核。继续精确编辑和安全恢复后再独立审核。
 
 - 合并候选 `b35c768e` [双平台五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625)：Windows 214 通过/22 忽略，Linux 225 通过/24 忽略，0 失败；Clippy 有警告。合并后 [真实 Windows 原生选择器会话重开](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 4+1 绑定/门禁与 1 项完整实测通过（167.65 秒）。源代码已合并候选，尚未发行 0.1.10。
+
+- 独立对话窗口 P0 输入增强：`@` 文件和文件夹搜索、键盘 Tab 补全、异步有界路径检索、过期 token/项目绑定防护，独立草稿和中文输入组合态保护，不自动发送。Windows 3 路径测试+原生 GPUI 1 项；Linux 4 路径测试+原生 GPUI 1 项通过，各自 `cargo check --all-targets --locked` 成功。真实测试、限制和操作：[POPOUT-REFERENCES.md](POPOUT-REFERENCES.md)，未进入 0.1.9 安装包。

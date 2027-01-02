@@ -9,7 +9,18 @@ struct Popout {
     pager: Pager,
     expanded: HashSet<usize>,
     error: String,
+    reference_search: Option<PopoutReferenceSearch>,
+    reference_running: bool,
 }
+
+/// One bounded project metadata search belongs to this exact independent draft.
+struct PopoutReferenceSearch {
+    id: String,
+    project: PathBuf,
+    token: chat::completion::Context,
+    result: Option<Result<chat::references::SearchResult>>,
+}
+
 pub fn open(i: usize, cx: &mut C) -> Result<()> {
     let studio = cx.entity();
     App::defer(cx, move |cx| {
@@ -112,6 +123,8 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
                     pager: Pager::default(),
                     expanded: HashSet::new(),
                     error: String::new(),
+                    reference_search: None,
+                    reference_running: false,
                 }
             });
             cx.new(|cx| Root::new(panel, w, cx))
@@ -138,6 +151,17 @@ pub(crate) fn probe_input(root: AnyView, cx: &App) -> Result<Field> {
 impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
+        let token = chat::composer::current(&self.input, cx);
+        if self
+            .reference_search
+            .as_ref()
+            .is_some_and(|search| token.as_ref() != Some(&search.token))
+        {
+            // Invalidate immediately when the text no longer contains the
+            // searched token. An old worker may finish, but cannot attach
+            // its result to a later request.
+            self.reference_search = None;
+        }
         let i = self.session;
         self.studio.update(cx, |s, cx| {
             if let Some(session) = s
@@ -220,6 +244,111 @@ impl Popout {
         self.keep_draft(cx);
         Ok(())
     }
+    fn reference_binding(
+        &self,
+        expected: &chat::completion::Context,
+        cx: &App,
+    ) -> Result<(String, PathBuf)> {
+        ensure!(
+            chat::composer::current(&self.input, cx).as_ref() == Some(expected),
+            "引用位置已改变，请重新查询"
+        );
+        let studio = self.studio.read(cx);
+        let session = studio
+            .store
+            .sessions
+            .get(self.session)
+            .filter(|s| studio.save_enabled && !s.archived && !s.deleted)
+            .context("会话已关闭或只读")?;
+        Ok((session.id.clone(), session.project.clone()))
+    }
+
+    fn begin_reference_search(
+        &mut self,
+        expected: &chat::completion::Context,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            !composer_is_composing(&self.input, w, cx),
+            "请先完成输入法组合"
+        );
+        let chat::completion::Trigger::Mention { query, .. } = &expected.trigger else {
+            anyhow::bail!("当前不是文件引用");
+        };
+        ensure!(!self.reference_running, "正在搜索项目路径，请稍候");
+        let (id, project) = self.reference_binding(expected, cx)?;
+        self.reference_search = Some(PopoutReferenceSearch {
+            id,
+            project: project.clone(),
+            token: expected.clone(),
+            result: None,
+        });
+        self.reference_running = true;
+        let query = query.clone();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                chat::references::search(&project, &query)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("文件引用搜索线程异常终止")))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |p, cx| {
+                p.reference_running = false;
+                if let Some(search) = p.reference_search.as_mut() {
+                    search.result = Some(result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn choose_reference(
+        &mut self,
+        expected: &chat::completion::Context,
+        candidate: &chat::references::Candidate,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(
+            !composer_is_composing(&self.input, w, cx),
+            "请先完成输入法组合"
+        );
+        let (id, project) = self.reference_binding(expected, cx)?;
+        ensure!(
+            self.reference_search.as_ref().is_some_and(|search| {
+                search.id == id
+                    && search.project == project
+                    && &search.token == expected
+                    && search.result.as_ref().is_some_and(|result| {
+                        result.as_ref().is_ok_and(|r| {
+                            r.entries.iter().any(|c| {
+                                c.path == candidate.path && c.directory == candidate.directory
+                            })
+                        })
+                    })
+            }),
+            "搜索结果已变化，请重新选择"
+        );
+        // Recheck the picked path at insertion, including type and containment.
+        // Only the native path token is added; no file content or runtime call.
+        let reference = chat::references::project_reference(&project, &candidate.path)?;
+        ensure!(
+            reference.relative == candidate.path && reference.directory == candidate.directory,
+            "引用目标已改变，请重新选择"
+        );
+        chat::composer::replace(&self.input, expected, &reference.token, w, cx)?;
+        self.reference_search = None;
+        self.keep_draft(cx);
+        self.error.clear();
+        cx.notify();
+        Ok(())
+    }
+
     fn first_completion(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<bool> {
         if composer_is_composing(&self.input, w, cx) {
             return Ok(false);
@@ -242,10 +371,26 @@ impl Popout {
                     .next();
             (id, choice)
         };
-        let Some(choice) = choice else {
+        if let Some(choice) = choice {
+            self.choose_completion(&id, &token, &choice, w, cx)?;
+            return Ok(true);
+        }
+        if !matches!(token.trigger, chat::completion::Trigger::Mention { .. }) {
             return Ok(false);
-        };
-        self.choose_completion(&id, &token, &choice, w, cx)?;
+        }
+        let (id, project) = self.reference_binding(&token, cx)?;
+        let first = self
+            .reference_search
+            .as_ref()
+            .filter(|search| search.id == id && search.project == project && search.token == token)
+            .and_then(|search| search.result.as_ref().and_then(|r| r.as_ref().ok()))
+            .and_then(|r| r.entries.first())
+            .cloned();
+        if let Some(candidate) = first {
+            self.choose_reference(&token, &candidate, w, cx)?;
+        } else if !self.reference_running {
+            self.begin_reference_search(&token, w, cx)?;
+        }
         Ok(true)
     }
     fn completion_panel(&self, w: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
@@ -274,15 +419,13 @@ impl Popout {
             return None;
         }
         let mut d = card().gap_1().child(hint(if mention {
-            "原生 Agent 引用 · 只填入 agent:// URI"
+            "@ 引用 · 项目文件 / 文件夹与原生 Agent"
         } else {
             "原生 OMP 指令 · 只填入草稿，发送时才执行"
         }));
         if picks.is_empty() {
             if mention {
-                d = d.child(hint(
-                    "无匹配的本会话原生 Agent；项目文件请使用主窗口引用面板。",
-                ));
+                d = d.child(hint("无匹配的本会话原生 Agent；可查找项目路径。"));
             } else if !connected {
                 d = d.child(Self::action(
                     cx,
@@ -330,6 +473,75 @@ impl Popout {
                 ));
             }
             d = d.child(list);
+        }
+        if mention {
+            let expected = token.clone();
+            let binding = self.reference_binding(&token, cx).ok();
+            let search = self.reference_search.as_ref().filter(|search| {
+                binding.as_ref().is_some_and(|(id, project)| {
+                    &search.id == id && &search.project == project && search.token == token
+                })
+            });
+            d = d.child(hint(
+                "路径引用只填入 OMP @ token；不自动发送或传输完整文件。",
+            ));
+            if self.reference_running {
+                d = d.child(hint("正在后台搜索项目路径…"));
+            } else {
+                d = d.child(Self::action(
+                    cx,
+                    "pop-file-search",
+                    "查找项目文件 / 文件夹",
+                    move |p, w, cx| {
+                        if let Err(e) = p.begin_reference_search(&expected, w, cx) {
+                            p.error = format!("{e:#}");
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            if let Some(result) = search.and_then(|search| search.result.as_ref()) {
+                match result {
+                    Ok(result) if result.entries.is_empty() => {
+                        d = d.child(hint("没有匹配的项目文件或文件夹"));
+                    }
+                    Ok(result) => {
+                        let mut files = col()
+                            .gap_1()
+                            .max_h(px(150.))
+                            .id("pop-file-results")
+                            .overflow_y_scroll();
+                        for (n, candidate) in result.entries.iter().take(12).cloned().enumerate() {
+                            let expect = token.clone();
+                            let label = format!(
+                                "{} · {}",
+                                if candidate.directory {
+                                    "文件夹"
+                                } else {
+                                    "文件"
+                                },
+                                candidate.path.display()
+                            );
+                            files = files.child(Self::action(
+                                cx,
+                                format!("pop-file-{n}"),
+                                label,
+                                move |p, w, cx| {
+                                    if let Err(e) = p.choose_reference(&expect, &candidate, w, cx) {
+                                        p.error = format!("{e:#}");
+                                        cx.notify();
+                                    }
+                                },
+                            ));
+                        }
+                        d = d.child(files);
+                        if result.truncated || result.entries.len() > 12 {
+                            d = d.child(hint("仅显示前 12 个结果；请缩小路径关键字后再次查找。"));
+                        }
+                    }
+                    Err(error) => d = d.child(hint(format!("无法查询项目路径：{error:#}"))),
+                }
+            }
         }
         Some(d)
     }

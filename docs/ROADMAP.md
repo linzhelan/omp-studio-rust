@@ -167,3 +167,5 @@ cargo build --release --locked
 - [x] 专用配置选择器合并后 [Windows/Linux 五项 Cargo 验收](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387625) 及 [Windows 原生流程复验](https://github.com/linzhelan/omp-studio-rust/actions/runs/53267387662) 全部通过；新版本安装包待发行。
 - [x] 独立严格文件路径候选：Windows/Linux 真实候选测试通过；仍未发布、未启用或替换已审核的 Phase 14 运行时。
 - [ ] 精确单处文件编辑、新的明确工具审批、集成与发行验收；后续安全快照恢复。
+
+- [x] 独立对话窗口项目文件/文件夹 `@` 补全、异步搜索及过期结果防护，[Windows/Linux 原生测试通过](POPOUT-REFERENCES.md)，下一版合并验收待完成。
