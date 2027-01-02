@@ -2045,11 +2045,13 @@ pub(crate) fn record_windows_gui_control(id: &str, x: f32, y: f32) {
     let Some((root, stage)) = GUI_CONTROL_CONTEXT.get() else {
         return;
     };
-    let chooser_button = id.strip_prefix("strict-profile-pick-").is_some_and(|suffix| {
-        suffix
-            .parse::<usize>()
-            .is_ok_and(|index| index < 64 && suffix == index.to_string())
-    });
+    let chooser_button = id
+        .strip_prefix("strict-profile-pick-")
+        .is_some_and(|suffix| {
+            suffix
+                .parse::<usize>()
+                .is_ok_and(|index| index < 64 && suffix == index.to_string())
+        });
     if !(id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') || chooser_button)
         || !x.is_finite()
         || !y.is_finite()
