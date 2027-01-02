@@ -385,7 +385,7 @@ try{
 	const unavailable=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true,"",1));
 	check(unavailable.status==="unavailable_vault"&&unavailable.profileId===id,"Missing vault status not refused");
 	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
-	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","write","result","read","result","write","result","write","result","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
+	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","read","result","write","result","read","result","write","result","write","result","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
 	check(unexpectedProbes.length===0&&discoveryProbes.size===0,"Unexpected non-chat/discovery request: "+JSON.stringify(unexpectedProbes));
 	check(blockedProxyRequests===0,"Unexpected blocked proxy attempts (sanitized, never forwarded): "+JSON.stringify(proxyAttempts));
 	console.log("Native raw RPC embedded mentions refused in readonly + approved file mode; literal bare atom reached selected endpoint without expansion.");
