@@ -1,6 +1,6 @@
-# 实际 bundled PE 到 Rust 严格 adapter 的专用托管验证准备
+# 实际 bundled PE 到 Rust 严格 adapter 的专用托管验证
 
-## 现状：尚未批准 artifact，尚未运行正向 bundled E2E
+## 早期准备阶段（历史记录；最终验收见下方）
 
 Phase9 禁用 adapter 完整 Studio [托管 CI run 53227434540](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227434540) Linux/Windows 均已通过：Windows 实际 Studio 测试目标与两个 production gate 测试通过；Linux fmt、两个 gate 测试与两个真实本地合成进程测试通过。此处不会把这些 synthetic capability tests 当作真实 OS vault 或 bundled runtime 证明。
 
@@ -38,3 +38,9 @@ Actual Windows Studio 测试目标通过 cargo `--locked` 构建，先验证 3 �
 ### Phase11 实际 native packaged 正向通过，开始宿主测试
 
 已独立核验 [run 53229361748](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748)，源码提交 `798ec2505c4da92381bef82c838e3a9551330c8e`，Windows [positive job](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748/job/164839645258)、Linux [positive job](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748/job/164839228542) 及完整 run 均成功。真实 Windows PE 和 Linux ELF 测试报告六次显式 localhost POST、零其它 proxy 尝试/模型目录发现请求、精确 status/CLI markers、原生单次文件审批、history 与 vault 失效；新会话 journal parent 已存在、文件自身尚未创建。Windows 测试 PE 394653184 字节 SHA-256 `d607daef7e1ecc34322c1602f0f150585718a6b58873d2310a4f7e474957bf42`，实验 artifact ID 18437862014。已在 `experiments/strict-adapter/verified-test-artifact.json` 固定**本次仅测试**来源（含 exact archive SHA 与两侧正向 job），触发宿主端到端独立运行。此 unsigned experimental CI artifact 不声称已签名，也未更改生产 pin。是否通过 Rust 实际 bundled adapter 须以新 workflow 结果为准。
+
+### Phase11 Windows Rust adapter + bundled PE：实际通过
+
+[独立 hosted Windows run 53230014323 / job 164840638540](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230014323/job/164840638540) 完整绿色。测试 source commit `8f3e0c4efdf6b10811bfd53a4070029ddd67c154`。GitHub 下载的 exact upstream artifact archive SHA-256 `fed471a05750a4e0c93030c13c9b6f50013c462503b6fe442f36903d4f654574`，实际 PE byte fingerprint 同上；不是替换后的模拟进程。真实 Windows Studio 测试二进制编译成功，3 个 gate/endpoint 常规测试通过，1 个 hosted-only test 分开实际执行并通过（139.20 s）。实际 OS Credential Manager 为空时才初始化本次随机 synthetic master，执行 bootstrap/status、encrypted import、ready/profile/session/tools、localhost SSE、read/write 逐次批准和拒绝；撤销本次拥有的 OS vault master 后，等待中的文件写入和后续 inference 均拒绝。假 key 未明文持久化，fixture 无错误/额外模型请求、无 blocked external proxy 尝试。Bun wrapper 结束时输出 `BUNDLED ADAPTER E2E VERIFIED: real Windows PE, strict managed Rust adapter, SSE, read/write single approvals, deny, vault loss and no persisted synthetic key.` 历史测试日志 artifact ID 18438081929，archive SHA-256 `7237d647548d08b79aefc90f8716707073b3809e04a003f81bb352cc618ec926`（临时 CI artifact，非永久发布）。
+
+此结果验证实际 Windows 宿主 adapter 链路，而不是生产安全认证：没有实际用户密钥、没有真实模型费用、未试验在用户电脑上运行、未审核可信签名分发、未接正式 GUI、未启用 production pin，也未测试 Linux 上同一 Rust adapter + bundled ELF 的完整 OS vault 工作流。实验 PE 本身未签名；仅精确测试构建来源和 fingerprint 已验证。生产 `approved_release()` 仍没有批准任何 pin。
