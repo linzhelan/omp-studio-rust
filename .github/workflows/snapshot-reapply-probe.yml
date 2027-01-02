@@ -47,7 +47,7 @@ jobs:
       - name: Check all targets
         run: cargo +stable check --all-targets --locked
       - name: Run snapshot and review unit tests
-        run: cargo +stable test --locked timeline::
+        run: 'cargo +stable test --locked timeline::'
       - name: Actual Windows native snapshot review buttons
         if: runner.os == 'Windows'
         shell: pwsh
