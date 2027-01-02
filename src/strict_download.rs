@@ -420,7 +420,8 @@ impl DownloadAuthority {
                 let release = strict_result(fixture.authorize_direct_download())?;
                 ensure!(
                     *spec == Spec::from_release(release)?
-                        && strict_result(strict::canonical_download_home(home))? == fixture.studio(),
+                        && strict_result(strict::canonical_download_home(home))?
+                            == fixture.studio(),
                     "fixture download identity changed"
                 );
                 Ok(())
@@ -679,7 +680,13 @@ pub(crate) fn download(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<VerifiedDownload> {
-    download_authorized(studio_home, release, DownloadAuthority::Production, cancel, progress)
+    download_authorized(
+        studio_home,
+        release,
+        DownloadAuthority::Production,
+        cancel,
+        progress,
+    )
 }
 #[cfg(all(test, windows))]
 pub(crate) fn download_v3_fixture(
@@ -689,7 +696,13 @@ pub(crate) fn download_v3_fixture(
 ) -> Result<VerifiedDownload> {
     let release = strict_result(fixture.authorize_direct_download())?;
     let home = fixture.studio().to_path_buf();
-    download_authorized(&home, release, DownloadAuthority::HostedV3(fixture), cancel, progress)
+    download_authorized(
+        &home,
+        release,
+        DownloadAuthority::HostedV3(fixture),
+        cancel,
+        progress,
+    )
 }
 fn download_authorized(
     studio_home: &Path,
@@ -711,7 +724,11 @@ fn download_authorized(
     stage.finish(&spec, cancel, started)?;
     bounded(cancel, started)?;
     authority.revalidate(&spec, &stage.home)?;
-    Ok(VerifiedDownload { spec, stage, authority })
+    Ok(VerifiedDownload {
+        spec,
+        stage,
+        authority,
+    })
 }
 
 #[cfg(test)]

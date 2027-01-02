@@ -1,0 +1,121 @@
+name: Actual released v2 native installer and chooser regression (no release)
+on:
+  push:
+    branches: [phase19-v3-direct-download-fixture]
+    paths: ["src/rpc/strict_runtime.rs", "src/settings_strict_gui.rs", "src/settings_strict_install_ui.rs", "scripts/strict-gui-v2-chooser-hosted.ts", "scripts/strict-gui-v2-chooser-windows-click.ps1", ".github/workflows/phase19-v2-native-regression.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: phase19-v2-regression-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase19-v3-direct-download-fixture'
+    runs-on: windows-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact successfully tested experimental artifact provenance
+        id: proof
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $pinPath='experiments/strict-adapter/verified-literal-v2-test-artifact.json'
+          if (-not (Test-Path -LiteralPath $pinPath)) { throw 'No committed positive test pin; refusing hosted vault fixture' }
+          $p=Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
+          if ($p.capabilityVersion -ne 2 -or $p.patchMarkers -ne 23 -or $p.sourceTree -notmatch '^[a-f0-9]{40}$' -or
+              $p.sha -notmatch '^[a-f0-9]{64}$' -or $p.commit -notmatch '^[a-f0-9]{40}$' -or
+              $p.patch -notmatch '^[a-f0-9]{64}$' -or $p.workflow -notmatch '^[0-9]+$' -or
+              $p.positiveJob -notmatch '^[0-9]+$' -or $p.linuxPositiveJob -notmatch '^[0-9]+$' -or
+              $p.artifactId -notmatch '^[0-9]+$' -or $p.artifactDigest -notmatch '^sha256:[a-f0-9]{64}$' -or
+              $p.branch -notmatch '^phase[0-9]+-[a-z0-9-]+$' -or
+              $p.artifactName -notmatch '^experimental-strict-[a-z0-9-]+-omp-windows-x64-no-release$' -or
+              $p.upstream -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Invalid reviewed fixture pin' }
+          if ($p.sha -ne '8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f' -or $p.size -ne 394700800 -or $p.commit -ne '11a7a7ea65c56281d63f6ec72007992420fcb251' -or $p.sourceTree -ne '74ca46f0848ee40924eb4ddb9767467d43abebd9' -or $p.patch -ne '12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370' -or $p.workflow -ne '53236226078' -or $p.artifactId -ne '18440353844' -or $p.artifactDigest -ne 'sha256:303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d') { throw 'Exact Phase14 fixture identity changed' }
+          $nativeCommit=gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($p.commit)" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $nativeCommit.tree.sha -ne $p.sourceTree) { throw 'Exact Native v2 source tree mismatch' }
+          $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($p.workflow)" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or
+              $run.head_sha -ne $p.commit -or $run.head_branch -ne $p.branch) { throw 'Experimental runtime proof run is not green or mismatched' }
+          foreach ($j in @(@{ id=$p.positiveJob; name='windows-positive' }, @{ id=$p.linuxPositiveJob; name='linux-positive' })) {
+            $job=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/$($j.id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne "$($p.workflow)" -or
+                $job.name -ne $j.name -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') {
+              throw "Required actual packaged positive job not verified: $($j.name)"
+            }
+          }
+          $optimized=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/53237516612" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $optimized.status -ne 'completed' -or $optimized.conclusion -ne 'success' -or $optimized.head_sha -ne '3c902453f5ff1eb12e44b14cae6369a3d3db8c21') { throw 'Exact optimized host proof not green' }
+          $promotion=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/53238037040" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $promotion.status -ne 'completed' -or $promotion.conclusion -ne 'success' -or $promotion.head_sha -ne '36241f9a86a5da86c9426d4f537bddeafaa924a7') { throw 'Exact release promotion not green' }
+          $tag='experimental-omp-v19.9.2-strict-phase14'
+          $release=gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $release.draft -or -not $release.prerelease -or $release.tag_name -ne $tag -or $release.target_commitish -ne $p.commit) { throw 'Verified experimental release absent or mismatched' }
+          $asset=@($release.assets | Where-Object {$_.name -eq 'omp-windows-x64.exe' -and $_.state -eq 'uploaded' -and $_.digest -eq ('sha256:'+ $p.sha) -and $_.size -eq $p.size})
+          if ($asset.Count -ne 1) { throw 'Reviewed release PE remote fingerprint does not match' }
+          $evidenceAsset=@($release.assets | Where-Object {$_.name -eq 'windows-bundle-evidence.json' -and $_.state -eq 'uploaded' -and $_.digest -eq 'sha256:7b2fc814f12f8bec7fa369e069de8ab0c8c8aed0f665ffaaa7187cf5ee536969' -and $_.size -eq 903})
+          $promotionAsset=@($release.assets | Where-Object {$_.name -eq 'promotion-evidence.json' -and $_.state -eq 'uploaded' -and $_.digest -eq 'sha256:6a9af33c3d1b5913aba88a83a903e506500a0b74d1438eeee025ed52ff9cfac8'})
+          if ($evidenceAsset.Count -ne 1 -or $promotionAsset.Count -ne 1) { throw 'Published evidence fingerprint mismatch' }
+          $root=Join-Path $env:RUNNER_TEMP 'strict-bundled-fixture'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir "$root" --pattern 'omp-windows-x64.exe' --pattern 'windows-bundle-evidence.json'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $evidenceFile=Join-Path $root 'windows-bundle-evidence.json'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $evidenceFile).Hash.ToLowerInvariant() -ne '7b2fc814f12f8bec7fa369e069de8ab0c8c8aed0f665ffaaa7187cf5ee536969' -or (Get-Item -LiteralPath $evidenceFile).Length -ne 903) { throw 'Downloaded native evidence mismatch' }
+          $exe=Join-Path $root 'omp-windows-x64.exe'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant() -ne $p.sha -or (Get-Item -LiteralPath $exe).Length -ne $p.size) { throw 'Downloaded PE does not match reviewed release' }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Compile actual Studio tests and keep production gates disabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +stable test --locked --no-run --message-format=json > bundled-gui-build.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates=@(Get-Content bundled-gui-build.jsonl | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'omp-studio' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { $_.executable } | Select-Object -Unique)
+          if ($candidates.Count -ne 1) { throw 'Actual Studio test target not uniquely identified' }
+          "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
+          & "$($candidates[0])" settings::strict_gui::tests --nocapture | Tee-Object strict-gui-gates.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path strict-gui-gates.log -SimpleMatch '4 passed; 0 failed')) { exit 1 }
+          & "$($candidates[0])" settings::strict_install_ui::tests --nocapture | Tee-Object strict-install-ui-gates.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path strict-install-ui-gates.log -SimpleMatch '1 passed; 0 failed')) { exit 1 }
+      - name: Actual reviewed Windows PE direct download, separate install, dedicated vault, masked import, explicit chooser reopen, strict session
+        shell: pwsh
+        env:
+          STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'strict-bundled-fixture'
+          bun --no-env-file scripts/strict-gui-v2-chooser-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" experiments/strict-adapter/verified-literal-v2-test-artifact.json session-ui | Tee-Object strict-gui-native.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path strict-gui-native.log -SimpleMatch 'BUNDLED STRICT GUI E2E VERIFIED')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase19-v2-native-regression-proof
+          path: |
+            strict-gui-gates.log
+            strict-install-ui-gates.log
+            strict-gui-native.log
+            strict-gui-proof/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -2341,7 +2341,10 @@ impl WindowsGuiFixture {
         self.authorize_direct_download()?;
         let parent = path.parent().ok_or(Failure::Identity)?;
         if parent.parent() != Some(self.studio.as_path())
-            || !parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".strict-download-"))
+            || !parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".strict-download-"))
             || path.file_name().and_then(|n| n.to_str()) != Some("runtime.download")
             || canonical_dir(parent)? != parent
             || path.canonicalize().map_err(|_| Failure::Identity)? != path
