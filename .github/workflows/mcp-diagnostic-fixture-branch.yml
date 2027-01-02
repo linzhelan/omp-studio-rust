@@ -1,0 +1,68 @@
+name: MCP diagnostic fixture (branch only)
+on:
+  push:
+    branches: [phase9-mcp-diagnostics]
+permissions:
+  contents: read
+concurrency:
+  group: mcp-diagnostic-fixture-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Format and compile all targets
+        run: |
+          cargo +stable fmt --check
+          cargo +stable check --all-targets --locked
+      - name: Application unit tests and native test binary
+        run: |
+          cargo +stable test --locked
+          cargo +stable test --locked --no-run --message-format=json > "$RUNNER_TEMP/mcp-test-build.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          candidates = set()
+          for line in (root/"mcp-test-build.json").read_text().splitlines():
+              row = json.loads(line)
+              if row.get("reason") == "compiler-artifact" and row.get("target",{}).get("name") == "omp-studio" and row.get("profile",{}).get("test") and row.get("executable"):
+                  candidates.add(row["executable"])
+          assert len(candidates) == 1, "application test executable not unique"
+          (root/"mcp-test-binary").write_text(candidates.pop())
+          PY
+      - name: Fetch and verify fixed official native runtime
+        run: |
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 \
+            https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-linux-x64 \
+            --output "$RUNNER_TEMP/omp-native"
+          test "$(stat -c%s "$RUNNER_TEMP/omp-native")" = 394013200
+          echo "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f  $RUNNER_TEMP/omp-native" | sha256sum --check
+          chmod 700 "$RUNNER_TEMP/omp-native"
+      - name: Actual isolated native MCP diagnostic
+        run: |
+          python3 scripts/mcp-diagnostics-smoke.py \
+            --runtime "$RUNNER_TEMP/omp-native" \
+            --sha256 736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f \
+            --studio-test-binary "$(cat "$RUNNER_TEMP/mcp-test-binary")"
