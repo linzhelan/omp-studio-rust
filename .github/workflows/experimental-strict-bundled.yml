@@ -1,0 +1,306 @@
+name: Experimental patched OMP Windows strict actual bundled native RPC status and provenance experiment
+on:
+  push:
+    branches: [phase10-strict-bundled]
+    paths:
+      - 'experiments/omp-v19.9.2-strict-bundled/**'
+      - '.github/workflows/experimental-strict-bundled.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: experimental-strict-bundled-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-build:
+    if: github.ref == 'refs/heads/phase10-strict-bundled'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Fetch exact upstream and locked public dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          exp="$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled"
+          upstream="$RUNNER_TEMP/omp-vault-upstream"
+          inputs="$RUNNER_TEMP/omp-vault-inputs"
+          mkdir -p "$upstream" "$inputs"/{home,cache,config,data,tmp,agent}
+          git -C "$upstream" init -q
+          git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          echo '3ec7057853028f32e627249c3ca0d8d2dacadfe605d16e5d1794bc3b0e0282d7  strict-bundled-contract.patch' | (cd "$exp" && sha256sum -c -)
+          git -C "$upstream" apply --check "$exp/strict-bundled-contract.patch"
+          git -C "$upstream" apply "$exp/strict-bundled-contract.patch"
+          cd "$upstream"
+          echo 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf  bun.lock' | sha256sum -c -
+          HOME="$inputs/home" XDG_CONFIG_HOME="$inputs/config" XDG_DATA_HOME="$inputs/data" XDG_CACHE_HOME="$inputs/cache" TMPDIR="$inputs/tmp" PI_CODING_AGENT_DIR="$inputs/agent" NODE_ENV=test BUN_ENV=test CI=1 bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+          cd "$inputs"
+          for pkg in '@oh-my-pi/pi-natives-win32-x64@19.9.2' '@oh-my-pi/pi-natives-linux-x64@19.9.2' '@oven/bun-windows-x64-baseline@1.5.0'; do
+            HOME="$inputs/home" npm_config_cache="$inputs/cache/npm" npm pack --ignore-scripts --registry=https://registry.npmjs.org "$pkg"
+          done
+          echo '99289bcca8eac6e7a31c903059ab9f49d7bbfc8f9a8dfda893d75e1ff4d72876  oh-my-pi-pi-natives-win32-x64-19.9.2.tgz' | sha256sum -c -
+          echo 'ecdaed787540f1a5a0de97f00c6b020ffccbd1df645adc0d0c3a03b88cbceeee  oven-bun-windows-x64-baseline-1.5.0.tgz' | sha256sum -c -
+          tar -xOf oh-my-pi-pi-natives-win32-x64-19.9.2.tgz package/pi_natives.win32-x64.node > windows.node
+          tar -xOf oh-my-pi-pi-natives-linux-x64-19.9.2.tgz package/pi_natives.linux-x64.node > "$upstream/packages/natives/native/pi_natives.linux-x64.node"
+          tar -xOf oven-bun-windows-x64-baseline-1.5.0.tgz package/bin/bun.exe > windows-bun.exe
+          echo '2469106605dde988deb7b93e44cc992ca6d15d6850bceae9d112850a10dcbc5b  pi_natives.linux-x64.node' | (cd "$upstream/packages/natives/native" && sha256sum -c -)
+      - name: Official cross-build and PE payload verification (unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          exp="$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled"
+          upstream="$RUNNER_TEMP/omp-vault-upstream"
+          inputs="$RUNNER_TEMP/omp-vault-inputs"
+          bash "$exp/build-windows.sh" "$upstream" "$(command -v bun)" "$inputs/windows.node" "$inputs/windows-bun.exe"
+          mkdir -p "$RUNNER_TEMP/omp-vault-bundle"
+          cp "$upstream/packages/coding-agent/binaries/omp-windows-x64.exe" "$RUNNER_TEMP/omp-vault-bundle/"
+          cp "$upstream/windows-bundle-evidence.json" "$RUNNER_TEMP/omp-vault-bundle/"
+          cat "$upstream/windows-bundle-evidence.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain unsigned experimental binary only as ephemeral CI artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: experimental-strict-bundled-omp-windows-x64-no-release
+          path: ${{ runner.temp }}/omp-vault-bundle/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-native:
+    if: github.ref == 'refs/heads/phase10-strict-bundled'
+    needs: cross-build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-bundled-omp-windows-x64-no-release
+          path: ${{ runner.temp }}/omp-vault-bundle
+      - name: Run actual bundled PE with test-process vault guard, synthetic stdin, isolated home
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled/verify-windows-binary.ps1" -Exe "$env:RUNNER_TEMP/omp-vault-bundle/omp-windows-x64.exe" -Evidence "$env:RUNNER_TEMP/omp-vault-bundle/windows-bundle-evidence.json"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        if: ${{ !cancelled() }}
+        with:
+          bun-version: '1.5.0'
+      - name: Exact source and Windows native addon preparation
+        id: win_source
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exp = "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled"
+          $upstream = "$env:RUNNER_TEMP/omp-vault-source"
+          $inputs = "$env:RUNNER_TEMP/omp-vault-source-fake"
+          New-Item -ItemType Directory -Force $upstream,$inputs | Out-Null
+          foreach ($part in @('home','config','data','cache','tmp','agent','natives','addon')) { New-Item -ItemType Directory -Force "$inputs/$part" | Out-Null }
+          git -C $upstream init -q
+          git -C $upstream config core.autocrlf false
+          git -C $upstream config core.longpaths true
+          git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          git -C $upstream checkout --detach FETCH_HEAD
+          if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
+          if ((Get-FileHash "$exp/strict-bundled-contract.patch").Hash.ToLowerInvariant() -ne '3ec7057853028f32e627249c3ca0d8d2dacadfe605d16e5d1794bc3b0e0282d7') { throw 'Wrong patch' }
+          git -C $upstream apply --check "$exp/strict-bundled-contract.patch"
+          git -C $upstream apply "$exp/strict-bundled-contract.patch"
+          if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }
+          $env:HOME = "$inputs/home"
+          $env:USERPROFILE = "$inputs/home"
+          $env:APPDATA = "$inputs/config"
+          $env:LOCALAPPDATA = "$inputs/data"
+          $env:XDG_CONFIG_HOME = "$inputs/config"
+          $env:XDG_DATA_HOME = "$inputs/data"
+          $env:XDG_CACHE_HOME = "$inputs/cache"
+          $env:TEMP = "$inputs/tmp"
+          $env:TMP = "$inputs/tmp"
+          $env:PI_CODING_AGENT_DIR = "$inputs/agent"
+          $env:PI_NATIVES_DIR = "$inputs/natives"
+          $env:NODE_ENV = 'test'
+          $env:BUN_ENV = 'test'
+          $env:CI = '1'
+          Set-Location $upstream
+          bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+          # Full native RPC lazily loads the official generated export viewer.
+          # Generate from exact pinned source, like official binary build.
+          bun run gen:export-viewer
+          bun run gen:stats
+          Set-Location $inputs
+          $env:npm_config_cache = "$inputs/cache/npm"
+          npm pack --ignore-scripts --registry=https://registry.npmjs.org '@oh-my-pi/pi-natives-win32-x64@19.9.2'
+          $tarball = "$inputs/oh-my-pi-pi-natives-win32-x64-19.9.2.tgz"
+          if ((Get-FileHash $tarball).Hash.ToLowerInvariant() -ne '99289bcca8eac6e7a31c903059ab9f49d7bbfc8f9a8dfda893d75e1ff4d72876') { throw 'Wrong native package' }
+          tar -xzf $tarball -C "$inputs/addon"
+          Copy-Item "$inputs/addon/package/pi_natives.win32-x64.node" "$upstream/packages/natives/native/pi_natives.win32-x64.node"
+          if ((Get-FileHash "$upstream/packages/natives/native/pi_natives.win32-x64.node").Hash.ToLowerInvariant() -ne '08514656ad0887a7f3726446534e8eedbe5fd3fe4db7b03a73a294176555636f') { throw 'Wrong native addon' }
+          Copy-Item "$exp/windows-strict-runtime-probe.test.ts" "$upstream/packages/coding-agent/test/windows-strict-runtime-probe.test.ts"
+      - name: Run exact source strict and official auth regressions on Windows (mock success)
+        if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inputs = "$env:RUNNER_TEMP/omp-vault-source-fake"
+          $env:HOME = "$inputs/home"; $env:USERPROFILE = "$inputs/home"; $env:APPDATA = "$inputs/config"; $env:LOCALAPPDATA = "$inputs/data"
+          $env:XDG_CONFIG_HOME = "$inputs/config"; $env:XDG_DATA_HOME = "$inputs/data"; $env:XDG_CACHE_HOME = "$inputs/cache"
+          $env:TEMP = "$inputs/tmp"; $env:TMP = "$inputs/tmp"; $env:PI_CODING_AGENT_DIR = "$inputs/agent"; $env:PI_NATIVES_DIR = "$inputs/natives"
+          $env:NODE_ENV = 'test'; $env:BUN_ENV = 'test'; $env:CI = '1'
+          Set-Location "$env:RUNNER_TEMP/omp-vault-source"
+          bun --no-env-file test packages/coding-agent/test/studio-strict-rpc.test.ts packages/coding-agent/test/studio-strict-runtime.test.ts packages/coding-agent/test/studio-strict-loopback.test.ts packages/ai/test/required-encrypted-bootstrap.test.ts packages/ai/test/required-encrypted-import.test.ts packages/coding-agent/test/auth-required-encrypted-import.test.ts packages/ai/test/auth-storage-sealed-credentials.test.ts packages/coding-agent/test/auth-transfer.test.ts
+      - name: Clean only synthetic loopback fixtures after the Windows test host exits
+        if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = "$env:RUNNER_TEMP/omp-vault-source-fake/tmp"
+          Get-ChildItem -LiteralPath $tmp -Directory -Filter 'omp-strict-cli-loopback-*' | ForEach-Object {
+            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected linked synthetic fixture' }
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force
+          }
+          if (Get-ChildItem -LiteralPath $tmp -Directory -Filter 'omp-strict-cli-loopback-*') { throw 'Synthetic fixture remains after test exit' }
+      - name: Native Windows Credential Manager probe (ONLY a unique disposable synthetic slot)
+        if: ${{ !cancelled() && steps.win_source.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inputs = "$env:RUNNER_TEMP/omp-vault-source-fake"
+          $env:HOME = "$inputs/home"; $env:USERPROFILE = "$inputs/home"; $env:APPDATA = "$inputs/config"; $env:LOCALAPPDATA = "$inputs/data"
+          $env:XDG_CONFIG_HOME = "$inputs/config"; $env:XDG_DATA_HOME = "$inputs/data"; $env:XDG_CACHE_HOME = "$inputs/cache"
+          $env:TEMP = "$inputs/tmp"; $env:TMP = "$inputs/tmp"; $env:PI_CODING_AGENT_DIR = "$inputs/agent"; $env:PI_NATIVES_DIR = "$inputs/natives"
+          $env:NODE_ENV = 'test'; $env:BUN_ENV = 'test'; $env:CI = '1'
+          Set-Location "$env:RUNNER_TEMP/omp-vault-source"
+          bun --no-env-file test packages/coding-agent/test/windows-strict-runtime-probe.test.ts
+          'PASS: native Windows unique disposable slot, dedicated marked DB strict ordinary writes and missing/malformed vault refusal, verified cleanup.' >> $env:GITHUB_STEP_SUMMARY
+
+  windows-positive:
+    if: github.ref == 'refs/heads/phase10-strict-bundled'
+    needs: [cross-build, windows-native]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-bundled-omp-windows-x64-no-release
+          path: ${{ runner.temp }}/omp-vault-bundle
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: ACTUAL bundled PE positive RPC on fresh hosted runner, initially empty disposable OS vault only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:STUDIO_DISPOSABLE_HOSTED_PROBE = '1'
+          bun --no-env-file "$env:GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled/verify-bundled-positive.ts" "$env:RUNNER_TEMP/omp-vault-bundle/omp-windows-x64.exe" "$env:RUNNER_TEMP/omp-vault-bundle/windows-bundle-evidence.json"
+
+  linux-build:
+    if: github.ref == 'refs/heads/phase10-strict-bundled'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Pinned upstream source, exact lock and public Linux inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          exp="$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled"
+          upstream="$RUNNER_TEMP/omp-linux-upstream"
+          inputs="$RUNNER_TEMP/omp-linux-inputs"
+          mkdir -m 700 -p "$upstream" "$inputs"/{home,cache,config,data,tmp,agent}
+          git -C "$upstream" init -q
+          git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          echo '3ec7057853028f32e627249c3ca0d8d2dacadfe605d16e5d1794bc3b0e0282d7  strict-bundled-contract.patch' | (cd "$exp" && sha256sum -c -)
+          git -C "$upstream" apply --check "$exp/strict-bundled-contract.patch"
+          git -C "$upstream" apply "$exp/strict-bundled-contract.patch"
+          cd "$upstream"
+          echo 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf  bun.lock' | sha256sum -c -
+          HOME="$inputs/home" XDG_CONFIG_HOME="$inputs/config" XDG_DATA_HOME="$inputs/data" XDG_CACHE_HOME="$inputs/cache" TMPDIR="$inputs/tmp" PI_CODING_AGENT_DIR="$inputs/agent" NODE_ENV=test BUN_ENV=test CI=1 bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+          cd "$inputs"
+          HOME="$inputs/home" npm_config_cache="$inputs/cache/npm" npm pack --ignore-scripts --registry=https://registry.npmjs.org '@oh-my-pi/pi-natives-linux-x64@19.9.2'
+          HOME="$inputs/home" npm_config_cache="$inputs/cache/npm" npm pack --ignore-scripts --registry=https://registry.npmjs.org '@oven/bun-linux-x64-baseline@1.5.0'
+          echo 'd40049d212d108ccc776a64fe07c2ae867c395388c0074d48538f94e4118490b  oh-my-pi-pi-natives-linux-x64-19.9.2.tgz' | sha256sum -c -
+          echo 'a0b31e75f53d4793fbdf76a8a3f9a7aba03a00e1857b0829e0f1f566df34973e  oven-bun-linux-x64-baseline-1.5.0.tgz' | sha256sum -c -
+          tar -xOf oh-my-pi-pi-natives-linux-x64-19.9.2.tgz package/pi_natives.linux-x64.node > linux.node
+          tar -xOf oven-bun-linux-x64-baseline-1.5.0.tgz package/bin/bun > linux-bun
+      - name: Official Linux build, exact ELF/native frame and negative status smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          exp="$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled"
+          upstream="$RUNNER_TEMP/omp-linux-upstream"
+          inputs="$RUNNER_TEMP/omp-linux-inputs"
+          bash "$exp/build-linux.sh" "$upstream" "$(command -v bun)" "$inputs/linux.node" "$inputs/linux-bun"
+          mkdir -p "$RUNNER_TEMP/omp-linux-bundle"
+          cp "$upstream/packages/coding-agent/binaries/omp-linux-x64" "$RUNNER_TEMP/omp-linux-bundle/"
+          cp "$upstream/linux-bundle-evidence.json" "$RUNNER_TEMP/omp-linux-bundle/"
+          bash "$exp/verify-linux-negative.sh" "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64"
+          cat "$upstream/linux-bundle-evidence.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain unsigned experimental Linux binary and fingerprint only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: experimental-strict-bundled-omp-linux-x64-no-release
+          path: ${{ runner.temp }}/omp-linux-bundle/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  linux-positive:
+    if: github.ref == 'refs/heads/phase10-strict-bundled'
+    needs: linux-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-bundled-omp-linux-x64-no-release
+          path: ${{ runner.temp }}/omp-linux-bundle
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Install hosted-runner-only Secret Service prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-1-0
+      - name: Actual ELF positive RPC, private D-Bus Secret Service, initially empty synthetic slot only
+        shell: bash
+        run: |
+          set -euo pipefail
+          vault="$(mktemp -d "$RUNNER_TEMP/omp-private-vault.XXXXXXXX")"
+          trap 'rm -rf -- "$vault"' EXIT
+          mkdir -m 700 "$vault"/{home,config,data,cache,runtime}
+          export HOME="$vault/home" XDG_CONFIG_HOME="$vault/config" XDG_DATA_HOME="$vault/data" XDG_CACHE_HOME="$vault/cache" XDG_RUNTIME_DIR="$vault/runtime"
+          export STUDIO_DISPOSABLE_HOSTED_PROBE=1 STUDIO_PRIVATE_DBUS_VAULT=1
+          unset NODE_ENV BUN_ENV
+          chmod +x "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64"
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            printf "%s" "ephemeral-synthetic-keyring-passphrase" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            gdbus introspect --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets >/dev/null
+            bun --no-env-file "$GITHUB_WORKSPACE/experiments/omp-v19.9.2-strict-bundled/verify-bundled-positive.ts" "$RUNNER_TEMP/omp-linux-bundle/omp-linux-x64" "$RUNNER_TEMP/omp-linux-bundle/linux-bundle-evidence.json"
+          '

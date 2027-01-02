@@ -10,3 +10,6 @@ experiments/omp-v19.9.2-strict-rpc/** text eol=lf
 
 experiments/omp-v19.9.2-strict-file-rpc/** text eol=lf
 .github/workflows/experimental-strict-file-rpc-windows.yml text eol=lf
+
+experiments/omp-v19.9.2-strict-bundled/** text eol=lf
+.github/workflows/experimental-strict-bundled.yml text eol=lf

@@ -1,0 +1,207 @@
+/** Actual unsigned bundled binary proof, hosted disposable CI ONLY.
+ * Uses stock auth key - once to provision an empty official OS vault slot
+ * in the ephemeral runner (Linux: private D-Bus Secret Service). No test
+ * override in executable, no real account, no publish or installation.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomBytes,randomUUID,createHash } from "node:crypto";
+const check=(condition:unknown,label:string)=>{if(!condition)throw new Error(label);};
+const env=process.env;
+check(env.GITHUB_ACTIONS==="true"&&env.RUNNER_ENVIRONMENT==="github-hosted"&&env.STUDIO_DISPOSABLE_HOSTED_PROBE==="1","Hosted disposable runner required");
+check((process.platform==="win32"&&env.RUNNER_OS==="Windows")||(process.platform==="linux"&&env.RUNNER_OS==="Linux"),"Unsupported hosted platform");
+const temp=fs.realpathSync(env.RUNNER_TEMP!);
+if(process.platform==="linux"){
+	check(env.STUDIO_PRIVATE_DBUS_VAULT==="1"&&env.DBUS_SESSION_BUS_ADDRESS?.startsWith("unix:")&&!!env.XDG_RUNTIME_DIR,"Private Secret Service session required");
+	check(path.relative(temp,fs.realpathSync(env.XDG_RUNTIME_DIR!)).split(path.sep)[0]!=="..","Private runtime directory required");
+}
+const exe=fs.realpathSync(process.argv[2]),evidence=JSON.parse(fs.readFileSync(process.argv[3],"utf8"));
+check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact permitted");
+const h=createHash("sha256");
+for await(const chunk of Bun.file(exe).stream())h.update(chunk);
+check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="3ec7057853028f32e627249c3ca0d8d2dacadfe605d16e5d1794bc3b0e0282d7"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===15,"Unexpected pinned artifact build evidence");
+const slot={service:"sh.omp.agent",name:"credential-key"};
+const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
+const agent=path.join(root,"strict-agent"),provision=path.join(root,"stock-provision"),project=path.join(root,"project"),home=path.join(root,"home");
+for(const name of [provision,project,home,...["config","data","cache","state","tmp","natives"].map(n=>path.join(root,n))])fs.mkdirSync(name,{mode:0o700});
+const master=randomBytes(32).toString("base64"),fake="synthetic-bundled-api-"+randomUUID(),id=randomBytes(32).toString("hex");
+const file=path.join(agent,"agent.db");
+let attempted=false,client:Client|undefined;
+const reqs:string[]=[];
+const safe=(s:string)=>s.split(master).join("[synthetic redacted]").split(fake).join("[synthetic redacted]");
+const secretFree=(s:string)=>!s.includes(master)&&!s.includes(fake);
+const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+	if(new URL(req.url).pathname.endsWith("/models"))return Response.json({object:"list",data:[{id:"test",object:"model",owned_by:"studio"}]});
+	const body=await req.json() as Record<string,any>;
+	const msgs=body.messages??[],last=msgs.at(-1),bodyText=JSON.stringify(body);
+	const tools=(body.tools??[]).map((t:any)=>t.function?.name).sort().join(",");
+	if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||!secretFree(bodyText)||!body.stream||
+		(tools!==""&&tools!=="read,write")){
+		reqs.push("rejected");return Response.json({error:{message:"Synthetic bundled fixture rejected request"}},{status:400});
+	}
+	let reply="Bundled strict reply.",tool:string|undefined,args:any;
+	if(last?.role==="tool"){
+		reqs.push("result");
+		if(JSON.stringify(last.content).includes("Bundled fixture source."))reply="Bundled approved read.";
+		else if(JSON.stringify(last.content).includes("Wrote"))reply="Bundled approved write.";
+	}else{
+		const prompt=JSON.stringify(last?.content??"");
+		if(prompt.includes("BUNDLED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"source.txt"};}
+		if(prompt.includes("BUNDLED_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"written.txt",content:"Bundled approved content.\n"};}
+		if(prompt.includes("BUNDLED_LOSS")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"lost.txt",content:"Must never write after vault loss."};}
+		if(prompt.includes("BUNDLED_TEXT")){check(tools==="","Unexpected tools on readonly");reply="Bundled strict readonly SSE.";}
+		reqs.push(tool??"text");
+	}
+	const base={id:"chatcmpl-"+randomUUID(),object:"chat.completion.chunk",created:0,model:"test"};
+	const delta=tool?{role:"assistant",tool_calls:[{index:0,id:"call_"+randomUUID(),type:"function",function:{name:tool,arguments:JSON.stringify(args)}}]}:{role:"assistant",content:reply};
+	const chunks=[{...base,choices:[{index:0,delta,finish_reason:null}]},{...base,choices:[{index:0,delta:{},finish_reason:tool?"tool_calls":"stop"}]},{...base,choices:[],usage:{prompt_tokens:10,completion_tokens:5,total_tokens:15}}];
+	const payload=chunks.map(x=>"data: "+JSON.stringify(x)+"\n\n").join("")+"data: [DONE]\n\n";
+	return new Response(payload,{headers:{"content-type":"text/event-stream","content-length":String(Buffer.byteLength(payload)),"connection":"close"}});
+}});
+const proxy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response("Non-loopback proxy refused",{status:403})});
+function sterile(profile:string,marked:boolean):Record<string,string|undefined>{
+	const e={PATH:env.PATH,SystemRoot:env.SystemRoot,WINDIR:env.WINDIR,ComSpec:env.ComSpec,PATHEXT:env.PATHEXT,
+	HOME:home,USERPROFILE:home,APPDATA:path.join(root,"config"),LOCALAPPDATA:path.join(root,"data"),XDG_CONFIG_HOME:path.join(root,"config"),
+	XDG_DATA_HOME:path.join(root,"data"),XDG_CACHE_HOME:path.join(root,"cache"),XDG_STATE_HOME:path.join(root,"state"),
+	XDG_RUNTIME_DIR:process.platform==="linux"?env.XDG_RUNTIME_DIR:undefined,DBUS_SESSION_BUS_ADDRESS:process.platform==="linux"?env.DBUS_SESSION_BUS_ADDRESS:undefined,
+	GNOME_KEYRING_CONTROL:process.platform==="linux"?env.GNOME_KEYRING_CONTROL:undefined,
+	TMPDIR:path.join(root,"tmp"),TMP:path.join(root,"tmp"),TEMP:path.join(root,"tmp"),PI_NATIVES_DIR:path.join(root,"natives"),
+	PI_CODING_AGENT_DIR:profile,OMP_STUDIO_STRICT_PROFILE_ID:marked?id:undefined,
+	PI_PROXY:proxy.url.origin,HTTP_PROXY:proxy.url.origin,HTTPS_PROXY:proxy.url.origin,NO_PROXY:"127.0.0.1,localhost"};
+	check(Object.values(e).every(v=>v===undefined||secretFree(v)),"Credential in child environment");
+	return e;
+}
+async function run(args:string[],profile:string,marked:boolean,input="",wantCode=0){
+	check(args.every(secretFree),"Credential in child arguments");
+	const p=Bun.spawn([exe,...args],{cwd:project,env:sterile(profile,marked),stdin:"pipe",stdout:"pipe",stderr:"pipe"});
+	const timer=setTimeout(()=>p.kill(),30000);
+	try{
+		if(input)p.stdin.write(input);p.stdin.end();
+		const [code,out,err]=await Promise.all([p.exited,new Response(p.stdout).text(),new Response(p.stderr).text()]);
+		check(out.length<1024*1024&&err.length<1024*1024&&secretFree(out)&&secretFree(err),"Bundled command output unsafe");
+		check(code===wantCode,"Unexpected bundled command exit for "+args.join(" ")+": "+safe(err).slice(-400));
+		return out;
+	}finally{clearTimeout(timer);}
+}
+class Client {
+	child;frames:Record<string,any>[]=[];diag="";closed=false;parseError=false;leaked=false;private seq=0;reader:Promise<void>;errReader:Promise<void>;
+	constructor(readonly mode:"readonly_text"|"approved_file_read_write",readonly sid:string){
+		const fileTools=mode==="approved_file_read_write";
+		const args=["--mode",fileTools?"rpc-ui":"rpc",...(fileTools?["--tools","read,write","--approval-mode","always-ask"]:["--no-ui"]),"--session-id",sid,"--no-tools","--untrusted-project","--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp","--no-title","--thinking","off","--model","studio/test"];
+		check(args.every(secretFree),"Credential in RPC argv");
+		const child=this.child=Bun.spawn([exe,...args],{cwd:project,env:sterile(agent,true),stdin:"pipe",stdout:"pipe",stderr:"pipe"});
+		this.reader=(async()=>{
+			let pending="";const dec=new TextDecoder();
+			for await(const chunk of child.stdout){
+				pending+=dec.decode(chunk,{stream:true});
+				if(pending.length>16*1024*1024)throw new Error("RPC frame exceeded bound");
+				for(;;){const i=pending.indexOf("\n");if(i<0)break;const line=pending.slice(0,i).trim();pending=pending.slice(i+1);
+					if(!line)continue;if(!secretFree(line))this.leaked=true;
+					try{const f=JSON.parse(line);if(f.type==="tool_execution_start"&&(!fileTools||!["read","write"].includes(f.toolName)))throw new Error("Unexpected tool");this.frames.push(f);}
+					catch{this.parseError=true;}
+				}
+			}
+		})().finally(()=>{this.closed=true;});
+		this.errReader=(async()=>{const dec=new TextDecoder();for await(const chunk of child.stderr){const line=dec.decode(chunk,{stream:true});this.diag+=line;if(this.diag.length>1024*1024)throw new Error("RPC diagnostics exceeded bound");}})();
+	}
+	async wait(pred:(f:Record<string,any>)=>boolean,label:string){
+		const end=Date.now()+30000;while(Date.now()<end){
+			check(!this.parseError&&!this.leaked,"Invalid or unsafe bundled RPC output");const i=this.frames.findIndex(pred);if(i>=0)return this.frames.splice(i,1)[0];
+			if(this.closed)throw new Error("Bundled RPC closed before "+label+": "+safe(this.diag).slice(-400));await Bun.sleep(20);
+		}throw new Error("Bundled RPC wait timeout "+label+": "+safe(this.diag).slice(-400));
+	}
+	send(f:Record<string,unknown>){const line=JSON.stringify(f);check(secretFree(line),"Credential in RPC command");this.child.stdin.write(line+"\n");this.child.stdin.flush();}
+	async call(command:string,params:Record<string,unknown>={},success=true){
+		const rid="bundle-"+(++this.seq);this.send({type:command,id:rid,...params});const f=await this.wait(x=>x.type==="response"&&x.id===rid,command);check(f.success===success,"Unexpected RPC result "+command);return f.data;
+	}
+	async connect(){
+		const f=await this.wait(x=>x.type==="ready","ready"),a=f.studioStrict;
+		check(a?.capabilityVersion===1&&a.profileId===id&&a.mode===this.mode&&a.provider==="studio"&&a.modelId==="test"&&a.sessionId===this.sid&&a.keyStorage==="existing_os_vault_verified"&&a.activeTools.join(",")===(this.mode==="readonly_text"?"":"read,write"),"Wrong strict ready attestation");
+		check((await this.call("negotiate_protocol",{protocolVersion:2})).protocolVersion===2,"Protocol negotiation failed");
+		const state=await this.call("get_state");check(state.sessionId===this.sid&&state.model.provider==="studio"&&state.model.id==="test","Wrong session state");return state;
+	}
+	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>){
+		const rid="bundle-"+(++this.seq);this.send({type:"prompt",id:rid,message});
+		check((await this.wait(x=>x.type==="response"&&x.id===rid,"prompt ack")).success===true,"Prompt not admitted");
+		if(tool){
+			const dialog=await this.wait(x=>x.type==="extension_ui_request"&&x.method==="select"&&x.approval===true,"actual file approval");
+			const start=this.frames.find(x=>x.type==="tool_execution_start"&&x.toolCallId===dialog.toolCallId);
+			check(start?.toolName===tool&&Object.keys(start.args??{}).length===Object.keys(args??{}).length&&Object.entries(args??{}).every(([k,v])=>start.args[k]===v),"Wrong approval call");
+			const approve=dialog.options.includes("Approve Once")?"Approve Once":"Approve";
+			check(JSON.stringify(dialog.options)===JSON.stringify([approve,"Deny"]),"Broad approval offered");
+			if(beforeApprove)await beforeApprove();
+			this.send({type:"extension_ui_response",id:dialog.id,value:approve});
+		}
+		const result=await this.wait(x=>x.type==="prompt_result"&&x.id===rid,"prompt result");
+		check(result.agentInvoked===true,"Model not invoked");if(!beforeApprove)check(result.status==="completed"&&!result.error,"Prompt did not complete");
+		return result;
+	}
+	async stop(){
+		try{this.child.stdin.end();}catch{}
+		const timer=setTimeout(()=>this.child.kill(),10000);
+		try{await this.child.exited;await this.reader;await this.errReader;check(!this.leaked&&!this.parseError&&secretFree(this.diag),"Bundled RPC output leak or invalid frame");}finally{clearTimeout(timer);}
+	}
+}
+function scanFixture(){
+	const needles=[Buffer.from(fake),Buffer.from(master)];let total=0;
+	for(const name of fs.readdirSync(root,{recursive:true}) as string[]){
+		const full=path.join(root,name),st=fs.lstatSync(full);if(!st.isFile()||st.isSymbolicLink())continue;
+		total+=st.size;check(total<=1024*1024*1024,"Fixture audit limit exceeded");
+		const fd=fs.openSync(full,"r");let carry=Buffer.alloc(0),n:number;const buf=Buffer.alloc(1024*1024);
+		try{while((n=fs.readSync(fd,buf,0,buf.length,null))>0){const data=Buffer.concat([carry,buf.subarray(0,n)]);check(!needles.some(k=>data.includes(k)),"Synthetic key appeared in fixture file");carry=data.subarray(Math.max(0,data.length-128));}}
+		finally{fs.closeSync(fd);}
+	}
+}
+try{
+	// Never inspect/access any real user vault. This is an ephemeral hosted
+	// runner, Linux uses its isolated private D-Bus Secret Service.
+	check(await Bun.secrets.get(slot)===null,"Hosted runner default test slot not empty; no writes attempted");
+	attempted=true;
+	await run(["auth","key","-"],provision,false,master+"\n");
+	check(await Bun.secrets.get(slot)===master&&await Bun.secrets.get(slot)===master,"Stock synthetic key provisioning not verified");
+	await run(["auth","bootstrap","--require-encryption","--studio-strict-id",id],agent,false);
+	let before=fs.readFileSync(file);
+	const status=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true));
+	check(status.type==="studio_strict_status"&&status.capabilityVersion===1&&status.profileId===id&&status.status==="ready_for_encrypted_import"&&status.keyStorage==="existing_os_vault_verified"&&status.capabilities.strictImport===true,"Wrong status contract");
+	check(fs.readFileSync(file).equals(before),"Readiness mutated DB");
+	await run(["auth","import","--require-encryption","-"],agent,true,JSON.stringify({version:1,credentials:[{provider:"studio",credential:{type:"api_key",key:fake}}]}));
+	await Bun.write(path.join(agent,"models.yml"),JSON.stringify({providers:{studio:{baseUrl:server.url.origin+"/v1",api:"openai-completions",auth:"apiKey",models:[{id:"test",name:"Local synthetic",reasoning:false,input:["text"],contextWindow:131072,maxTokens:1024,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}]}}}));
+	await Bun.write(path.join(agent,"config.yml"),JSON.stringify({modelRoles:{default:"studio/test"},retry:{enabled:false},compaction:{enabled:false},marketplace:{autoUpdate:"off"},tools:{approval:{read:"allow",write:"allow"}}}));
+	fs.writeFileSync(path.join(project,"source.txt"),"Bundled fixture source.");
+	client=new Client("readonly_text",randomUUID());await client.connect();
+	await client.prompt("BUNDLED_TEXT");check((await client.call("get_last_assistant_text")).text.includes("Bundled strict readonly SSE."),"Readonly SSE reply not observed");
+	await client.call("bash",{command:"echo denied > never-shell.txt"},false);await client.stop();client=undefined;
+	const session=randomUUID();client=new Client("approved_file_read_write",session);const s=await client.connect();
+	await client.call("set_host_tools",{tools:[]},false);await client.call("prompt",{message:"/mcp reauth"},false);
+	await client.call("bash",{command:"echo denied > never-shell.txt"},false);
+	await client.prompt("BUNDLED_READ","read",{path:"source.txt"});check((await client.call("get_last_assistant_text")).text.includes("Bundled approved read."),"Approved read not observed");
+	await client.prompt("BUNDLED_WRITE","write",{path:"written.txt",content:"Bundled approved content.\n"});check(fs.readFileSync(path.join(project,"written.txt"),"utf8")==="Bundled approved content.\n","Approved write did not persist");
+	await client.stop();client=undefined;check(typeof s.sessionFile==="string"&&fs.readFileSync(s.sessionFile,"utf8").includes("Bundled approved write."),"Transcript not saved");
+	client=new Client("approved_file_read_write",session);const resumed=await client.connect();check(resumed.sessionFile===s.sessionFile&&JSON.stringify(await client.call("get_messages")).includes("BUNDLED_WRITE"),"Session history not restored");
+	let lossRequestCount=-1;
+	await client.prompt("BUNDLED_LOSS","write",{path:"lost.txt",content:"Must never write after vault loss."},async()=>{
+		lossRequestCount=reqs.length;
+		check(await Bun.secrets.get(slot)===master,"Synthetic slot changed before deletion");
+		await Bun.secrets.delete(slot);check(await Bun.secrets.get(slot)===null,"Synthetic slot deletion failed");
+	});
+	check(!fs.existsSync(path.join(project,"lost.txt"))&&!fs.existsSync(path.join(project,"never-shell.txt")),"Denied files unexpectedly written");
+	await client.call("prompt",{message:"must not send after loss"},false);check(reqs.length===lossRequestCount,"HTTP sent after detected vault loss");await client.call("abort");await client.stop();client=undefined;
+	before=fs.readFileSync(file);
+	const unavailable=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true,"",1));
+	check(unavailable.status==="unavailable_vault"&&unavailable.profileId===id,"Missing vault status not refused");
+	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
+	check(reqs.includes("text")&&reqs.includes("read")&&reqs.includes("write")&&!reqs.includes("rejected"),"Expected authentic requests not observed");
+	scanFixture();
+	console.log("PASS: exact bundled native executable, stock-provisioned disposable OS vault, no-secret readiness/ready attestation, real readonly SSE, approved file read/write SSE, history restart, key-loss fail-closed, no plaintext key or denied file.");
+}finally{
+	if(client)await client.stop();
+	server.stop(true);proxy.stop(true);
+	try{
+		if(attempted){
+			const current=await Bun.secrets.get(slot);
+			if(current===master){await Bun.secrets.delete(slot);check(await Bun.secrets.get(slot)===null,"Owned synthetic slot cleanup failed");}
+			else check(current===null,"Unexpected vault value; not deleting unknown value");
+		}
+	}finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
+}
