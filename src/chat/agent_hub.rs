@@ -2,11 +2,111 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkerFilter {
+    #[default]
+    All,
+    Active,
+    Completed,
+    Failed,
+    Stopped,
+    Unknown,
+}
+impl WorkerFilter {
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Active,
+        Self::Completed,
+        Self::Failed,
+        Self::Stopped,
+        Self::Unknown,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Active => "等待 / 运行",
+            Self::Completed => "完成",
+            Self::Failed => "失败",
+            Self::Stopped => "停止",
+            Self::Unknown => "结果未知",
+        }
+    }
+    fn includes(self, row: &V) -> bool {
+        let state = string(&row["status"]);
+        match self {
+            Self::All => true,
+            Self::Active => running(row),
+            Self::Completed => state == "completed",
+            Self::Failed => state == "failed",
+            Self::Stopped => state == "aborted",
+            Self::Unknown => !matches!(
+                state,
+                "pending" | "running" | "completed" | "failed" | "aborted"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailSelection {
+    session: usize,
+    binding: uuid::Uuid,
+}
+
+/// View-only state; not stored in the project, not sent to OMP.
+#[derive(Default)]
+pub(crate) struct HubView {
+    filter: WorkerFilter,
+    selected: Option<DetailSelection>,
+    transcript_page: usize,
+}
+
+const TRANSCRIPT_PAGE: usize = 20;
+
+fn transcript_bounds(total: usize, page: usize) -> (usize, usize, usize) {
+    let max_page = total.saturating_sub(1) / TRANSCRIPT_PAGE;
+    let page = page.min(max_page);
+    let end = total.saturating_sub(page * TRANSCRIPT_PAGE);
+    (end.saturating_sub(TRANSCRIPT_PAGE), end, page)
+}
+
+// Filtering, reading an already cached observation and paging never touch the
+// project or send a native command. Do not reuse the mutating click helper.
+fn hub_button(
+    cx: &C,
+    id: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    action: impl Fn(&mut Studio) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(SharedString::from(id.into()))
+        .cursor_pointer()
+        .rounded(px(8.))
+        .px_2()
+        .py_1()
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(if selected { TINT } else { 0xffffff }))
+        .text_color(rgb(if selected { BLUE } else { DIM }))
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .hover(|d| d.bg(rgb(TINT)))
+        .child(label.into())
+        .on_click(cx.listener(move |s, _, _, cx| {
+            action(s);
+            cx.notify();
+        }))
+}
+
 fn running(w: &V) -> bool {
     matches!(string(&w["status"]), "running" | "pending")
 }
 fn status(v: &V) -> &str {
-    match string(v) {
+    status_label(string(v))
+}
+fn status_label(v: &str) -> &'static str {
+    match v {
         "pending" => "等待",
         "running" => "运行中",
         "completed" => "已完成",
@@ -95,6 +195,13 @@ fn progress(p: &V) -> Div {
             .map(|ms| format!("{:.1}s", ms as f64 / 1000.))
             .unwrap_or_else(|| "用时未报告".into())
     )));
+    if p["contextTokens"].as_u64().is_some() || p["contextWindow"].as_u64().is_some() {
+        d = d.child(hint(format!(
+            "原生上下文 · {} / {} Tokens",
+            number(&p["contextTokens"]),
+            number(&p["contextWindow"])
+        )));
+    }
     if let Some(cost) = p["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.) {
         d = d.child(hint(format!("原生累计花费 USD {cost:.5}")));
     }
@@ -223,6 +330,33 @@ impl Studio {
             .child(self.input("worker_search"))
             .child(hint("按会话、Agent、任务或父工具调用搜索。按主会话和 OMP 的 parentToolCallId 分组。"))
             .child(hint("原生 RPC 不提供单独子 Agent 的暂停、恢复、重试或复活；暂停适用于整个会话进程。历史仅保留本次连接观察到的结果。"));
+        let mut filters = row().flex_wrap().gap_1();
+        for (n, filter) in WorkerFilter::ALL.into_iter().enumerate() {
+            let count = self
+                .agents
+                .iter()
+                .filter(|(i, _)| self.store.sessions.get(**i).is_some_and(|s| !s.deleted))
+                .map(|(_, a)| {
+                    a.state
+                        .workers
+                        .iter()
+                        .filter(|w| filter.includes(w))
+                        .count()
+                })
+                .sum::<usize>();
+            filters = filters.child(hub_button(
+                cx,
+                format!("hub-filter-{n}"),
+                format!("{} ({count})", filter.label()),
+                self.agent_hub_view.filter == filter,
+                move |s| {
+                    s.agent_hub_view.filter = filter;
+                },
+            ));
+        }
+        d = d.child(filters).child(hint(
+            "分类计数仅统计当前连接保留的观察记录。请选择一个子 Agent，查看时间线与原生记录。",
+        ));
         if count > 0 {
             d = d
                 .child(self.input("worker_prompt"))
@@ -253,9 +387,13 @@ impl Studio {
             let visible = state
                 .workers
                 .iter()
-                .filter(|w| parent_matches || matches(w, &q))
+                .filter(|w| {
+                    (parent_matches || matches(w, &q)) && self.agent_hub_view.filter.includes(w)
+                })
                 .collect::<Vec<_>>();
-            if !parent_matches && visible.is_empty() {
+            if visible.is_empty()
+                && (!parent_matches || self.agent_hub_view.filter != WorkerFilter::All)
+            {
                 continue;
             }
             shown += 1;
@@ -347,6 +485,13 @@ impl Studio {
     fn worker_card(&self, cx: &C, i: usize, state: &rpc::Live, w: &V) -> Div {
         let id = string(&w["id"]).to_owned();
         let p = &w["progress"];
+        let binding = state.worker_binding(&id);
+        let selection = binding.map(|binding| DetailSelection {
+            session: i,
+            binding,
+        });
+        let detailed = selection.is_some() && self.agent_hub_view.selected == selection;
+        let detail_id = id.clone();
         let mut d = card()
             .p_3()
             .gap_2()
@@ -355,7 +500,32 @@ impl Studio {
                 row()
                     .child(pill(status(&w["status"])))
                     .child(title(format!("{} · {id}", string(&w["agent"]))))
-                    .child(spacer()),
+                    .child(spacer())
+                    .when(selection.is_some(), |r| {
+                        r.child(hub_button(
+                            cx,
+                            format!("hub-detail-{i}-{id}"),
+                            if detailed {
+                                "收起详情"
+                            } else {
+                                "查看详情"
+                            },
+                            detailed,
+                            move |s| {
+                                if s.agents.get(&i).is_some_and(|a| {
+                                    a.state.ensure_worker_binding(&detail_id, binding).is_ok()
+                                }) {
+                                    s.agent_hub_view.selected =
+                                        if s.agent_hub_view.selected == selection {
+                                            None
+                                        } else {
+                                            selection
+                                        };
+                                    s.agent_hub_view.transcript_page = 0;
+                                }
+                            },
+                        ))
+                    }),
             )
             .child(text(cut(
                 if w["task"].is_string() {
@@ -363,18 +533,68 @@ impl Studio {
                 } else {
                     string(&w["description"])
                 },
-                1600,
+                if detailed { 1600 } else { 220 },
             )))
             .when(!string(&w["assignment"]).is_empty(), |d| {
                 d.child(hint(format!(
                     "原生分配：{}",
-                    cut(string(&w["assignment"]), 600)
+                    cut(string(&w["assignment"]), if detailed { 600 } else { 120 })
                 )))
             })
             .when(w["detached"] == true, |d| {
                 d.child(pill("分离运行的后台任务"))
-            })
+            });
+        if !detailed {
+            d = d.child(hint(format!(
+                "{} 次工具 · {} 次请求 · {} Tokens",
+                number(&p["toolCount"]),
+                number(&p["requests"]),
+                number(&p["tokens"])
+            )));
+            if !string(&p["stage"]).is_empty() {
+                d = d.child(hint(format!(
+                    "Agent 报告：{}",
+                    cut(string(&p["stage"]), 140)
+                )));
+            }
+            return d;
+        }
+        let source = match string(&w["agentSource"]) {
+            "bundled" => "内置",
+            "user" => "用户",
+            "project" => "项目",
+            _ => "未报告",
+        };
+        d = d
+            .child(hint(format!(
+                "原生 Agent 来源：{source} · 当前连接的固定生命周期详情"
+            )))
             .child(progress(p));
+        if let Some(history) = state.worker_observations(&id) {
+            let mut timeline = col()
+                .gap_1()
+                .child(title("状态观察时间线"))
+                .child(hint("本次连接的接收时间，非原生执行起止时间；无回放执行。"));
+            if history.omitted > 0 {
+                timeline = timeline.child(hint(format!(
+                    "更早 {} 条变化已超出保留范围",
+                    history.omitted
+                )));
+            }
+            for observation in &history.rows {
+                timeline = timeline.child(
+                    row()
+                        .flex_wrap()
+                        .child(pill(status_label(observation.status)))
+                        .child(hint(observation.source.label()))
+                        .child(hint(format!(
+                            "{} 秒前收到",
+                            observation.received.elapsed().as_secs()
+                        ))),
+                );
+            }
+            d = d.child(timeline);
+        }
         if let Some((label, output)) = state.worker_output(&id) {
             let preview = cut(output, 2400);
             d = d.child(col().gap_1().child(hint(label)).child(text(preview)));
@@ -392,7 +612,6 @@ impl Studio {
             d = d.child(hint(note));
         }
         let busy = state.worker_busy(&id);
-        let binding = state.worker_binding(&id);
         let control_ready = state.ready && !busy && binding.is_some();
         let pending_label = state.worker_pending_label(&id);
         let read = id.clone();
@@ -442,7 +661,9 @@ impl Studio {
             if messages.is_empty() {
                 transcript = transcript.child(hint("运行时尚未返回可显示的文本记录。"));
             }
-            for m in messages.iter().rev().take(30).rev() {
+            let (start, end, page) =
+                transcript_bounds(messages.len(), self.agent_hub_view.transcript_page);
+            for m in &messages[start..end] {
                 transcript = transcript.child(
                     col()
                         .gap_1()
@@ -450,12 +671,88 @@ impl Studio {
                         .child(text(cut(string(&m["content"]), 4000))),
                 );
             }
+            let mut pages = row().flex_wrap().gap_1().child(hint(format!(
+                "已读取缓存 {} 条 · 显示 {}–{}（最多保留最近 200 条文本）",
+                messages.len(),
+                if messages.is_empty() { 0 } else { start + 1 },
+                end
+            )));
+            if start > 0 {
+                pages = pages.child(hub_button(
+                    cx,
+                    format!("hub-older-{i}-{id}"),
+                    "更早",
+                    false,
+                    move |s| {
+                        if s.agent_hub_view.selected == selection {
+                            s.agent_hub_view.transcript_page = page + 1;
+                        }
+                    },
+                ));
+            }
+            if page > 0 {
+                pages = pages.child(hub_button(
+                    cx,
+                    format!("hub-newer-{i}-{id}"),
+                    "更新",
+                    false,
+                    move |s| {
+                        if s.agent_hub_view.selected == selection {
+                            s.agent_hub_view.transcript_page = page.saturating_sub(1);
+                        }
+                    },
+                ));
+            }
             d = d
                 .child(hint(
-                    "原生子 Agent 记录 · 最近文本（不展示工具参数或二进制）",
+                    "原生子 Agent 记录 · 已读取文本（不展示工具参数或二进制）",
                 ))
+                .child(pages)
                 .child(transcript);
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkerFilter, matches, transcript_bounds};
+    use serde_json::json;
+
+    #[test]
+    fn filters_keep_unknown_distinct_from_terminal_success() {
+        for (status, expected) in [
+            ("pending", WorkerFilter::Active),
+            ("running", WorkerFilter::Active),
+            ("completed", WorkerFilter::Completed),
+            ("failed", WorkerFilter::Failed),
+            ("aborted", WorkerFilter::Stopped),
+            ("not_listed", WorkerFilter::Unknown),
+            ("", WorkerFilter::Unknown),
+            ("unexpected", WorkerFilter::Unknown),
+        ] {
+            let row = json!({"status":status});
+            assert!(WorkerFilter::All.includes(&row));
+            assert_eq!(
+                WorkerFilter::ALL
+                    .into_iter()
+                    .filter(|f| *f != WorkerFilter::All && f.includes(&row))
+                    .collect::<Vec<_>>(),
+                vec![expected]
+            );
+        }
+        assert!(matches(
+            &json!({"agent":"Review","parentToolCallId":"P123"}),
+            "p123"
+        ));
+    }
+
+    #[test]
+    fn transcript_pages_cover_retained_text_without_overflow() {
+        assert_eq!(transcript_bounds(0, 9), (0, 0, 0));
+        assert_eq!(transcript_bounds(1, 9), (0, 1, 0));
+        assert_eq!(transcript_bounds(41, 0), (21, 41, 0));
+        assert_eq!(transcript_bounds(41, 1), (1, 21, 1));
+        assert_eq!(transcript_bounds(41, usize::MAX), (0, 1, 2));
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 use chrono::Local;
 use gpui_component::text::TextView;
 mod agent_hub;
+pub(crate) use agent_hub::HubView;
 mod approval;
 mod attachments;
 pub(crate) mod completion;

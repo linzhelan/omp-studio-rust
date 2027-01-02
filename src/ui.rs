@@ -188,11 +188,12 @@ fn metric_tile(label: &str, value: String, desc: impl Into<String>, wide: bool) 
         .child(hint(desc))
 }
 
-const NAV: [(Page, I, &str); 10] = [
+const NAV: [(Page, I, &str); 11] = [
     (Home, I::LayoutDashboard, "工作台"),
     (Chat, I::Bot, "编程对话"),
     (History, I::Undo2, "会话历史"),
     (Agents, I::GalleryVerticalEnd, "Agent 中心"),
+    (Timeline, I::File, "时光回溯"),
     (Files, I::FolderClosed, "文件与搜索"),
     (Git, I::Replace, "Git 变更"),
     (Shell, I::SquareTerminal, "终端"),
@@ -203,18 +204,24 @@ const NAV: [(Page, I, &str); 10] = [
 impl Studio {
     fn nav_row(&self, p: Page, i: I, label: &str, cx: &C) -> Stateful<Div> {
         let active = self.page == p;
-        click(cx, format!("nav-{label}"), move |s, w, cx| s.go(p, w, cx))
-            .px_2()
-            .h(px(34.))
-            .gap_3()
-            .flex_shrink_0()
-            .text_color(rgb(if active { BLUE } else { INK }))
-            .when(active, |d| {
-                d.bg(rgb(TINT)).font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(self.collapsed, |d| d.justify_center())
-            .child(icon(i))
-            .when(!self.collapsed, |d| d.child(label.to_owned()))
+        click(cx, format!("nav-{label}"), move |s, w, cx| {
+            s.go(p, w, cx)?;
+            if p == Timeline && s.page == Timeline {
+                s.start_snapshot_history()?;
+            }
+            Ok(())
+        })
+        .px_2()
+        .h(px(34.))
+        .gap_3()
+        .flex_shrink_0()
+        .text_color(rgb(if active { BLUE } else { INK }))
+        .when(active, |d| {
+            d.bg(rgb(TINT)).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(self.collapsed, |d| d.justify_center())
+        .child(icon(i))
+        .when(!self.collapsed, |d| d.child(label.to_owned()))
     }
     fn sidebar(&self, width: f32, cx: &C) -> Div {
         let small = self.collapsed;

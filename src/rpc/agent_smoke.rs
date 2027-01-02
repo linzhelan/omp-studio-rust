@@ -220,6 +220,31 @@ fn local_agent_hub() {
         terminal(&a, &child, "completed"),
         "running-only refresh erased real terminal child"
     );
+    let timeline = a
+        .state
+        .worker_observations(&child)
+        .expect("connected child observation history");
+    assert!(
+        timeline
+            .rows
+            .iter()
+            .any(|r| r.status == "running" && r.source == workers::ObservationSource::Lifecycle)
+    );
+    assert!(
+        timeline
+            .rows
+            .iter()
+            .any(|r| r.status == "completed" && r.source == workers::ObservationSource::Lifecycle)
+    );
+    assert_eq!(timeline.rows.back().unwrap().status, "completed");
+    assert!(
+        timeline
+            .rows
+            .iter()
+            .zip(timeline.rows.iter().skip(1))
+            .all(|(a, b)| a.received <= b.received)
+    );
+    println!("PASS actual native child observation history preserves accepted lifecycle evidence");
     println!("PASS adapter live raw text / steer ack and transcript / terminal roster retention");
 
     prompt(&mut a, "/tan AGENT_SMOKE_CANCEL");

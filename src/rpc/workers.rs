@@ -18,9 +18,79 @@ pub(super) struct Hub {
     pub(super) parent_todos: Option<V>,
     pub(super) subscription: Option<bool>,
     confirm_stop: Option<(String, Instant)>,
+    observations: HashMap<String, ObservationHistory>,
 }
 const RETAIN_INACTIVE: usize = 100;
 const MAX_PROGRESS_DEPTH: usize = 2;
+
+const RETAIN_OBSERVATIONS: usize = 24;
+
+/// Only the source and status of a validated native observation are retained.
+/// The clock is local receipt time, never a reconstructed native start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObservationSource {
+    Lifecycle,
+    Progress,
+    Roster,
+    RosterMissing,
+}
+impl ObservationSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Lifecycle => "原生生命周期",
+            Self::Progress => "原生进度",
+            Self::Roster => "原生名单",
+            Self::RosterMissing => "名单缺席（结果未知）",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerObservation {
+    pub(crate) status: &'static str,
+    pub(crate) source: ObservationSource,
+    pub(crate) received: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ObservationHistory {
+    pub(crate) rows: VecDeque<WorkerObservation>,
+    pub(crate) omitted: usize,
+}
+
+impl ObservationHistory {
+    fn record(&mut self, status: &'static str, source: ObservationSource) {
+        // Repeated progress/roster readings of the same state are not new
+        // transitions. Preserve a distinct lifecycle report if it arrives
+        // after a progress report of the same state.
+        if self.rows.back().is_some_and(|old| {
+            old.status == status && (source != ObservationSource::Lifecycle || old.source == source)
+        }) {
+            return;
+        }
+        if self.rows.len() == RETAIN_OBSERVATIONS {
+            self.rows.pop_front();
+            self.omitted = self.omitted.saturating_add(1);
+        }
+        self.rows.push_back(WorkerObservation {
+            status,
+            source,
+            received: Instant::now(),
+        });
+    }
+}
+
+fn observed_status(v: &V) -> &'static str {
+    match string(v) {
+        "pending" => "pending",
+        "running" => "running",
+        "completed" => "completed",
+        "failed" => "failed",
+        "aborted" => "aborted",
+        "not_listed" => "not_listed",
+        _ => "unknown",
+    }
+}
 
 const LIVE_TEXT_LIMIT: usize = 16_000;
 #[derive(Default)]
@@ -297,6 +367,18 @@ fn error_update(event: &V) -> Option<String> {
 }
 
 impl Live {
+    pub(crate) fn worker_observations(&self, id: &str) -> Option<&ObservationHistory> {
+        self.hub.observations.get(id)
+    }
+    fn observe_worker_status(&mut self, id: &str, source: ObservationSource) {
+        if let Some(row) = self.workers.iter().find(|w| worker_id(w) == Some(id)) {
+            self.hub
+                .observations
+                .entry(id.to_owned())
+                .or_default()
+                .record(observed_status(&row["status"]), source);
+        }
+    }
     pub fn worker_parent_tool(&self, id: &str) -> Option<&V> {
         self.hub.parent_tools.get(id)
     }
@@ -465,6 +547,7 @@ impl Live {
         self.hub.errors.remove(id);
         self.hub.todos.remove(id);
         self.hub.output.remove(id);
+        self.hub.observations.remove(id);
         if self.worker_confirming(id) {
             self.hub.confirm_stop = None;
         }
@@ -547,6 +630,7 @@ impl Live {
             self.hub.confirm_stop = None;
         }
         self.bump_worker(id);
+        self.observe_worker_status(id, ObservationSource::Lifecycle);
         self.prune_workers();
         true
     }
@@ -588,6 +672,7 @@ impl Live {
             self.worker_clear_confirmation();
         }
         self.bump_worker(id);
+        self.observe_worker_status(id, ObservationSource::Progress);
         self.prune_workers();
         true
     }
@@ -627,6 +712,7 @@ impl Live {
                 self.new_worker_instance(id);
             }
             self.bump_worker(id);
+            self.observe_worker_status(id, ObservationSource::Roster);
         }
         let missing = self
             .workers
@@ -654,6 +740,7 @@ impl Live {
                 output.stop();
             }
             self.bump_worker(&id);
+            self.observe_worker_status(&id, ObservationSource::RosterMissing);
         }
         self.prune_workers();
     }
@@ -898,6 +985,82 @@ mod tests {
         assert!(other.ensure_worker_binding("A", current).is_err());
         assert!(other.ensure_worker_binding("missing", None).is_err());
     }
+    #[test]
+    fn observation_history_tracks_only_accepted_native_state_and_clears_on_reuse() {
+        let mut live = Live::default();
+        live.worker_lifecycle(&start("a", "p"));
+        let reading = |status: &str, owner: &str| json!({"parentToolCallId":owner,"progress":{"id":"a","status":status}});
+        let old = live.worker_revision();
+        assert!(!live.worker_progress(&reading("failed", "wrong-owner")));
+        assert!(live.worker_progress(&reading("running", "p")));
+        assert!(live.worker_progress(&reading("pending", "p")));
+        live.merge_worker_roster(&json!([]), old);
+        let history = live.worker_observations("a").unwrap();
+        assert_eq!(history.rows.len(), 2);
+        assert_eq!(history.rows[0].source, ObservationSource::Lifecycle);
+        assert_eq!(history.rows[1].status, "pending");
+        live.merge_worker_roster(&json!([]), live.worker_revision());
+        let history = live.worker_observations("a").unwrap();
+        assert_eq!(history.rows.back().unwrap().status, "not_listed");
+        assert_eq!(
+            history.rows.back().unwrap().source,
+            ObservationSource::RosterMissing
+        );
+        live.worker_lifecycle(&json!({"id":"a","status":"completed","parentToolCallId":"p"}));
+        assert_eq!(
+            live.worker_observations("a")
+                .unwrap()
+                .rows
+                .back()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        live.worker_lifecycle(&start("a", "p"));
+        assert_eq!(live.worker_observations("a").unwrap().rows.len(), 1);
+        assert!(Live::default().worker_observations("a").is_none());
+    }
+
+    #[test]
+    fn observation_history_is_bounded_and_deduplicated() {
+        let mut live = Live::default();
+        live.worker_lifecycle(&start("a", "p"));
+        for i in 0..50 {
+            let status = if i % 2 == 0 { "pending" } else { "running" };
+            let event = json!({"parentToolCallId":"p","progress":{"id":"a","status":status,"toolCount":99}});
+            assert!(live.worker_progress(&event));
+            assert!(live.worker_progress(&event));
+        }
+        let history = live.worker_observations("a").unwrap();
+        assert_eq!(history.rows.len(), RETAIN_OBSERVATIONS);
+        assert_eq!(history.omitted, 51 - RETAIN_OBSERVATIONS);
+        assert!(
+            history
+                .rows
+                .iter()
+                .zip(history.rows.iter().skip(1))
+                .all(|(a, b)| a.status != b.status && a.received <= b.received)
+        );
+    }
+
+    #[test]
+    fn terminal_lifecycle_evidence_is_kept_after_terminal_progress_and_pruned_with_worker() {
+        let mut live = Live::default();
+        live.worker_lifecycle(&start("a", "p"));
+        live.worker_progress(
+            &json!({"parentToolCallId":"p","progress":{"id":"a","status":"completed"}}),
+        );
+        live.worker_lifecycle(&json!({"id":"a","status":"completed","parentToolCallId":"p"}));
+        let h = live.worker_observations("a").unwrap();
+        assert_eq!(h.rows.len(), 3);
+        assert_eq!(h.rows[2].source, ObservationSource::Lifecycle);
+        for i in 0..RETAIN_INACTIVE {
+            live.worker_lifecycle(&json!({"id":format!("old{i}"),"status":"completed"}));
+        }
+        assert!(live.worker_observations("a").is_none());
+        assert_eq!(live.hub.observations.len(), RETAIN_INACTIVE);
+    }
+
     #[test]
     fn expired_control_stays_blocked_until_runtime_response() {
         let mut s = Live::default();

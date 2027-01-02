@@ -3966,6 +3966,63 @@ impl Studio {
                                 ));
                             }
                         }
+                        if state.mcp_restart.is_none()
+                            && state.mcp_restart_pending.is_none()
+                            && let Some(maintenance) = server.maintenance
+                            && observation.may_action(&server.name, maintenance)
+                        {
+                            let name = server.name.clone();
+                            let session_id = session.id.clone();
+                            if let Some(review_id) =
+                                agent.state.mcp_action_review_id(&name, maintenance)
+                            {
+                                let cancel_name = name.clone();
+                                let cancel_session = session_id.clone();
+                                row = row.child(hint("仅原生管理器中已存在、无认证和环境覆盖的独立 stdio 配置。确认后 OMP 会按原配置连接或重启所选服务，可能启动该服务进程；不会修改配置、执行工具或自动重试。审核很快过期。"))
+                                    .child(settings_row()
+                                        .child(action(cx, format!("mcp-maintenance-confirm-{}", server.name), format!("确认{}此服务", maintenance.label()), move |s, _, _| {
+                                            ensure!(s.session == Some(i) && s.settings_panel.mcp_restart.is_none() && s.settings_panel.mcp_restart_pending.is_none(), "会话或重开状态已改变");
+                                            let current = s.store.sessions.get(i).context("会话已不存在")?;
+                                            ensure!(current.id == session_id && !current.readonly && !current.deleted && !current.archived, "会话已改变");
+                                            s.agents.get_mut(&i).context("会话未启动")?.confirm_mcp_action(current, &name, maintenance, review_id)
+                                        }))
+                                        .child(action(cx, format!("mcp-maintenance-cancel-{}", server.name), "取消维护审核", move |s, _, _| {
+                                            ensure!(s.session == Some(i) && s.store.sessions.get(i).is_some_and(|v| v.id == cancel_session), "会话已改变");
+                                            let a = s.agents.get_mut(&i).context("会话未启动")?;
+                                            ensure!(a.state.mcp_action_review_id(&cancel_name, maintenance) == Some(review_id), "审核已改变或过期");
+                                            a.state.cancel_mcp_disconnect_review();
+                                            a.state.mcp_disconnect_notice = "审核已取消；未发送维护请求".into();
+                                            Ok(())
+                                        })));
+                            } else if agent.can_graceful_restart() {
+                                row = row.child(action(
+                                    cx,
+                                    format!("mcp-maintenance-review-{}", server.name),
+                                    format!("审核{}此服务", maintenance.label()),
+                                    move |s, _, _| {
+                                        ensure!(
+                                            s.session == Some(i)
+                                                && s.settings_panel.mcp_restart.is_none()
+                                                && s.settings_panel.mcp_restart_pending.is_none(),
+                                            "会话或重开状态已改变"
+                                        );
+                                        let current =
+                                            s.store.sessions.get(i).context("会话已不存在")?;
+                                        ensure!(
+                                            current.id == session_id
+                                                && !current.readonly
+                                                && !current.deleted
+                                                && !current.archived,
+                                            "会话已改变"
+                                        );
+                                        s.agents
+                                            .get_mut(&i)
+                                            .context("会话未启动")?
+                                            .request_mcp_action_review(current, &name, maintenance)
+                                    },
+                                ));
+                            }
+                        }
                         d = d.child(row);
                     }
                     if observation.omitted > 0 {

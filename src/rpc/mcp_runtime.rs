@@ -4,6 +4,37 @@
 use serde_json::Value;
 use std::{collections::HashSet, time::Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Disconnect,
+    Connect,
+    Restart,
+}
+
+impl Action {
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Disconnect => "disconnect",
+            Self::Connect => "connect",
+            Self::Restart => "restart",
+        }
+    }
+    pub(crate) fn maintenance(value: &str) -> Option<Self> {
+        match value {
+            "connect" => Some(Self::Connect),
+            "restart" => Some(Self::Restart),
+            _ => None,
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Disconnect => "断开",
+            Self::Connect => "连接",
+            Self::Restart => "重启连接",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Server {
     pub name: String,
@@ -11,6 +42,7 @@ pub(crate) struct Server {
     pub transport: &'static str,
     pub status: &'static str,
     pub tool_count: u32,
+    pub maintenance: Option<Action>,
     pub upstream: Option<Upstream>,
 }
 
@@ -66,6 +98,31 @@ impl Observation {
             })
     }
 
+    pub(crate) fn may_action(&self, name: &str, action: Action) -> bool {
+        if action == Action::Disconnect {
+            return self.may_review(name);
+        }
+        self.available
+            && self.disconnect_review
+            && self.received.elapsed().as_secs() < 30
+            && self.servers.iter().any(|row| {
+                row.name == name
+                    && row.origin == "config"
+                    && row.transport == "stdio"
+                    && row.maintenance == Some(action)
+                    && match action {
+                        Action::Connect => row.status == "disconnected" && row.upstream.is_none(),
+                        Action::Restart => {
+                            row.status == "connected"
+                                && row.upstream.as_ref().is_some_and(|u| {
+                                    u.state == "running" && u.links == 1 && u.pid.is_some()
+                                })
+                        }
+                        Action::Disconnect => false,
+                    }
+            })
+    }
+
     pub(crate) fn parse(value: &Value) -> Option<Self> {
         if value["schema"].as_u64()? != 1 {
             return None;
@@ -109,6 +166,7 @@ impl Observation {
                 transport: enum_value(&row["transport"], &["stdio", "http", "sse"])?,
                 status: enum_value(&row["status"], &["connected", "connecting", "disconnected"])?,
                 tool_count: number(&row["toolCount"])?,
+                maintenance: row["maintenance"].as_str().and_then(Action::maintenance),
                 upstream,
             });
         }
@@ -158,6 +216,53 @@ mod tests {
             Observation::parse(&json!({"schema":1,"available":true,"omitted":0,"servers":[]}))
                 .unwrap()
                 .available
+        );
+    }
+
+    #[test]
+    fn maintenance_only_after_native_eligible_action_and_isolated_state() {
+        let mut v = state();
+        v["disconnectReview"] = json!(true);
+        assert!(
+            !Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Restart)
+        );
+        v["servers"][0]["maintenance"] = json!("restart");
+        assert!(
+            Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Restart)
+        );
+        assert!(
+            !Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Connect)
+        );
+        v["servers"][0]["upstream"]["links"] = json!(2);
+        assert!(
+            !Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Restart)
+        );
+        v["servers"][0]["status"] = json!("disconnected");
+        v["servers"][0]["maintenance"] = json!("connect");
+        assert!(
+            !Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Connect)
+        );
+        v["servers"][0].as_object_mut().unwrap().remove("upstream");
+        assert!(
+            Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Connect)
+        );
+        v["servers"][0]["maintenance"] = json!("unknown");
+        assert!(
+            !Observation::parse(&v)
+                .unwrap()
+                .may_action("fixture", Action::Connect)
         );
     }
 

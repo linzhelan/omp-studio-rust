@@ -25,7 +25,7 @@ python scripts/build-studio-runtime-extension.py --workspace <new-disposable-dir
 ```
 
 脚本核对固定源码、补丁、官方原生依赖包 SHA512、官方 Bun 版本与 wire schema，
-编译独立的 `omp-studio-runtime-19.9.2-studio.1-<platform>` 可执行文件，
+编译独立的 `omp-studio-runtime-19.9.2-studio.2-<platform>` 可执行文件，
 输出独立的 SHA256 manifest 与许可证。不会安装、替换或发布。实际 Linux 已通过从独立
 checkout 生成、类型核对、Schema 生成测试和编译，产物再通过本地合成 MCP 真实读取。
 二次构建的字节摘要可能不同，需校验该次实际产物摘要。
@@ -38,7 +38,7 @@ checkout 生成、类型核对、Schema 生成测试和编译，产物再通过�
 3. 执行 `bun --cwd=packages/collab-web run gen:export-viewer`；
    `bun run gen:rpc` 后确认生成文件与补丁一致。
 4. `bun --cwd=packages/coding-agent run check:types`，及
-   `bun test packages/coding-agent/test/studio-mcp-status.test.ts packages/coding-agent/test/studio-mcp-disconnect.test.ts packages/coding-agent/test/rpc-wire/generated.test.ts`。
+   `bun test packages/coding-agent/test/studio-mcp-status.test.ts packages/coding-agent/test/studio-mcp-disconnect.test.ts packages/coding-agent/test/studio-mcp-maintenance.test.ts packages/coding-agent/test/rpc-wire/generated.test.ts`。
 5. 原生 addon 采用官方 npm 发布的精确 19.9.2 对应平台版本，校验已记录的 SHA512，
    仅提取指定的 `pi_natives.<platform>-x64.node` 放入上游 `packages/natives/native/`。
    执行官方 `bun --cwd=packages/coding-agent run build`，产生单独的可审查开发版。
@@ -53,3 +53,7 @@ checkout 生成、类型核对、Schema 生成测试和编译，产物再通过�
 此扩展开发版不是上游官方签名发行版；普通会话由用户明确选择独立 Runtime 路径才使用，
 不得放入官方托管槽、替换默认 bundled OMP、启用严格模式或冒充官方签名。
 单服务器变更需独立、明确审核的运行时能力支持，不能根据 PID 操作进程或以模型提示/工具执行模拟。
+
+## 已配置单服务原生连接 / 重启（studio.2）
+
+只对原生管理器仍掌握且无认证、无 OAuth、无环境覆盖的普通 stdio 配置提供二次确认连接/重启；不接受外部传入的命令、参数、环境或配置。连接要求已有原生配置但无连接和 Host 报告；重启要求空闲独立管理器、已就绪单链接和上次真实运行状态。审核绑定当前会话、名称、动作、原配置/连接对象与原生 PID 报告，30 秒有效，拒绝共享/挂载/忙碌、过期、重放、配置或动作改变。确认后仅调用原生管理器已有配置的连接/重启，不回放提示、发起工具调用、修改配置或自动重试。共享、HTTP/SSE、认证或含环境覆盖的配置、明确断开后原生管理器已忘记的配置不支持这个快捷入口；仍可由用户按原有原生流程处理。连接/重启会按既有配置启动所选服务，因此仅由用户主动明确确认。状态显示的是原生连接就绪确认，不以 PID 推断其他进程。实际 Linux 合成 fixture 已验证已连接服务重启、原生已知未连接服务连接、拒绝不匹配和重放以及原有断开。未使用真实服务/凭据。

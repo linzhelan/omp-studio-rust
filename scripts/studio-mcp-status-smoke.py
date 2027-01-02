@@ -51,6 +51,17 @@ def isolated_fixture(module, root):
     return project, marker, unexpected, env
 
 
+def unavailable_fixture(module, root):
+    project, marker, unexpected, env = isolated_fixture(module, root)
+    fail_gate = root / "initially-unavailable"
+    fail_gate.touch()
+    server = root / "fixture.py"
+    server.write_text(
+        "import pathlib,sys\nif pathlib.Path(" + repr(str(fail_gate)) + ").exists(): sys.exit(17)\n" +
+        server.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    return project, marker, unexpected, env, fail_gate
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--runtime", required=True, type=Path)
@@ -58,8 +69,9 @@ def main():
     cli.add_argument("--stock", action="store_true", help="Verify unpatched Runtime does not report extension")
     cli.add_argument("--studio-test-binary", type=Path, help="also verify the real Rust Agent parser and restart")
     cli.add_argument("--exercise-disconnect", action="store_true", help="explicitly verify reviewed disconnect, only isolated fixture")
+    cli.add_argument("--exercise-maintenance", action="store_true", help="verify explicit native restart of one synthetic stdio fixture")
     args = cli.parse_args()
-    assert not (args.stock and args.exercise_disconnect)
+    assert not (args.stock and (args.exercise_disconnect or args.exercise_maintenance))
     runtime = args.runtime.resolve(strict=True)
     if not runtime.is_file():
         raise RuntimeError("Runtime must be a file")
@@ -111,7 +123,7 @@ def main():
                        for r in observation["servers"]):
                     assert len(observation["servers"]) == 1
                     row = observation["servers"][0]
-                    assert set(row) <= {"name", "origin", "status", "transport", "toolCount", "upstream"}
+                    assert set(row) <= {"name", "origin", "status", "transport", "toolCount", "upstream", "maintenance"}
                     assert row["origin"] == "config" and row["transport"] == "stdio"
                     if "upstream" in row:
                         assert set(row["upstream"]) <= {"state", "links", "pid"}
@@ -125,6 +137,24 @@ def main():
                 for _ in range(4):
                     rpc.request("get_state")
                 assert marker.read_text() == before, "Read-only inspection started another server"
+                if args.exercise_maintenance:
+                    assert row.get("maintenance") == "restart"
+                    request_expect("studio_mcp_maintenance_review", False, name="fixture", action="restart", sessionId="wrong")
+                    request_expect("studio_mcp_maintenance_review", False, name="fixture", action="connect", sessionId=sid)
+                    review = request_expect("studio_mcp_maintenance_review", name="fixture", action="restart", sessionId=sid)
+                    assert marker.read_text() == before
+                    request_expect("studio_mcp_maintenance", False, name="fixture", action="connect", sessionId=sid, reviewId=review["reviewId"])
+                    request_expect("studio_mcp_maintenance", False, name="fixture", action="restart", sessionId=sid, reviewId=review["reviewId"])
+                    assert marker.read_text() == before
+                    review = request_expect("studio_mcp_maintenance_review", name="fixture", action="restart", sessionId=sid)
+                    result = request_expect("studio_mcp_maintenance", name="fixture", action="restart", sessionId=sid, reviewId=review["reviewId"])
+                    assert result["connected"] is True
+                    request_expect("studio_mcp_maintenance", False, name="fixture", action="restart", sessionId=sid, reviewId=review["reviewId"])
+                    restarted = request_expect("get_state")["studioMcp"]
+                    assert any(row["name"] == "fixture" and row["status"] == "connected" for row in restarted["servers"])
+                    assert marker.read_text().count("start") > before.count("start"), "Native fixture did not relaunch"
+                    before = marker.read_text()
+                    print("ACTUAL NATIVE ISOLATED MCP RESTART EXACT REVIEW VERIFIED")
                 if args.exercise_disconnect:
                     assert rpc.request("get_state")[0]["studioMcp"]["disconnectReview"] is True
                     request_expect("studio_mcp_disconnect_review", False, name="fixture", sessionId="wrong")
@@ -144,6 +174,36 @@ def main():
             print("STUDIO_MCP_STATUS_READ_ONLY_VERIFIED")
         finally:
             rpc.cleanup()
+    if args.exercise_maintenance:
+        with fixture_directory("studio-mcp-connect-") as tmp:
+            # Deliberately fail the local fixture until its own temporary gate is removed.
+            project, marker, unexpected, env, fail_gate = unavailable_fixture(module, tmp)
+            sid = str(uuid.uuid4())
+            rpc = module.Rpc(runtime, project, env, sid)
+            try:
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    state = request_expect("get_state")
+                    observation = state.get("studioMcp", {})
+                    if observation.get("disconnectReview") is True and any(r["name"] == "fixture" and r.get("maintenance") == "connect" for r in observation.get("servers", [])):
+                        break
+                    time.sleep(.2)
+                else:
+                    raise RuntimeError("Native known disconnected fixture did not become eligible")
+                assert not marker.exists(), "Initial failed fixture unexpectedly became available"
+                fail_gate.unlink()
+                review = request_expect("studio_mcp_maintenance_review", name="fixture", action="connect", sessionId=sid)
+                assert not marker.exists(), "Review unexpectedly started fixture"
+                result = request_expect("studio_mcp_maintenance", name="fixture", action="connect", sessionId=sid, reviewId=review["reviewId"])
+                assert result["connected"] is True
+                request_expect("studio_mcp_maintenance", False, name="fixture", action="connect", sessionId=sid, reviewId=review["reviewId"])
+                observation = request_expect("get_state")["studioMcp"]
+                assert any(r["name"] == "fixture" and r["status"] == "connected" and r["toolCount"] == 1 for r in observation["servers"])
+                assert marker.exists() and not unexpected.exists()
+                rpc.close()
+                print("ACTUAL NATIVE KNOWN MCP CONNECT EXACT REVIEW VERIFIED")
+            finally:
+                rpc.cleanup()
     if args.studio_test_binary:
         with fixture_directory("studio-mcp-rust-") as tmp:
             project, marker, unexpected, env = isolated_fixture(module, tmp)
@@ -151,6 +211,9 @@ def main():
             env["OMP_STUDIO_MCP_TEST_PROJECT"] = str(project)
             if not args.stock:
                 env["OMP_STUDIO_MCP_EXPECT_EXTENSION"] = "1"
+                if args.exercise_maintenance:
+                    env["OMP_STUDIO_MCP_EXPECT_MAINTENANCE"] = "1"
+                    env["OMP_STUDIO_MCP_TEST_MARKER"] = str(marker)
                 if args.exercise_disconnect:
                     env["OMP_STUDIO_MCP_EXPECT_DISCONNECT"] = "1"
                     env["OMP_STUDIO_MCP_TEST_MARKER"] = str(marker)
@@ -163,9 +226,26 @@ def main():
             assert completed.returncode == 0 and "1 passed; 0 failed" in completed.stdout
             if not args.stock:
                 assert "ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED" in completed.stdout
+                if args.exercise_maintenance:
+                    assert "ACTUAL STUDIO NATIVE MCP REVIEWED RESTART ADAPTER VERIFIED" in completed.stdout
                 if args.exercise_disconnect:
                     assert "ACTUAL STUDIO NATIVE MCP REVIEWED DISCONNECT ADAPTER VERIFIED" in completed.stdout
             assert marker.exists() and not unexpected.exists()
+    if args.studio_test_binary and args.exercise_maintenance:
+        with fixture_directory("studio-mcp-connect-rust-") as tmp:
+            project, marker, unexpected, env, gate = unavailable_fixture(module, tmp)
+            env["OMP_STUDIO_MCP_TEST_RUNTIME"] = str(runtime)
+            env["OMP_STUDIO_MCP_TEST_PROJECT"] = str(project)
+            env["OMP_STUDIO_MCP_EXPECT_EXTENSION"] = "1"
+            env["OMP_STUDIO_MCP_EXPECT_CONNECT"] = "1"
+            completed = subprocess.run([
+                str(args.studio_test_binary.resolve(strict=True)), "--ignored", "--exact",
+                "rpc::tests::local_omp_mcp_inventory_and_graceful_restart", "--nocapture", "--test-threads=1"
+            ], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            print(completed.stdout)
+            assert completed.returncode == 0 and "1 passed; 0 failed" in completed.stdout
+            assert "ACTUAL STUDIO NATIVE MCP REVIEWED CONNECT ADAPTER VERIFIED" in completed.stdout
+            assert marker.exists() and not gate.exists() and not unexpected.exists()
     print("STUDIO_MCP_FIXTURE_TEMP_CLEANUP_VERIFIED", flush=True)
 
 if __name__ == "__main__":

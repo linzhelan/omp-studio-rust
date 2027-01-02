@@ -297,6 +297,7 @@ pub struct Live {
 
 // The native review ID is never retained in persisted state or diagnostic text.
 struct McpDisconnectReview {
+    action: mcp_runtime::Action,
     name: String,
     session: String,
     native_id: uuid::Uuid,
@@ -604,7 +605,7 @@ impl Agent {
         );
         ensure!(
             !self.state.mcp_disconnect_pending(),
-            "请先等待 MCP 断开确认结果"
+            "请先等待 MCP 单连接操作确认结果"
         );
         self.state.cancel_mcp_disconnect_review();
         // Do not add a new user task if a previously verified journal has
@@ -965,7 +966,7 @@ impl Agent {
         );
         ensure!(
             !self.state.mcp_disconnect_pending(),
-            "请先等待 MCP 断开确认结果"
+            "请先等待 MCP 单连接操作确认结果"
         );
         self.state.cancel_mcp_disconnect_review();
         self.state.mcp_runtime = None;
@@ -974,6 +975,15 @@ impl Agent {
         Ok(())
     }
     pub(crate) fn request_mcp_disconnect_review(&mut self, s: &Session, name: &str) -> Result<()> {
+        self.request_mcp_action_review(s, name, mcp_runtime::Action::Disconnect)
+    }
+
+    pub(crate) fn request_mcp_action_review(
+        &mut self,
+        s: &Session,
+        name: &str,
+        action: mcp_runtime::Action,
+    ) -> Result<()> {
         ensure!(
             !s.readonly
                 && !s.deleted
@@ -985,14 +995,18 @@ impl Agent {
                     .state
                     .mcp_runtime
                     .as_ref()
-                    .is_some_and(|o| o.may_review(name)),
-            "需要当前已核验、空闲且独占的 MCP stdio 连接；请刷新状态"
+                    .is_some_and(|o| o.may_action(name, action)),
+            "需要当前已核验、空闲且支持此操作的 MCP stdio 连接；请刷新状态"
         );
         self.state.cancel_mcp_disconnect_review();
-        self.state.mcp_disconnect_notice = "正在请求原生断开审核（不改变连接）…".into();
-        if let Err(e) = self
-            .control(json!({"type":"studio_mcp_disconnect_review","name":name,"sessionId":s.id}))
-        {
+        self.state.mcp_disconnect_notice =
+            format!("正在请求原生{}审核（不改变连接）…", action.label());
+        let cmd = if action == mcp_runtime::Action::Disconnect {
+            json!({"type":"studio_mcp_disconnect_review","name":name,"sessionId":s.id})
+        } else {
+            json!({"type":"studio_mcp_maintenance_review","name":name,"sessionId":s.id,"action":action.wire()})
+        };
+        if let Err(e) = self.control(cmd) {
             self.state.mcp_disconnect_notice = "审核请求未送达；请重新读取状态".into();
             return Err(e);
         }
@@ -1003,6 +1017,16 @@ impl Agent {
         &mut self,
         s: &Session,
         name: &str,
+        ui_id: uuid::Uuid,
+    ) -> Result<()> {
+        self.confirm_mcp_action(s, name, mcp_runtime::Action::Disconnect, ui_id)
+    }
+
+    pub(crate) fn confirm_mcp_action(
+        &mut self,
+        s: &Session,
+        name: &str,
+        action: mcp_runtime::Action,
         ui_id: uuid::Uuid,
     ) -> Result<()> {
         let review = self
@@ -1018,6 +1042,7 @@ impl Agent {
                 && self.state.session_id == s.id
                 && review.session == s.id
                 && review.name == name
+                && review.action == action
                 && review.ui_id == ui_id
                 && review.sent.elapsed().as_secs() < 25
                 && self.can_graceful_restart()
@@ -1025,16 +1050,19 @@ impl Agent {
                     .state
                     .mcp_runtime
                     .as_ref()
-                    .is_some_and(|o| o.may_review(name)),
+                    .is_some_and(|o| o.may_action(name, action)),
             "审核与当前连接不一致或已过期；请重新审核"
         );
         self.state.mcp_runtime = None;
-        self.state.mcp_disconnect_notice = "已请求断开所选连接；等待原生结果，不自动重试".into();
-        if let Err(e) = self.control(
-            json!({"type":"studio_mcp_disconnect","name":name,"sessionId":s.id,
-            "reviewId":review.native_id.to_string()}),
-        ) {
-            self.state.mcp_disconnect_notice = "未获得断开确认，请刷新状态；不会重试".into();
+        self.state.mcp_disconnect_notice =
+            format!("已请求{}所选连接；等待原生结果，不自动重试", action.label());
+        let cmd = if action == mcp_runtime::Action::Disconnect {
+            json!({"type":"studio_mcp_disconnect","name":name,"sessionId":s.id,"reviewId":review.native_id.to_string()})
+        } else {
+            json!({"type":"studio_mcp_maintenance","name":name,"action":action.wire(),"sessionId":s.id,"reviewId":review.native_id.to_string()})
+        };
+        if let Err(e) = self.control(cmd) {
+            self.state.mcp_disconnect_notice = "未获得原生确认，请刷新状态；不会重试".into();
             return Err(e);
         }
         Ok(())
@@ -1623,26 +1651,40 @@ fn mcp_top_level_names(tools: &V) -> Vec<String> {
 }
 impl Live {
     pub(crate) fn mcp_disconnect_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|p| p.command == "studio_mcp_disconnect")
+        self.pending.values().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "studio_mcp_disconnect" | "studio_mcp_maintenance"
+            )
+        })
     }
     pub(crate) fn mcp_disconnect_review_id(&self, name: &str) -> Option<uuid::Uuid> {
+        self.mcp_action_review_id(name, mcp_runtime::Action::Disconnect)
+    }
+    pub(crate) fn mcp_action_review_id(
+        &self,
+        name: &str,
+        action: mcp_runtime::Action,
+    ) -> Option<uuid::Uuid> {
         let review = self.mcp_disconnect_review.as_ref()?;
         (review.name == name
+            && review.action == action
             && review.session == self.session_id
             && review.sent.elapsed().as_secs() < 25
             && self
                 .mcp_runtime
                 .as_ref()
-                .is_some_and(|o| o.may_review(name)))
+                .is_some_and(|o| o.may_action(name, action)))
         .then_some(review.ui_id)
     }
     pub(crate) fn cancel_mcp_disconnect_review(&mut self) {
         self.mcp_disconnect_review = None;
         // A late correlated review must not become a new approval UI.
         for pending in self.pending.values_mut() {
-            if pending.command == "studio_mcp_disconnect_review" {
+            if matches!(
+                pending.command.as_str(),
+                "studio_mcp_disconnect_review" | "studio_mcp_maintenance_review"
+            ) {
                 pending.reference.clear();
             }
         }
@@ -1747,6 +1789,11 @@ impl Live {
                     "studio_mcp_disconnect_review" | "studio_mcp_disconnect"
                 ) {
                     string(&v["name"]).to_owned()
+                } else if matches!(
+                    command,
+                    "studio_mcp_maintenance_review" | "studio_mcp_maintenance"
+                ) {
+                    format!("{}:{}", string(&v["action"]), string(&v["name"]))
                 } else {
                     v["subagentId"]
                         .as_str()
@@ -1842,7 +1889,7 @@ impl Live {
                 || !self
                     .mcp_runtime
                     .as_ref()
-                    .is_some_and(|o| o.may_review(&r.name))
+                    .is_some_and(|o| o.may_action(&r.name, r.action))
         }) {
             self.cancel_mcp_disconnect_review();
         }
@@ -1932,28 +1979,47 @@ impl Live {
                     }
                 } else if matches!(
                     cmd,
-                    "studio_mcp_disconnect_review" | "studio_mcp_disconnect"
+                    "studio_mcp_disconnect_review"
+                        | "studio_mcp_disconnect"
+                        | "studio_mcp_maintenance_review"
+                        | "studio_mcp_maintenance"
                 ) {
                     self.mcp_disconnect_review = None;
-                    if cmd == "studio_mcp_disconnect_review" {
-                        if let Some(p) = pending
-                            .as_ref()
-                            .filter(|p| !p.reference.is_empty() && p.sent.elapsed().as_secs() < 25)
+                    if matches!(
+                        cmd,
+                        "studio_mcp_disconnect_review" | "studio_mcp_maintenance_review"
+                    ) {
+                        let reviewed = pending.as_ref().and_then(|p| {
+                            if cmd == "studio_mcp_disconnect_review" {
+                                Some((mcp_runtime::Action::Disconnect, p.reference.as_str()))
+                            } else {
+                                let (action, name) = p.reference.split_once(':')?;
+                                let action = mcp_runtime::Action::maintenance(action)?;
+                                (d["action"].as_str() == Some(action.wire()))
+                                    .then_some((action, name))
+                            }
+                        });
+                        if let Some((action, name)) = reviewed
+                            && let Some(p) = pending.as_ref().filter(|p| {
+                                !p.reference.is_empty() && p.sent.elapsed().as_secs() < 25
+                            })
                             && v["success"] == true
                             && !s.readonly
                             && self.session_id == s.id
                             && d["sessionId"].as_str() == Some(s.id.as_str())
-                            && d["name"].as_str() == Some(p.reference.as_str())
+                            && !name.is_empty()
+                            && d["name"].as_str() == Some(name)
                             && self
                                 .mcp_runtime
                                 .as_ref()
-                                .is_some_and(|o| o.may_review(&p.reference))
+                                .is_some_and(|o| o.may_action(name, action))
                             && let Some(native_id) = d["reviewId"]
                                 .as_str()
                                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                         {
                             self.mcp_disconnect_review = Some(McpDisconnectReview {
-                                name: p.reference.clone(),
+                                action,
+                                name: name.to_owned(),
                                 session: s.id.clone(),
                                 native_id,
                                 ui_id: uuid::Uuid::new_v4(),
@@ -1963,16 +2029,23 @@ impl Live {
                                 "已获得原生一次性审核，请明确确认或取消".into();
                         } else {
                             self.mcp_disconnect_notice =
-                                "未获得有效原生审核；不会断开，请刷新状态".into();
+                                "未获得有效原生审核；不会改变连接，请刷新状态".into();
                         }
                     } else {
                         self.mcp_runtime = None;
-                        self.mcp_disconnect_notice =
-                            if v["success"] == true && d["disconnected"] == true {
-                                "已获原生断开确认（仅当前连接，配置不变）".into()
-                            } else {
-                                "未获断开确认；请检查当前连接，不会自动重试".into()
-                            };
+                        self.mcp_disconnect_notice = if cmd == "studio_mcp_disconnect"
+                            && v["success"] == true
+                            && d["disconnected"] == true
+                        {
+                            "已获原生断开确认（仅当前连接，配置不变）".into()
+                        } else if cmd == "studio_mcp_maintenance"
+                            && v["success"] == true
+                            && d["connected"] == true
+                        {
+                            "已获原生连接就绪确认（仅指定连接，配置不变）".into()
+                        } else {
+                            "未获原生确认；请检查当前连接，不会自动重试".into()
+                        };
                         refresh = Some(json!({"type":"get_state"}));
                     }
                 } else if v["success"] != true {
@@ -2943,6 +3016,43 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_review_binds_action_and_name() {
+        let mut live = Live::default();
+        let mut s = Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        live.ready = true;
+        live.session_id = s.id.clone();
+        live.mcp_runtime = mcp_runtime::Observation::parse(
+            &json!({"schema":1,"available":true,"disconnectReview":true,"omitted":0,"servers":[
+                {"name":"fixture:local","origin":"config","transport":"stdio","status":"disconnected","toolCount":0,"maintenance":"connect"}
+            ]}),
+        );
+        let req = json!({"type":"studio_mcp_maintenance_review","name":"fixture:local","sessionId":s.id,"action":"connect"});
+        let result = |id: &str, action: &str, session: &str| {
+            json!({"type":"response","id":id,"command":"studio_mcp_maintenance_review","success":true,
+                "data":{"name":"fixture:local","action":action,"sessionId":session,"reviewId":uuid::Uuid::new_v4().to_string()}})
+        };
+        let mut budget = Budget::default();
+        let sid = s.id.clone();
+        let action = mcp_runtime::Action::Connect;
+        live.record_command("bad", &req, false);
+        live.apply_with_budget(&mut s, result("bad", "restart", &sid), &mut budget);
+        assert!(live.mcp_action_review_id("fixture:local", action).is_none());
+        live.record_command("good", &req, false);
+        live.apply_with_budget(&mut s, result("good", "connect", &sid), &mut budget);
+        assert!(live.mcp_action_review_id("fixture:local", action).is_some());
+        assert!(
+            live.mcp_action_review_id("fixture:local", mcp_runtime::Action::Restart)
+                .is_none()
+        );
+        assert!(live.mcp_disconnect_review_id("fixture:local").is_none());
+        live.cancel_mcp_disconnect_review();
+        assert!(live.mcp_action_review_id("fixture:local", action).is_none());
+    }
+
+    #[test]
     #[ignore = "requires verified local OMP v19.9.2, isolated fixture profile/project and loopback keyless model"]
     fn local_omp_mcp_inventory_and_graceful_restart() {
         let runtime = std::env::var("OMP_STUDIO_MCP_TEST_RUNTIME").expect("verified runtime path");
@@ -2960,6 +3070,80 @@ mod tests {
         let mut agent = Agent::start(&runtime, &session).unwrap();
         let expect_extension =
             std::env::var("OMP_STUDIO_MCP_EXPECT_EXTENSION").as_deref() == Ok("1");
+        if std::env::var("OMP_STUDIO_MCP_EXPECT_CONNECT").as_deref() == Ok("1") {
+            assert!(expect_extension);
+            let action = mcp_runtime::Action::Connect;
+            let root = session.project.parent().expect("synthetic fixture root");
+            let gate = root.join("initially-unavailable");
+            let marker = root.join("starts");
+            let mut eligible = false;
+            for tick in 0..450 {
+                agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                if agent.state.ready && tick % 10 == 0 {
+                    agent.refresh_mcp_inventory().unwrap();
+                }
+                if agent.can_graceful_restart()
+                    && agent
+                        .state
+                        .mcp_runtime
+                        .as_ref()
+                        .is_some_and(|o| o.may_action("fixture", action))
+                {
+                    eligible = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                eligible && gate.is_file() && !marker.exists(),
+                "known disconnected fixture unavailable"
+            );
+            std::fs::remove_file(&gate).expect("remove synthetic fixture gate");
+            agent
+                .request_mcp_action_review(&session, "fixture", action)
+                .unwrap();
+            let review_id = (0..200)
+                .find_map(|_| {
+                    agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                    let id = agent.state.mcp_action_review_id("fixture", action);
+                    if id.is_none() {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    id
+                })
+                .expect("exact connect review");
+            assert!(!marker.exists(), "review must not launch fixture");
+            agent
+                .confirm_mcp_action(&session, "fixture", action, review_id)
+                .unwrap();
+            let confirmed = (0..300).any(|_| {
+                agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                if agent.can_graceful_restart()
+                    && agent.state.mcp_runtime.as_ref().is_some_and(|o| {
+                        o.servers
+                            .iter()
+                            .any(|row| row.name == "fixture" && row.status == "connected")
+                    })
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(100));
+                false
+            });
+            assert!(confirmed && marker.exists());
+            assert!(
+                agent
+                    .state
+                    .mcp_disconnect_notice
+                    .contains("已获原生连接就绪确认")
+            );
+            assert!(
+                agent
+                    .confirm_mcp_action(&session, "fixture", action, review_id)
+                    .is_err()
+            );
+            println!("ACTUAL STUDIO NATIVE MCP REVIEWED CONNECT ADAPTER VERIFIED");
+        }
         let mut found = false;
         for tick in 0..400 {
             agent.poll_with_budget(&mut session, &mut budget).unwrap();
@@ -3003,6 +3187,60 @@ mod tests {
         );
         if expect_extension {
             println!("ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED");
+            if std::env::var("OMP_STUDIO_MCP_EXPECT_MAINTENANCE").as_deref() == Ok("1") {
+                let action = mcp_runtime::Action::Restart;
+                let marker =
+                    std::env::var_os("OMP_STUDIO_MCP_TEST_MARKER").expect("fixture start marker");
+                let before = std::fs::read(&marker).expect("fixture start recorded");
+                agent
+                    .request_mcp_action_review(&session, "fixture", action)
+                    .unwrap();
+                let review_id = (0..200)
+                    .find_map(|_| {
+                        agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                        let id = agent.state.mcp_action_review_id("fixture", action);
+                        if id.is_none() {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        id
+                    })
+                    .expect("exact maintenance review received");
+                assert_eq!(std::fs::read(&marker).unwrap(), before);
+                agent
+                    .confirm_mcp_action(&session, "fixture", action, review_id)
+                    .unwrap();
+                let confirmed = (0..300).any(|_| {
+                    agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                    if agent.can_graceful_restart()
+                        && agent
+                            .state
+                            .mcp_runtime
+                            .as_ref()
+                            .is_some_and(|o| o.may_action("fixture", action))
+                    {
+                        return true;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    false
+                });
+                assert!(confirmed, "native restart not observed");
+                assert!(
+                    agent
+                        .state
+                        .mcp_disconnect_notice
+                        .contains("已获原生连接就绪确认")
+                );
+                assert!(
+                    std::fs::read(&marker).unwrap().len() > before.len(),
+                    "fixture did not relaunch"
+                );
+                assert!(
+                    agent
+                        .confirm_mcp_action(&session, "fixture", action, review_id)
+                        .is_err()
+                );
+                println!("ACTUAL STUDIO NATIVE MCP REVIEWED RESTART ADAPTER VERIFIED");
+            }
             if std::env::var("OMP_STUDIO_MCP_EXPECT_DISCONNECT").as_deref() == Ok("1") {
                 let marker =
                     std::env::var_os("OMP_STUDIO_MCP_TEST_MARKER").expect("fixture start marker");

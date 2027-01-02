@@ -1,12 +1,14 @@
 // Native GPUI task-change review, with explicit confirmation for verified
 // single-file and batch recovery. The engine is independent of the UI.
 mod diff;
+mod history;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod native_revision_test;
 mod navigation;
 mod snapshot;
 use super::*;
 use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
+pub use history::HistoryView;
 pub(super) use navigation::{verified_document, verify_editor};
 pub use snapshot::Snapshot;
 pub(crate) use snapshot::storage as snapshot_storage;
@@ -17,7 +19,6 @@ use uuid::Uuid;
 
 const FILE_PAGE_SIZE: usize = 80;
 const DIFF_PAGE_SIZE: usize = 220;
-const TURN_LIMIT: usize = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChangeFilter {
@@ -337,8 +338,6 @@ pub struct Review {
     diff_page: usize,
     filter: ChangeFilter,
     file_page: usize,
-    show_turns: bool,
-    all_sessions: bool,
     confirm: Option<RevisionConfirm>,
 }
 impl std::ops::Deref for Review {
@@ -364,8 +363,6 @@ impl Review {
             diff_page: 0,
             filter: ChangeFilter::All,
             file_page: 0,
-            show_turns: false,
-            all_sessions: false,
             confirm: None,
         }
     }
@@ -382,7 +379,10 @@ impl Review {
 impl Studio {
     pub fn show_snapshot(&mut self, i: usize, j: usize) -> Result<()> {
         let session = self.store.sessions.get(i).context("没有会话")?;
-        ensure!(session.project == self.project, "请先打开此会话的项目");
+        ensure!(
+            !session.deleted && session.project == self.project,
+            "请先打开此会话的项目"
+        );
         let id = session
             .messages
             .get(j)
@@ -393,6 +393,15 @@ impl Studio {
         self.open_snapshot(id)
     }
     fn open_snapshot(&mut self, id: String) -> Result<()> {
+        ensure!(
+            !self.project_io_busy(&self.project),
+            "项目正在处理快照，请等待"
+        );
+        ensure!(
+            self.snapshot_origin(&id).is_some(),
+            "此快照不再关联当前项目的会话"
+        );
+        ensure!(Uuid::parse_str(&id).is_ok(), "无效的快照引用");
         let root = self.project.clone();
         let request = Uuid::new_v4();
         self.snapshot = Some(Review::loading(
@@ -402,10 +411,11 @@ impl Studio {
             "正在读取任务快照…",
         ));
         self.page = Timeline;
+        let worker_id = id.clone();
         self.job(
             move || {
                 Ok(catch_unwind(AssertUnwindSafe(|| {
-                    ReviewData::load(&root, &home().join("snapshots"), &id)
+                    ReviewData::load(&root, &home().join("snapshots"), &worker_id)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("读取快照任务异常终止"))))
             },
@@ -417,6 +427,12 @@ impl Studio {
                     .as_ref()
                     .is_some_and(|r| r.request == request && r.project == s.project)
                 {
+                    return;
+                }
+                if s.snapshot_origin(&id).is_none() {
+                    // The association was removed while reading. Do not
+                    // expose a late review after the owner removed its record.
+                    s.snapshot = None;
                     return;
                 }
                 match result {
@@ -540,94 +556,178 @@ impl Studio {
             })
     }
 
-    fn turn_selector(&self, review: &Review, cx: &C) -> Div {
-        let source = self.snapshot_origin(&review.id);
-        let active_session = source.map(|(i, _)| i).or(self.session);
+    /// Navigable history remains useful when a persisted snapshot was pruned
+    /// or corrupt. Listing reads only bounded message-reference metadata, not
+    /// the underlying snapshot or live worktree.
+    pub fn start_snapshot_history(&mut self) -> Result<()> {
+        self.snapshot_history = None;
+        self.show_snapshot_history()
+    }
+
+    pub fn show_snapshot_history(&mut self) -> Result<()> {
+        ensure!(self.project.is_dir(), "请先打开一个本地项目");
+        self.snapshot = None;
+        let active = HistoryView::current_index(&self.store.sessions, &self.project, self.session);
+        if !self
+            .snapshot_history
+            .as_ref()
+            .is_some_and(|h| h.project == self.project && h.current_session == active)
+        {
+            self.snapshot_history = Some(HistoryView::collect(
+                &self.store.sessions,
+                &self.project,
+                self.session,
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    fn refresh_snapshot_history(&mut self, all_sessions: bool, generation: Uuid) -> Result<()> {
+        ensure!(
+            self.page == Timeline
+                && self.snapshot.is_none()
+                && self
+                    .snapshot_history
+                    .as_ref()
+                    .is_some_and(|h| { h.project == self.project && h.generation == generation }),
+            "快照历史已切换，请重新打开"
+        );
+        self.snapshot_history = Some(HistoryView::collect(
+            &self.store.sessions,
+            &self.project,
+            self.session,
+            all_sessions,
+        ));
+        Ok(())
+    }
+
+    fn select_snapshot_reference(
+        &mut self,
+        reference: &history::Reference,
+        generation: Uuid,
+    ) -> Result<()> {
+        ensure!(
+            self.page == Timeline
+                && self.snapshot.is_none()
+                && self.snapshot_history.as_ref().is_some_and(|h| {
+                    h.project == self.project
+                        && h.generation == generation
+                        && h.visible().any(|listed| listed == reference)
+                }),
+            "快照历史已切换，请重新打开"
+        );
+        let id = reference.resolve(&self.store.sessions, &self.project)?;
+        self.open_snapshot(id)
+    }
+
+    fn turn_history(&self, history: &HistoryView, cx: &C) -> Div {
+        let generation = history.generation;
+        let all_sessions = history.all_sessions;
         let mut panel = card().p_3().gap_2().child(
-            row()
-                .flex_wrap()
+            row().flex_wrap()
                 .child(
                     group()
-                        .child(tab(
-                            cx,
-                            "本会话轮次",
-                            !review.all_sessions,
-                            |s, _, _| {
-                                s.snapshot.as_mut().context("没有快照")?.all_sessions = false;
-                                Ok(())
-                            },
-                        ))
-                        .child(tab(
-                            cx,
-                            "项目内会话",
-                            review.all_sessions,
-                            |s, _, _| {
-                                s.snapshot.as_mut().context("没有快照")?.all_sessions = true;
-                                Ok(())
-                            },
-                        )),
+                        .when(history.current_session.is_some(), |d| {
+                            d.child(tab(cx, "本会话", !all_sessions, move |s, _, _| {
+                                s.refresh_snapshot_history(false, generation)
+                            }))
+                        })
+                        .child(tab(cx, "项目内会话", all_sessions, move |s, _, _| {
+                            s.refresh_snapshot_history(true, generation)
+                        })),
                 )
                 .child(spacer())
-                .child(hint("最近 24 个本地快照；旧记录可能已按容量清理")),
+                .child(btn(cx, "刷新历史", I::Redo2, move |s, _, _| {
+                    s.refresh_snapshot_history(all_sessions, generation)
+                })),
+        )
+        .child(hint("仅列出当前项目保存的消息快照引用；点击一条记录后单独核验快照、查看差异。引用不等于存在、完整或可恢复。"))
+        .child(hint(format!("已收录 {} 条引用 · 按消息本地时间倒序（同一分钟按记录顺序）", history.rows.len())));
+        if history.limited {
+            panel = panel.child(hint("达到有界扫描上限；此列表不是全部历史。可切换到本会话缩小范围。旧快照可能已由存储策略清理。"));
+        }
+        if history.rows.is_empty() {
+            return panel.child(hint("此范围内没有找到快照引用。"));
+        }
+        for (offset, reference) in history.visible().enumerate() {
+            let caption = col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    text(format!(
+                        "{} · 消息 #{}",
+                        reference.title,
+                        reference.message_index + 1
+                    ))
+                    .truncate(),
+                )
+                .child(
+                    hint(format!(
+                        "{} · {}",
+                        reference.time,
+                        if reference.valid_id() {
+                            "待打开核验"
+                        } else {
+                            "无效引用，不可打开"
+                        }
+                    ))
+                    .truncate(),
+                );
+            if reference.valid_id() {
+                let reference = reference.clone();
+                let action = click(
+                    cx,
+                    format!("snapshot-ref-{generation}-{offset}"),
+                    move |s, _, _| s.select_snapshot_reference(&reference, generation),
+                )
+                .py_2()
+                .px_2()
+                .child(icon(I::File))
+                .child(caption)
+                .child(icon(I::ArrowRight));
+                #[cfg(all(test, any(windows, target_os = "linux")))]
+                let action = native_revision_test::mark(format!("history-ref-{offset}"), action);
+                panel = panel.child(action);
+            } else {
+                panel = panel.child(row().py_2().px_2().child(icon(I::File)).child(caption));
+            }
+        }
+        let page = history.page;
+        let page_count = history.page_count();
+        panel.child(
+            row()
+                .flex_wrap()
+                .child(hint(format!("第 {} / {} 页", page + 1, page_count)))
+                .child(spacer())
+                .when(page > 0, |d| {
+                    d.child(btn(cx, "上一页", I::ArrowLeft, move |s, _, _| {
+                        s.history_page(generation, page, page - 1)
+                    }))
+                })
+                .when(page + 1 < page_count, |d| {
+                    d.child(btn(cx, "下一页", I::ArrowRight, move |s, _, _| {
+                        s.history_page(generation, page, page + 1)
+                    }))
+                }),
+        )
+    }
+
+    fn history_page(&mut self, generation: Uuid, current: usize, next: usize) -> Result<()> {
+        ensure!(
+            self.page == Timeline && self.snapshot.is_none(),
+            "快照历史已关闭"
         );
-        let mut shown = 0usize;
-        'sessions: for (i, session) in self.store.sessions.iter().enumerate().rev() {
-            if session.deleted
-                || session.project != self.project
-                || (!review.all_sessions && Some(i) != active_session)
-            {
-                continue;
-            }
-            let mut turn = session.messages.iter().filter(|m| m.role == "你").count();
-            for (j, message) in session.messages.iter().enumerate().rev() {
-                if let Some(id) = message.snapshot.as_deref() {
-                    let active = id == review.id;
-                    let snippet = message
-                        .original_prompt
-                        .as_deref()
-                        .unwrap_or(&message.text)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(48)
-                        .collect::<String>();
-                    let heading = if message.role == "你" {
-                        format!("{} · 第 {} 轮", session.title, turn)
-                    } else {
-                        format!("{} · 快照记录", session.title)
-                    };
-                    panel = panel.child(
-                        click(cx, format!("review-turn-{i}-{j}"), move |s, _, _| {
-                            s.show_snapshot(i, j)
-                        })
-                        .py_2()
-                        .px_2()
-                        .when(active, |d| d.bg(rgb(TINT)).text_color(rgb(BLUE)))
-                        .child(icon(I::File))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(text(heading).truncate())
-                                .child(hint(format!("{} · {snippet}", message.time)).truncate()),
-                        )
-                        .child(icon(I::ArrowRight)),
-                    );
-                    shown += 1;
-                    if shown >= TURN_LIMIT {
-                        break 'sessions;
-                    }
-                }
-                if message.role == "你" {
-                    turn = turn.saturating_sub(1);
-                }
-            }
-        }
-        if shown == 0 {
-            panel = panel.child(hint("没有找到此范围的本地快照"));
-        }
-        panel
+        let history = self.snapshot_history.as_mut().context("没有快照历史")?;
+        ensure!(
+            history.project == self.project
+                && history.generation == generation
+                && history.page == current
+                && next < history.page_count(),
+            "快照历史已改变，请重新选择"
+        );
+        history.page = next;
+        Ok(())
     }
 
     fn diff_panel(&self, review: &Review, cx: &C, wide: bool) -> Div {
@@ -951,14 +1051,31 @@ impl Studio {
                 .min((viewport - 580.).max(190.))
         };
         let wide = viewport - sidebar - 40. >= 680.;
-        let mut d = scroll_list("timeline").child(
-            row()
-                .child(title("代码改动与任务快照"))
-                .child(spacer())
-                .child(jump(cx, "返回对话", I::ArrowLeft, Chat)),
-        );
+        let mut heading = row()
+            .flex_wrap()
+            .child(title("代码改动与任务快照"))
+            .child(spacer());
+        if self.snapshot.is_some() {
+            let back = btn(cx, "快照历史", I::ArrowLeft, |s, _, _| {
+                s.show_snapshot_history()
+            });
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            let back = native_revision_test::mark("history-back".into(), back);
+            heading = heading.child(back);
+        }
+        let mut d =
+            scroll_list("timeline").child(heading.child(jump(cx, "返回对话", I::ArrowLeft, Chat)));
         let Some(review) = &self.snapshot else {
-            return d.child(hint("在对话中点击消息旁的「代码快照」查看任务前后的差异。"));
+            if let Some(history) = self
+                .snapshot_history
+                .as_ref()
+                .filter(|h| h.project == self.project)
+            {
+                return d.child(self.turn_history(history, cx));
+            }
+            return d.child(btn(cx, "查看快照历史", I::File, |s, _, _| {
+                s.show_snapshot_history()
+            }));
         };
         if review.loading {
             return d.child(hint(&review.notice));
@@ -974,6 +1091,9 @@ impl Studio {
                     })),
             );
         }
+        if self.snapshot_origin(&review.id).is_none() {
+            return d.child(hint("该快照已不再关联当前项目的会话。"));
+        }
         let request = review.request;
         let mut source_label = None;
         if let Some((i, j)) = self.snapshot_origin(&review.id) {
@@ -985,23 +1105,7 @@ impl Studio {
         if let Some(label) = source_label {
             source_row = source_row.child(hint(label).min_w_0().flex_1().truncate());
         }
-        d = d.child(source_row.child(spacer()).child(btn(
-            cx,
-            if review.show_turns {
-                "收起轮次"
-            } else {
-                "切换快照轮次"
-            },
-            I::File,
-            |s, _, _| {
-                let r = s.snapshot.as_mut().context("没有快照")?;
-                r.show_turns = !r.show_turns;
-                Ok(())
-            },
-        )));
-        if review.show_turns {
-            d = d.child(self.turn_selector(review, cx));
-        }
+        d = d.child(source_row.child(spacer()));
         let (files, adds, dels) = review.counts();
         let ready = review
             .changes

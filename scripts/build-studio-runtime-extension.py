@@ -20,7 +20,7 @@ import urllib.parse
 
 SOURCE = "7b1cdd452dae9650787ed1a42058ea1ee646d643"
 TAG = "v19.9.2"
-PATCH_SHA = "d8c815e92ce121a442a6810cbe0deecbd3c32abcaa4a65f7ae2b5c71cf0f5828"
+PATCH_SHA = "b042e360109aa2b18e000340ba8a0b1ef9f839fb7e501b3f4124bf65986f1fce"
 NATIVE = {
     "linux": ("linux-x64", "RyAW0cOBVI+Z9gGrx7/1arGTKGq48P0d/r0RT3xnXeU6a/UwaDtW9rDeIdH/4JA58xAz+ZhHl8zVKt2wW7Fzmw=="),
     "win32": ("win32-x64", "c+6r0BWhlQzrrpbYLWVVprZahMP6B2sYlqjylE0BCCgRRYeCsuEPTDl/GqbJlOBjJ6sJbCKm1g+B706i7MVAXg=="),
@@ -97,7 +97,7 @@ def main():
     run([bun, "--cwd=packages/collab-web", "run", "gen:export-viewer"], source)
     run([bun, "--cwd=packages/coding-agent", "run", "check:types"], source)
     run([bun, "test", "packages/coding-agent/test/studio-mcp-status.test.ts", "packages/coding-agent/test/studio-mcp-disconnect.test.ts",
-         "packages/coding-agent/test/rpc-wire/generated.test.ts"], source)
+         "packages/coding-agent/test/studio-mcp-maintenance.test.ts", "packages/coding-agent/test/rpc-wire/generated.test.ts"], source)
 
     archive = work / "native.tgz"
     url = f"https://registry.npmjs.org/@oh-my-pi/pi-natives-{native_tag}/-/pi-natives-{native_tag}-19.9.2.tgz"
@@ -137,7 +137,7 @@ def main():
     dist = source/"packages/coding-agent/dist"
     candidates = [p for p in (dist/"omp", dist/"omp.exe") if p.is_file()]
     require(len(candidates) == 1, "Expected exactly one compiled executable")
-    output = work/f"omp-studio-runtime-19.9.2-studio.1-{native_tag}{exe_suffix}"
+    output = work/f"omp-studio-runtime-19.9.2-studio.2-{native_tag}{exe_suffix}"
     shutil.copy2(candidates[0], output)
     if sys.platform != "win32":
         output.chmod(0o755)

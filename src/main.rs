@@ -111,6 +111,7 @@ struct Studio {
     project: PathBuf,
     session: Option<usize>,
     agents: HashMap<usize, Agent>,
+    agent_hub_view: chat::HubView,
     popout_windows: HashMap<String, AnyWindowHandle>,
     export_windows: HashMap<String, AnyWindowHandle>,
     background_notices: background_notices::Notices,
@@ -136,6 +137,7 @@ struct Studio {
     usage_cache: Option<(Instant, data::UsageSummary)>,
     usage_stale: bool,
     snapshot: Option<timeline::Review>,
+    snapshot_history: Option<timeline::HistoryView>,
     pending_snapshots: HashMap<usize, (String, u64)>,
     finishing_snapshots: HashMap<usize, (String, u64)>,
     forking_sessions: HashSet<usize>,
@@ -267,6 +269,7 @@ impl Studio {
             error: !save_enabled,
             session,
             agents: HashMap::new(),
+            agent_hub_view: chat::HubView::default(),
             popout_windows: HashMap::new(),
             export_windows: HashMap::new(),
             background_notices: background_notices::Notices::default(),
@@ -290,6 +293,7 @@ impl Studio {
             usage_cache: None,
             usage_stale: true,
             snapshot: None,
+            snapshot_history: None,
             pending_snapshots: HashMap::new(),
             finishing_snapshots: HashMap::new(),
             forking_sessions: HashSet::new(),
@@ -1078,6 +1082,7 @@ impl Studio {
         self.confirm_delete = None;
         self.clear_editor_tabs();
         self.snapshot = None;
+        self.snapshot_history = None;
         self.files.clear();
         self.file_tree.reset();
         self.file_reveal = None;
@@ -1143,7 +1148,7 @@ impl Studio {
     fn go(&mut self, p: Page, w: &mut Window, cx: &mut C) -> Result<()> {
         self.terminal_quote = None;
         self.editor_quote = None;
-        if matches!(p, Chat | Files | Git | Shell) && !self.project.is_dir() {
+        if matches!(p, Chat | Files | Git | Shell | Timeline) && !self.project.is_dir() {
             self.page = Connect;
             self.info("先选择一个本地项目");
             return Ok(());

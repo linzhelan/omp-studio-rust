@@ -275,6 +275,11 @@ fn native_studio_review_reapply_probe() {
     let i = store.create(&project);
     store.sessions[i].add("你", "synthetic task");
     store.sessions[i].messages[0].snapshot = Some(id.clone());
+    store.sessions[i].messages[0].time = "2027-01-01 09:00".into();
+    let missing_id = Uuid::new_v4().to_string();
+    store.sessions[i].add("你", "missing synthetic reference");
+    store.sessions[i].messages[1].snapshot = Some(missing_id.clone());
+    store.sessions[i].messages[1].time = "2027-01-01 09:01".into();
     store.last_session = Some(store.sessions[i].id.clone());
     store.save(&studio_dir).unwrap();
 
@@ -305,10 +310,17 @@ fn native_studio_review_reapply_probe() {
                 handle.update(cx,|_,w,cx|studio.update(cx,|s,cx|->Result<()>{
                     ensure!(s.save_enabled && s.session==Some(i) && s.agents.is_empty(),"fixture session was not restored");
                     w.activate_window();
-                    s.show_snapshot(i,0)?;
+                    s.go(crate::Page::Timeline,w,cx)?;
+                    s.start_snapshot_history()?;
                     cx.notify();
                     Ok(())
                 }))??;
+                wait_state(cx,handle,&studio,"snapshot history visible",|s|s.snapshot.is_none()&&s.snapshot_history.as_ref().is_some_and(|h|h.rows.len()==2)).await?;
+                native_click("history-ref-0")?;
+                wait_state(cx,handle,&studio,"missing snapshot error",|s|s.snapshot.as_ref().is_some_and(|r|r.id==missing_id&&!r.loading&&r.load_error.is_some())).await?;
+                native_click("history-back")?;
+                wait_state(cx,handle,&studio,"return to snapshot history",|s|s.snapshot.is_none()).await?;
+                native_click("history-ref-1")?;
                 wait_state(cx,handle,&studio,"initial restored review",|s|state(s,Current::Restored)).await?;
                 native_click("reapply:modified.txt")?;
                 wait_state(cx,handle,&studio,"reapply confirmation",|s|confirmation(s,RevisionDirection::Reapply)).await?;
@@ -351,7 +363,7 @@ fn native_studio_review_reapply_probe() {
                 wait_state(cx,handle,&studio,"conflict result",|s|state(s,Current::Conflict)).await?;
                 ensure!(fs::read_to_string(&file)?=="later manual edit\n"&&count_backups(&backup_dir)?==3,"external change was overwritten or unexpected backup written");
                 handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|->Result<()>{
-                    ensure!(s.agents.is_empty()&&s.store.sessions[i].messages.len()==1,"AI was invoked or history changed");
+                    ensure!(s.agents.is_empty()&&s.store.sessions[i].messages.len()==2,"AI was invoked or history changed");
                     ensure!(s.confirm_revision(vec![PathBuf::from("modified.txt")], RevisionDirection::Reapply,Uuid::new_v4()).is_err(),"stale request accepted");
                     cx.notify();
                     Ok(())
@@ -359,7 +371,7 @@ fn native_studio_review_reapply_probe() {
                 Ok::<(),anyhow::Error>(())
             }.await;
             match result {
-                Ok(()) => {finished.store(true,Ordering::Release);println!("Native revision GUI actual mouse: cancel, explicit reapply+backup, restore baseline, reopen, reject later external edit, no history or Agent change");}
+                Ok(()) => {finished.store(true,Ordering::Release);println!("Native revision GUI actual mouse: project history, missing reference error, return and valid review, cancel, explicit reapply+backup, restore baseline, reopen, reject later external edit, no history or Agent change");}
                 Err(e)=>eprintln!("{e:#}"),
             }
             let _=cx.update(|cx|cx.quit());
