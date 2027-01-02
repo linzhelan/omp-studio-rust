@@ -189,6 +189,27 @@ function Scroll-Nav([IntPtr]$Handle,[int]$AppId,[string]$Title){
     Start-Sleep -Milliseconds 300
     [void][StrictEntryNative]::SetCursorPos($r.Left+20,$r.Top+85)
 }
+function Fit-OwnedDialog([IntPtr]$Handle,[int]$AppId,[string]$Title){
+    # The independent native window may initially be centered using the full
+    # monitor, rather than its working area. Keep the actual owned window
+    # wholly inside the working area (including invisible resize borders).
+    Assert-Owned $Handle $AppId $Title -Foreground
+    $work=[Windows.Forms.Screen]::FromHandle($Handle).WorkingArea
+    $raw=Bounds $Handle
+    $w=[Math]::Min(($raw.Right-$raw.Left),($work.Width-12))
+    $h=[Math]::Min(($raw.Bottom-$raw.Top),($work.Height-12))
+    if($w -lt 480 -or $h -lt 400){throw 'Hosted desktop too small for strict entry dialog'}
+    $x=$work.X+[int](($work.Width-$w)/2)
+    $y=$work.Y+[int](($work.Height-$h)/2)
+    Write-Host "STRICT_ENTRY: owned dialog initial bounds=$($raw.Left),$($raw.Top),$($raw.Right),$($raw.Bottom); work=$($work.X),$($work.Y),$($work.Width),$($work.Height)"
+    if(-not [StrictEntryNative]::SetWindowPos($Handle,[IntPtr]::Zero,$x,$y,$w,$h,0x4014)){throw 'Native owned dialog reposition failed'}
+    Start-Sleep -Milliseconds 750
+    Focus-Owned $Handle $AppId $Title
+    $raw=Bounds $Handle
+    $work=[Windows.Forms.Screen]::FromHandle($Handle).WorkingArea
+    if($raw.Left -lt $work.Left -or $raw.Top -lt $work.Top -or $raw.Right -gt $work.Right -or $raw.Bottom -gt $work.Bottom){throw "Owned dialog cannot fit hosted working area: $($raw.Left),$($raw.Top),$($raw.Right),$($raw.Bottom)"}
+    Write-Host "STRICT_ENTRY: owned dialog fitted bounds=$($raw.Left),$($raw.Top),$($raw.Right),$($raw.Bottom)"
+}
 function Capture-Owned([IntPtr]$Handle,[int]$AppId,[string]$Title,[string]$Name){
     Assert-Owned $Handle $AppId $Title -Foreground
     $dest=Join-Path $output ($Name+'.png');$rawFile=Join-Path $temp ($Name+'-raw.png');if(Test-Path -LiteralPath $dest){throw 'Screenshot already exists'}
@@ -196,7 +217,7 @@ function Capture-Owned([IntPtr]$Handle,[int]$AppId,[string]$Title,[string]$Name)
     $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=(Get-Command pwsh.exe).Source;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
     foreach($a in @('-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'windows-ui-capture.ps1'),'-HandleValue',$Handle.ToInt64().ToString(),'-Destination',$rawFile)){$info.ArgumentList.Add($a)}
     $p=[Diagnostics.Process]::Start($info)
-    try{if(-not $p.WaitForExit(12000)){$p.Kill($true);throw 'Screenshot timed out'};if($p.ExitCode -ne 0 -or -not(Test-Path -LiteralPath $rawFile)){throw "Screenshot unavailable: $($p.ExitCode)"}}finally{$p.Dispose()}
+    try{if(-not $p.WaitForExit(12000)){$p.Kill($true);throw 'Screenshot timed out'};if($p.ExitCode -ne 0 -or -not(Test-Path -LiteralPath $rawFile)){throw "Screenshot $Name unavailable: $($p.ExitCode); raw bounds=$($raw.Left),$($raw.Top),$($raw.Right),$($raw.Bottom)"}}finally{$p.Dispose()}
     Assert-Owned $Handle $AppId $Title -Foreground
     $after=Bounds $Handle
     if($after.Left -ne $raw.Left -or $after.Top -ne $raw.Top -or $after.Right -ne $raw.Right -or $after.Bottom -ne $raw.Bottom){throw 'Window bounds changed during capture'}
@@ -404,6 +425,7 @@ try{
     if(-not $DiscoveryOnly){
         Click-Image $main $process.Id $mainTitle $found
         $dialog=Wait-Window $process $dialogTitle 18;Focus-Owned $dialog $process.Id $dialogTitle;Start-Sleep -Milliseconds 500
+        Fit-OwnedDialog $dialog $process.Id $dialogTitle
         [void](Capture-Owned $dialog $process.Id $dialogTitle 'strict-entry-dialog')
         $entryObserved=$true
         # Only Stage::Initial; no click after entering.
