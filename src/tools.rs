@@ -2374,41 +2374,70 @@ impl Studio {
         }
         Ok(())
     }
-    fn terminal_quote_destination(&self, expected_terminal: uuid::Uuid) -> Result<terminal_quote::Destination> {
+    fn terminal_quote_destination(
+        &self,
+        expected_terminal: uuid::Uuid,
+    ) -> Result<terminal_quote::Destination> {
         ensure!(self.save_enabled, "当前历史记录只读，不能添加对话草稿");
         let term = self.terminals.get(self.term).context("当前终端已关闭")?;
-        ensure!(term.id == expected_terminal && term.project == self.project,
-            "终端或项目已切换，请重新选择");
-        ensure!(!term.is_omp_session(), "OMP 专用终端可能包含登录凭据，不支持引用");
-        let i = self.session.context("先打开当前项目中的会话，再选择终端输出")?;
+        ensure!(
+            term.id == expected_terminal && term.project == self.project,
+            "终端或项目已切换，请重新选择"
+        );
+        ensure!(
+            !term.is_omp_session(),
+            "OMP 专用终端可能包含登录凭据，不支持引用"
+        );
+        let i = self
+            .session
+            .context("先打开当前项目中的会话，再选择终端输出")?;
         let session = self.store.sessions.get(i).context("当前会话已关闭")?;
-        ensure!(session.project == self.project && !session.deleted && !session.archived,
-            "先打开当前项目中的可编辑会话");
+        ensure!(
+            session.project == self.project && !session.deleted && !session.archived,
+            "先打开当前项目中的可编辑会话"
+        );
         Ok(terminal_quote::Destination {
-            project: self.project.clone(), terminal: term.id, session_index: i,
+            project: self.project.clone(),
+            terminal: term.id,
+            session_index: i,
             session_id: session.id.clone(),
         })
     }
     pub(super) fn discard_stale_terminal_quote(&mut self) {
         let stale = self.terminal_quote.as_ref().is_some_and(|offer| {
-            self.page != Shell || self.terminal_quote_destination(offer.destination.terminal)
-                .map_or(true, |current| current != offer.destination)
+            self.page != Shell
+                || self
+                    .terminal_quote_destination(offer.destination.terminal)
+                    .map_or(true, |current| current != offer.destination)
         });
         if stale {
             self.terminal_quote = None;
         }
     }
-    fn preview_terminal_quote(&mut self, expected_terminal: uuid::Uuid, w: &mut Window, cx: &mut C) -> Result<()> {
-        ensure!(self.page == Shell || (self.page == Chat && self.split),
-            "终端视图已改变，请重新选择");
+    fn preview_terminal_quote(
+        &mut self,
+        expected_terminal: uuid::Uuid,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        ensure!(
+            self.page == Shell || (self.page == Chat && self.split),
+            "终端视图已改变，请重新选择"
+        );
         ensure!(self.terminal_quote.is_none(), "请先确认或取消当前预览");
-        ensure!(self.project.is_dir() && self.project.canonicalize()? == self.project,
-            "项目目录已改变，请重新打开");
-        ensure!(!composer_is_composing(&self.fields["prompt"], w, cx), "请先完成对话输入法组合");
+        ensure!(
+            self.project.is_dir() && self.project.canonicalize()? == self.project,
+            "项目目录已改变，请重新打开"
+        );
+        ensure!(
+            !composer_is_composing(&self.fields["prompt"], w, cx),
+            "请先完成对话输入法组合"
+        );
         let destination = self.terminal_quote_destination(expected_terminal)?;
         // Only collect explicitly selected screen coordinates. Never fall
         // back to the full screen or scrollback, even if selection expired.
-        let selected = self.terminals[self.term].selected_text()
+        let selected = self.terminals[self.term]
+            .selected_text()
             .context("请拖选要引用的终端输出，选区失效时请重新选择")?;
         let offer = terminal_quote::Offer::new(destination, selected, self.page == Chat)?;
         self.terminal_quote = Some(offer);
@@ -2419,11 +2448,18 @@ impl Studio {
         Ok(())
     }
     fn cancel_terminal_quote(&mut self, id: uuid::Uuid, w: &mut Window, cx: &mut C) -> Result<()> {
-        ensure!(self.terminal_quote.as_ref().is_some_and(|offer| offer.id == id),
-            "预览已关闭或改变");
+        ensure!(
+            self.terminal_quote
+                .as_ref()
+                .is_some_and(|offer| offer.id == id),
+            "预览已关闭或改变"
+        );
         let offer = self.terminal_quote.take().context("预览已关闭")?;
-        if offer.from_split && self.terminal_quote_destination(offer.destination.terminal)
-            .is_ok_and(|current| current == offer.destination) {
+        if offer.from_split
+            && self
+                .terminal_quote_destination(offer.destination.terminal)
+                .is_ok_and(|current| current == offer.destination)
+        {
             self.go(Chat, w, cx)?;
         }
         w.focus(&self.focus);
@@ -2434,16 +2470,23 @@ impl Studio {
         let offer = self.terminal_quote.as_ref().context("预览已关闭")?;
         ensure!(offer.id == id, "预览已改变，请重新选择");
         let current = self.terminal_quote_destination(offer.destination.terminal)?;
-        ensure!(self.project.is_dir() && self.project.canonicalize()? == self.project,
-            "项目目录已改变，请重新打开");
-        ensure!(!composer_is_composing(&self.fields["prompt"], w, cx), "请先完成对话输入法组合");
+        ensure!(
+            self.project.is_dir() && self.project.canonicalize()? == self.project,
+            "项目目录已改变，请重新打开"
+        );
+        ensure!(
+            !composer_is_composing(&self.fields["prompt"], w, cx),
+            "请先完成对话输入法组合"
+        );
         // Read the latest live composer after rechecking the scope, not
         // a stale draft captured when the preview opened.
         let next = offer.append(&current, &self.val("prompt", cx))?;
         self.terminal_quote = None;
         self.go(Chat, w, cx)?;
-        ensure!(self.page == Chat && self.terminal_quote_destination(current.terminal)? == current,
-            "会话已改变，未修改草稿");
+        ensure!(
+            self.page == Chat && self.terminal_quote_destination(current.terminal)? == current,
+            "会话已改变，未修改草稿"
+        );
         self.show_picker = false;
         self.reset_chat_panel(w, cx);
         self.set("prompt", next, w, cx);
@@ -2454,7 +2497,10 @@ impl Studio {
     }
     fn terminal_quote_view(&self, offer: &terminal_quote::Offer, cx: &C) -> Div {
         let id = offer.id;
-        let can_show = self.store.sessions.get(offer.destination.session_index)
+        let can_show = self
+            .store
+            .sessions
+            .get(offer.destination.session_index)
             .filter(|s| s.id == offer.destination.session_id);
         col()
             .flex_1().min_h_0().gap_3()
@@ -2475,12 +2521,19 @@ impl Studio {
                 .child(primary_btn(cx, "确认追加到草稿（不发送）", I::Check, move |s,w,cx| s.confirm_terminal_quote(id,w,cx))))
     }
     pub fn terminal_view(&self, cx: &C) -> Div {
-        if let Some(offer) = self.terminal_quote.as_ref().filter(|offer| self.page == Shell
-            && self.terminal_quote_destination(offer.destination.terminal).is_ok_and(|current| current == offer.destination))
-        {
+        if let Some(offer) = self.terminal_quote.as_ref().filter(|offer| {
+            self.page == Shell
+                && self
+                    .terminal_quote_destination(offer.destination.terminal)
+                    .is_ok_and(|current| current == offer.destination)
+        }) {
             return self.terminal_quote_view(offer, cx);
         }
-        let Some(term) = self.terminals.get(self.term).filter(|term| term.project == self.project) else {
+        let Some(term) = self
+            .terminals
+            .get(self.term)
+            .filter(|term| term.project == self.project)
+        else {
             return col().child(hint("终端已关闭，请新建终端"));
         };
         let (rows, cols) = term.size();
@@ -2521,12 +2574,18 @@ impl Studio {
                 })
                 .child(hint("最新")),
             )
-            .when(!term.is_omp_session(), |d| d.child(
-                click(cx, "quote-terminal-selection", move |s, w, cx| s.preview_terminal_quote(id, w, cx))
+            .when(!term.is_omp_session(), |d| {
+                d.child(
+                    click(cx, "quote-terminal-selection", move |s, w, cx| {
+                        s.preview_terminal_quote(id, w, cx)
+                    })
                     .text_color(rgb(if term.has_selection() { BLUE } else { DIM }))
-                    .text_size(px(12.)).flex_shrink_0().p_1()
-                    .child("引用选中输出 · 先预览")
-            ))
+                    .text_size(px(12.))
+                    .flex_shrink_0()
+                    .p_1()
+                    .child("引用选中输出 · 先预览"),
+                )
+            })
             .child(
                 click(cx, "copy-terminal", |s, _, cx| {
                     let t = &s.terminals[s.term];
@@ -2607,10 +2666,12 @@ impl Studio {
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     w.focus(&s.focus);
                     let project = &s.project;
-                    if let (Some(rect), Some(t)) =
-                        (down_bounds.borrow().as_ref(), s.terminals.get_mut(s.term)
-                            .filter(|t| t.id == id && &t.project == project))
-                    {
+                    if let (Some(rect), Some(t)) = (
+                        down_bounds.borrow().as_ref(),
+                        s.terminals
+                            .get_mut(s.term)
+                            .filter(|t| t.id == id && &t.project == project),
+                    ) {
                         let (row, col) = terminal_cell(rect, e.position, t.size());
                         t.select_start(row, col, e.click_count > 1);
                     }
@@ -2620,10 +2681,12 @@ impl Studio {
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if e.dragging() {
                     let project = &s.project;
-                    if let (Some(rect), Some(t)) =
-                        (move_bounds.borrow().as_ref(), s.terminals.get_mut(s.term)
-                            .filter(|t| t.id == id && &t.project == project))
-                    {
+                    if let (Some(rect), Some(t)) = (
+                        move_bounds.borrow().as_ref(),
+                        s.terminals
+                            .get_mut(s.term)
+                            .filter(|t| t.id == id && &t.project == project),
+                    ) {
                         let (row, col) = terminal_cell(rect, e.position, t.size());
                         t.select_end(row, col);
                         cx.notify();
@@ -2632,7 +2695,11 @@ impl Studio {
             }))
             .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
                 let project = &s.project;
-                if let Some(t) = s.terminals.get_mut(s.term).filter(|t| t.id == id && &t.project == project) {
+                if let Some(t) = s
+                    .terminals
+                    .get_mut(s.term)
+                    .filter(|t| t.id == id && &t.project == project)
+                {
                     let delta = f32::from(e.delta.pixel_delta(px(TERM_LINE_HEIGHT)).y);
                     if delta != 0.0 {
                         let steps =
@@ -2644,7 +2711,10 @@ impl Studio {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
-                if s.terminals.get(s.term).is_some_and(|t| t.id == id && t.project == s.project) {
+                if s.terminals
+                    .get(s.term)
+                    .is_some_and(|t| t.id == id && t.project == s.project)
+                {
                     let result = s.key(&e.keystroke, cx);
                     s.report(result);
                 }
@@ -2693,7 +2763,9 @@ impl Studio {
         {
             tabs = tabs.child(
                 click(cx, format!("term-tab{i}"), move |s, w, _| {
-                    if s.term != i { s.terminal_quote = None; }
+                    if s.term != i {
+                        s.terminal_quote = None;
+                    }
                     s.term = i;
                     w.focus(&s.focus);
                     Ok(())

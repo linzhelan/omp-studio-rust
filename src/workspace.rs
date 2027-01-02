@@ -1477,12 +1477,17 @@ mod tests {
             cmd.env_clear();
             cmd.env("PATH", "/usr/bin:/bin");
             cmd.cwd(project);
-            cmd.args(["-c", "printf 'UNSELECTED_BEFORE\nSELECTED_FIXTURE @./example.txt\nUNSELECTED_AFTER\n'"]);
+            cmd.args([
+                "-c",
+                "printf 'UNSELECTED_BEFORE\nSELECTED_FIXTURE @./example.txt\nUNSELECTED_AFTER\n'",
+            ]);
             let mut t = Terminal::spawn(project, "", Launch::Shell(String::new()), cmd).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
                 t.poll();
-                if t.closed && t.contents().contains("UNSELECTED_AFTER") { break; }
+                if t.closed && t.contents().contains("UNSELECTED_AFTER") {
+                    break;
+                }
                 thread::sleep(std::time::Duration::from_millis(20));
             }
             assert!(t.closed && t.contents().contains("SELECTED_FIXTURE"));
@@ -1494,29 +1499,48 @@ mod tests {
         assert!(first.selected_text().is_none());
         assert!(second.selected_text().is_none());
         let line = "SELECTED_FIXTURE @./example.txt";
-        let row = first.parser.screen().rows(0, first.size().1)
-            .position(|text| text.trim() == line).unwrap() as u16;
+        let row = first
+            .parser
+            .screen()
+            .rows(0, first.size().1)
+            .position(|text| text.trim() == line)
+            .unwrap() as u16;
         first.select_start(row, 0, false);
         first.select_end(row, line.len() as u16 - 1);
         assert!(first.has_selection());
         assert_eq!(first.selected_text().as_deref(), Some(line));
         let destination = Destination {
-            project: root.path().to_owned(), terminal: first.id,
-            session_index: 1, session_id: "synthetic-session".to_owned()
+            project: root.path().to_owned(),
+            terminal: first.id,
+            session_index: 1,
+            session_id: "synthetic-session".to_owned(),
         };
         let offer = Offer::new(destination.clone(), first.selected_text().unwrap(), false).unwrap();
         let next = offer.append(&destination, "latest user draft").unwrap();
         assert!(next.starts_with("latest user draft\n\n"));
         assert!(next.contains("SELECTED_FIXTURE \\u{0040}./example.txt"));
         assert!(!next.contains("UNSELECTED_BEFORE") && !next.contains("UNSELECTED_AFTER"));
-        let other_destination = Destination { terminal: second.id, ..destination.clone() };
-        assert!(offer.append(&other_destination, "latest user draft").is_err());
-        let other_project = Destination { project: second.project.clone(), ..destination.clone() };
+        let other_destination = Destination {
+            terminal: second.id,
+            ..destination.clone()
+        };
+        assert!(
+            offer
+                .append(&other_destination, "latest user draft")
+                .is_err()
+        );
+        let other_project = Destination {
+            project: second.project.clone(),
+            ..destination.clone()
+        };
         assert!(offer.append(&other_project, "latest user draft").is_err());
         first.scroll(1);
         assert!(!first.has_selection());
         assert!(first.selected_text().is_none());
-        assert_eq!(offer.append(&destination, "latest user draft").unwrap(), next);
+        assert_eq!(
+            offer.append(&destination, "latest user draft").unwrap(),
+            next
+        );
     }
     #[cfg(unix)]
     #[test]
