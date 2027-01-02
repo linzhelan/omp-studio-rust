@@ -81,6 +81,9 @@ jobs:
             --upstream-source "$GITHUB_WORKSPACE/upstream-source" \
             --bun-license "$input/bun-LICENSE.md" --output "$out"
           cat "$out/audit/candidate-tar-fingerprint.json" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified candidate audit file SHA256 (no binaries):"
+          (cd "$out/audit" && sha256sum -- *)
+          cat "$out/audit/promotion-evidence.json"
       - name: Delete all binary-containing inputs and outputs before audit retention
         if: always()
         shell: bash
