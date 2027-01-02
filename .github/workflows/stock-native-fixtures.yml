@@ -1,0 +1,92 @@
+name: Stock official OMP regression fixtures (Linux)
+on:
+  push:
+    branches: [phase13-stock-native-fixtures]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stock-native-fixtures-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  stock-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            iproute2 util-linux
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Compile actual Studio test executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --check
+          cargo +stable test --locked --no-run --message-format=json > "$RUNNER_TEMP/stock-test-artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/stock-test-artifacts.jsonl" "$GITHUB_ENV" <<'PY'
+          import json, sys
+          from pathlib import Path
+          paths = set()
+          for line in Path(sys.argv[1]).read_text().splitlines():
+              row = json.loads(line)
+              if (row.get("reason") == "compiler-artifact" and row.get("profile", {}).get("test")
+                  and row.get("target", {}).get("name") in {"omp-studio", "omp_studio"}
+                  and "bin" in row.get("target", {}).get("kind", []) and row.get("executable")):
+                  paths.add(str(Path(row["executable"]).resolve(strict=True)))
+          assert len(paths) == 1, f"expected exact Studio test executable, got {paths}"
+          with open(sys.argv[2], "a") as out:
+              out.write("STUDIO_STOCK_TEST_BINARY=" + paths.pop() + "\n")
+          PY
+      - name: Download and verify official v19.9.2 Linux x64
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/stock-runtime-XXXXXXXX")"
+          curl --disable --fail --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 \
+            -o "$root/omp" 'https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-linux-x64'
+          test "$(stat -c %s "$root/omp")" = 394013200
+          printf '%s  %s\n' '736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f' "$root/omp" | sha256sum -c -
+          chmod 0700 "$root/omp"
+          echo "STUDIO_STOCK_RUNTIME=$root/omp" >> "$GITHUB_ENV"
+      - name: Run 14 actual native fixtures in loopback-only namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Unprivileged fixture children receive no ambient environment. The
+          # network namespace exposes only loopback; PID namespace kills any
+          # leftover children when its init exits. Never fall back to host net.
+          sudo /usr/bin/unshare --net --pid --fork --mount-proc --kill-child=SIGKILL -- /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 STUDIO_DISPOSABLE_HOSTED_PROBE=1 \
+              /usr/bin/python3 "$3/scripts/stock-runtime-fixtures.py" \
+                --runtime "$4" --studio-test-binary "$5"
+          ' _ "$(id -u)" "$(id -g)" "$PWD" "$STUDIO_STOCK_RUNTIME" "$STUDIO_STOCK_TEST_BINARY" \
+            | tee stock-native-fixtures.log
+          grep -Fx 'STOCK OMP 19.9.2: 14/14 exact fixtures verified' stock-native-fixtures.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock-native-fixture-proof
+          path: stock-native-fixtures.log
+          if-no-files-found: ignore
+          retention-days: 7
