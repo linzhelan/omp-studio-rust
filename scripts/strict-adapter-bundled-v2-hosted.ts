@@ -21,13 +21,13 @@ check(within(temp,exe)&&within(temp,evidencePath)&&within(workspace,test)&&withi
 // These values are a provenance-pinned, verified experimental artifact test
 // input, not a production pin or signature decision. No moving/latest tag.
 const expected=JSON.parse(fs.readFileSync(pinPath,"utf8"));
-check(Object.keys(expected).length===15&&/^[a-f0-9]{40}$/.test(expected.sourceTree)&&expected.capabilityVersion===2&&expected.patchMarkers===20&&expected.upstream==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&
+check(Object.keys(expected).length===15&&/^[a-f0-9]{40}$/.test(expected.sourceTree)&&expected.capabilityVersion===2&&expected.patchMarkers===23&&expected.upstream==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&
   /^[a-f0-9]{64}$/.test(expected.sha)&&/^[a-f0-9]{64}$/.test(expected.patch)&&
   /^[a-f0-9]{40}$/.test(expected.commit)&&/^[0-9]+$/.test(expected.workflow)&&
   /^[0-9]+$/.test(expected.positiveJob)&&/^[0-9]+$/.test(expected.linuxPositiveJob)&&
   /^[0-9]+$/.test(expected.artifactId)&&/^sha256:[a-f0-9]{64}$/.test(expected.artifactDigest)&&
   /^experimental-strict-[a-z0-9-]+-omp-windows-x64-no-release$/.test(expected.artifactName)&&
-  expected.branch==="phase13-strict-route-hardening"&&
+  expected.branch==="phase14-strict-literal-rpc-v2"&&
   Number.isSafeInteger(expected.size)&&expected.size>1024*1024,
   "Expected committed positively verified experimental artifact pin");
 const evidence=JSON.parse(fs.readFileSync(evidencePath,"utf8"));
