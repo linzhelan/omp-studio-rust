@@ -52,6 +52,8 @@ jobs:
         run: cargo +stable check --all-targets --locked
       - name: Protected both-mode chooser and cross-mode refusal
         run: cargo +stable test --locked strict_profile_chooser
+      - name: Public v3 pin remains disabled before filesystem access
+        run: cargo +stable test --locked public_v3_asset_pin_is_distinct_but_app_gates_remain_disabled
       - name: Strict download mode contract
         run: cargo +stable test --locked strict_download
       - name: Strict edit exact protocol mode gates

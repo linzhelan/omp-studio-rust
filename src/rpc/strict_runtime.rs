@@ -194,25 +194,27 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 });
-// Exact unsigned ephemeral marker27 artifact, never a production/release pin.
-#[cfg(all(test, windows))]
-const V3_WINDOWS_FIXTURE_PIN: ReleasePin = ReleasePin {
+// Exact marker27 nonlatest experimental release, asset identity only.
+// Its app install and run gates below remain deliberately false.
+const V3_WINDOWS_PIN: ReleasePin = ReleasePin {
     mode: RuntimeMode::ExactEditV3,
-    release: "fixture-only-phase17-exact-once",
+    release: "experimental-omp-v19.9.2-strict-phase17",
     source_commit: "36ccb299434ee461fa3a13d80471ec1be97802bd",
-    file_name: "omp-fixture-v3-windows-x64.exe",
+    file_name: "omp-dedicated-v3-windows-x64.exe",
     asset_name: "omp-windows-x64.exe",
-    release_url: "",
+    release_url: "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase17",
     size: 394761216,
     sha256: [
         0x04, 0x3b, 0x83, 0xe2, 0x56, 0x39, 0x72, 0xde, 0xb9, 0x10, 0x6b, 0x0a, 0xb3, 0x64, 0xf3,
         0xc0, 0xf2, 0x39, 0xde, 0x25, 0x89, 0x90, 0x1e, 0x51, 0xef, 0x8b, 0x7d, 0xcf, 0xef, 0x72,
         0x20, 0xae,
     ],
-    published_provenance_reviewed: false,
-    vault_lifecycle_reviewed: false,
+    published_provenance_reviewed: true,
+    vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 };
+#[cfg(all(test, windows))]
+const V3_WINDOWS_FIXTURE_PIN: ReleasePin = V3_WINDOWS_PIN;
 // Exact Phase14 Windows x64 release plus integrated native GUI review:
 // source 5c2b8ed935bc564287666bbb5542d62778d5fc06, actual hosted
 // run 53239803159. This is a compile-time release decision, not a user,
@@ -226,8 +228,8 @@ const GUI_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(te
 // Distinct compile-time install and launch decisions. Neither is enabled.
 const V3_INSTALL_ENABLE: bool = false;
 const V3_GUI_ENABLE: bool = reviewed_gui_build(false, REVIEWED_GUI_PLATFORM, cfg!(test));
-// Replaced only after separately verified nonlatest promotion; still gated.
-const REVIEWED_WINDOWS_X64_V3: Option<ReleasePin> = None;
+// Reviewed asset identity does not enable application entry.
+const REVIEWED_WINDOWS_X64_V3: Option<ReleasePin> = Some(V3_WINDOWS_PIN);
 fn reviewed_pin() -> Result<ReleasePin> {
     reviewed_pin_for(RuntimeMode::ReadWrite)
 }

@@ -1579,3 +1579,30 @@ fn windows_immutable_lease_measured_vs_repeated_hash() {
     );
     assert!(lease < repeated, "no measured speedup");
 }
+
+#[test]
+fn public_v3_asset_pin_is_distinct_but_app_gates_remain_disabled() {
+    let v2 = APPROVED_WINDOWS_X64.unwrap();
+    let v3 = REVIEWED_WINDOWS_X64_V3.unwrap();
+    assert_eq!(v3.mode, RuntimeMode::ExactEditV3);
+    assert_eq!(v3.scope_root(), ROOT_NAME_V3);
+    assert_eq!(v3.manifest_schema(), 4);
+    assert_eq!(v2.scope_root(), ROOT_NAME_V2);
+    assert_eq!(v2.manifest_schema(), 3);
+    assert_eq!(v3.protocol, v2.protocol);
+    assert_ne!(v2.sha256, v3.sha256);
+    assert_ne!(v2.file_name, v3.file_name);
+    assert!(reviewed_runtime_release_for(RuntimeMode::ExactEditV3).is_none());
+    assert!(!production_available_for(RuntimeMode::ExactEditV3));
+    let temp = tempfile::tempdir().unwrap();
+    let absent = temp.path().join("must-not-be-created");
+    assert!(matches!(
+        Manager::install_verified_for(&absent, &absent, RuntimeMode::ExactEditV3),
+        Err(Failure::Disabled)
+    ));
+    assert!(matches!(
+        Manager::production_for(&absent, RuntimeMode::ExactEditV3),
+        Err(Failure::Disabled)
+    ));
+    assert!(!absent.exists());
+}
