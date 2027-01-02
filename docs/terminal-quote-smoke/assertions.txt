@@ -1,0 +1,1 @@
+10 actual persisted-state checkpoints: 9 initial unchanged, one exact quoted A; zero messages; B/C exact unchanged; no neighboring output, literal ASCII @ and U+202E escaped, one quote only. PASS
