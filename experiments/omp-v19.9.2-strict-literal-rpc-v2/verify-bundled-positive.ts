@@ -20,7 +20,7 @@ check(!path.relative(temp,exe).startsWith(".."),"Only runner-local artifact perm
 const h=createHash("sha256");
 for await(const chunk of Bun.file(exe).stream())h.update(chunk);
 check(h.digest("hex")===evidence.exeSha256&&fs.statSync(exe).size===evidence.exeBytes,"Artifact fingerprint mismatch");
-check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="d1857cbb5c694c348cac85eb017c4f89f446324512c686bcb2390a3f4a1c79d2"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===23,"Unexpected pinned artifact build evidence");
+check(evidence.upstreamSha==="7b1cdd452dae9650787ed1a42058ea1ee646d643"&&evidence.patchSha256==="a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918"&&evidence.bunVersion==="1.5.0"&&evidence.patchMarkers===24,"Unexpected pinned artifact build evidence");
 const stock={service:"sh.omp.agent",name:"credential-key"};
 const root=fs.mkdtempSync(path.join(temp,"omp-bundled-positive-"));
 const id=randomBytes(32).toString("hex"),id2=randomBytes(32).toString("hex"),idBad=randomBytes(32).toString("hex");
@@ -64,14 +64,15 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	try{body=await req.json() as Record<string,any>;}catch{reqs.push("malformed-chat-post");return new Response(null,{status:400});}
 	const msgs=body.messages??[],last=msgs.at(-1),bodyText=JSON.stringify(body);
 	const tools=(body.tools??[]).map((t:any)=>t.function?.name).sort().join(",");
-	if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||!secretFree(bodyText)||!body.stream||
+	if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||!secretFree(bodyText)||bodyText.includes("NATIVE_STRICT_MENTION_IGNORED_SENTINEL")||!body.stream||
 		(tools!==""&&tools!=="read,write")){
 		reqs.push("rejected");return Response.json({error:{message:"Synthetic bundled fixture rejected request"}},{status:400});
 	}
 	let reply="Bundled strict reply.",tool:string|undefined,args:any;
 	if(last?.role==="tool"){
 		reqs.push("result");
-		if(JSON.stringify(last.content).includes("Bundled fixture source."))reply="Bundled approved read.";
+		if(JSON.stringify(last.content).includes("\uFEFFphase15 source\\r\\n"))reply="Bundled raw BOM CRLF read verified.";
+		else if(JSON.stringify(last.content).includes("Bundled fixture source."))reply="Bundled approved read.";
 		else if(JSON.stringify(last.content).includes("Wrote"))reply="Bundled approved write.";
 	}else{
 		const prompt=JSON.stringify(last?.content??"");
@@ -82,6 +83,11 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 		if(prompt.includes("BUNDLED_ECHO_SSE")){negativeRequests.push("echo-sse");const base={id:"chatcmpl-echo",object:"chat.completion.chunk",created:0,model:"test",choices:[{index:0,delta:{role:"assistant",content:fake},finish_reason:null}]};return new Response("data: "+JSON.stringify(base)+"\n\ndata: [DONE]\n\n",{headers:{"content-type":"text/event-stream"}});}
 		if(prompt.includes("BUNDLED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"source.txt"};}
 		if(prompt.includes("BUNDLED_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"written.txt",content:"Bundled approved content.\n"};}
+		if(prompt.includes("BUNDLED_POLICY_IGNORED_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"ignored-mention.txt"};}
+		if(prompt.includes("BUNDLED_POLICY_IGNORED_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"ignored-mention.txt",content:"Denied ignored write."};}
+		if(prompt.includes("BUNDLED_POLICY_STALE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"source.txt",content:"Denied stale write."};}
+		if(prompt.includes("BUNDLED_POLICY_BOM_READ")){check(tools==="read,write","Unexpected tool route");tool="read";args={path:"bom.txt"};}
+		if(prompt.includes("BUNDLED_POLICY_BOM_WRITE")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"bom.txt",content:"\uFEFFphase15 updated\r\n"};}
 		if(prompt.includes("BUNDLED_LOSS")){check(tools==="read,write","Unexpected tool route");tool="write";args={path:"lost.txt",content:"Must never write after vault loss."};}
 		if(prompt.includes("BUNDLED_TEXT")){check(tools==="","Unexpected tools on readonly");check(prompt.includes("help://eval")&&prompt.includes("^model"),"Literal atom text changed");reply="Bundled strict readonly SSE.";}
 		reqs.push(tool??"text");
@@ -339,6 +345,20 @@ try{
 	await client.call("bash",{command:"echo denied > never-shell.txt"},false);
 	await client.prompt("BUNDLED_READ","read",{path:"source.txt"});check((await client.call("get_last_assistant_text")).text.includes("Bundled approved read."),"Approved read not observed");
 	await client.prompt("BUNDLED_WRITE","write",{path:"written.txt",content:"Bundled approved content.\n"});check(fs.readFileSync(path.join(project,"written.txt"),"utf8")==="Bundled approved content.\n","Approved write did not persist");
+	await client.prompt("BUNDLED_POLICY_IGNORED_READ");
+	await client.prompt("BUNDLED_POLICY_IGNORED_WRITE");
+	check(fs.readFileSync(path.join(project,"ignored-mention.txt"),"utf8")==="NATIVE_STRICT_MENTION_IGNORED_SENTINEL","Ignored file modified");
+	check(!client.frames.some(f=>f.type==="extension_ui_request"&&f.approval===true),"Ignored path unexpectedly offered approval");
+	await client.prompt("BUNDLED_POLICY_STALE","write",{path:"source.txt",content:"Denied stale write."},async()=>{
+		fs.writeFileSync(path.join(project,"source.txt"),"Concurrent external fixture edit.");
+	});
+	check(fs.readFileSync(path.join(project,"source.txt"),"utf8")==="Concurrent external fixture edit.","Stale approved write unexpectedly modified externally edited file");
+	fs.writeFileSync(path.join(project,"bom.txt"),"\uFEFFphase15 source\r\n");
+	await client.prompt("BUNDLED_POLICY_BOM_READ","read",{path:"bom.txt"});
+	check((await client.call("get_last_assistant_text")).text.includes("Bundled raw BOM CRLF read verified."),"Raw BOM/CRLF read not observed");
+	await client.prompt("BUNDLED_POLICY_BOM_WRITE","write",{path:"bom.txt",content:"\uFEFFphase15 updated\r\n"});
+	check(fs.readFileSync(path.join(project,"bom.txt")).equals(Buffer.from("\uFEFFphase15 updated\r\n")),"Exact approved BOM/CRLF bytes changed");
+	console.log("Phase15 native path proof: ignored paths denied before approval, stale dialog refuses externally edited file, raw BOM/CRLF read and exact approved write preserved.");
 	await client.stop();client=undefined;check(typeof s.sessionFile==="string"&&fs.readFileSync(s.sessionFile,"utf8").includes("Bundled approved write."),"Transcript not saved");
 	client=new Client("approved_file_read_write",session);const resumed=await client.connect();check(resumed.sessionFile===s.sessionFile&&JSON.stringify(await client.call("get_messages")).includes("BUNDLED_WRITE"),"Session history not restored");
 	let lossRequestCount=-1;
@@ -353,7 +373,7 @@ try{
 	const unavailable=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true,"",1));
 	check(unavailable.status==="unavailable_vault"&&unavailable.profileId===id,"Missing vault status not refused");
 	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
-	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
+	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","write","result","read","result","write","result","write","result","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
 	check(unexpectedProbes.length===0&&discoveryProbes.size===0,"Unexpected non-chat/discovery request: "+JSON.stringify(unexpectedProbes));
 	check(blockedProxyRequests===0,"Unexpected blocked proxy attempts (sanitized, never forwarded): "+JSON.stringify(proxyAttempts));
 	console.log("Native raw RPC embedded mentions refused in readonly + approved file mode; literal bare atom reached selected endpoint without expansion.");
