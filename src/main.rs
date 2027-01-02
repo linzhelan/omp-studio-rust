@@ -17,6 +17,7 @@ mod popout;
 mod rpc;
 mod settings;
 mod timeline;
+mod terminal_quote;
 mod tools;
 mod ui;
 mod update_watch;
@@ -160,6 +161,7 @@ struct Studio {
     git_ai: git_ai::Panel,
     terminals: Vec<Terminal>,
     term: usize,
+    terminal_quote: Option<terminal_quote::Offer>,
     focus: FocusHandle,
     workbench_focus: FocusHandle,
     attachments: HashMap<usize, Vec<chat::Attachment>>,
@@ -312,6 +314,7 @@ impl Studio {
             reference_search: chat::ReferenceSearch::default(),
             terminals: vec![],
             term: 0,
+            terminal_quote: None,
             focus: cx.focus_handle(),
             workbench_focus: cx.focus_handle(),
             split,
@@ -940,6 +943,7 @@ impl Studio {
         Ok(())
     }
     fn visit(&mut self, p: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
+        self.terminal_quote = None;
         self.check_doc(cx)?;
         ensure!(p.is_dir(), "找不到项目文件夹");
         let p = p.canonicalize()?;
@@ -1022,6 +1026,7 @@ impl Studio {
         .detach();
     }
     fn go(&mut self, p: Page, w: &mut Window, cx: &mut C) -> Result<()> {
+        self.terminal_quote = None;
         if matches!(p, Chat | Files | Git | Shell) && !self.project.is_dir() {
             self.page = Connect;
             self.info("先选择一个本地项目");
@@ -1082,6 +1087,7 @@ impl Studio {
         self.select(i, w, cx)
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
+        self.terminal_quote = None;
         let session = self.store.sessions.get(i).context("找不到会话")?;
         ensure!(
             !self.project_io_busy(&session.project),
