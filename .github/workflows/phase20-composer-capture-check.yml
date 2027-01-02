@@ -1,0 +1,54 @@
+name: Composer native Windows screenshot geometry check (no release)
+on:
+  push:
+    branches: [phase20-composer-capture-check]
+    paths: [".github/workflows/phase20-composer-capture-check.yml", "src/**", "Cargo.toml", "Cargo.lock"]
+permissions:
+  contents: read
+concurrency:
+  group: phase20-composer-capture-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase20-composer-capture-check'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Formatting
+        run: cargo +stable fmt --check
+      - name: Actual isolated Windows native Compact composer design handlers
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ("composer-design-native-"+[Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_COMPOSER_DESIGN_TEST_ROOT=$root
+          $env:OMP_STUDIO_HOME=Join-Path $root 'studio'
+          $env:PI_CODING_AGENT_DIR=Join-Path $root 'agent'
+          $env:OMP_CODING_AGENT_DIR=$env:PI_CODING_AGENT_DIR
+          $capture=Join-Path $env:RUNNER_TEMP 'composer-design-screenshots'
+          New-Item -ItemType Directory -Path $capture | Out-Null
+          $env:OMP_STUDIO_COMPOSER_CAPTURE_DIR=$capture
+          cargo +stable test --locked composer_design_native_tests::actual_native_compact_composer_design -- --ignored --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Real native composer screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: composer-native-windows-screenshots
+          path: ${{ runner.temp }}/composer-design-screenshots
+          if-no-files-found: warn
