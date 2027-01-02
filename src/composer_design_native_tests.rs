@@ -213,6 +213,105 @@ fn native_click(title: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+// The actual hosted desktop may have a different work area / DPI than
+// GPUI's logical centered bounds. Place only our synthetic owned window
+// within the native working area before measuring controls or capturing.
+#[cfg(windows)]
+fn fit_capture_window(title: &str) -> Result<()> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, name: *const u16) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    let name: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), name.as_ptr());
+        ensure!(!hwnd.is_null(), "synthetic layout HWND missing");
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        ensure!(pid == std::process::id(), "synthetic layout HWND not owned");
+        let mut rect = Rect::default();
+        ensure!(
+            GetWindowRect(hwnd, &mut rect) != 0,
+            "native window rect unavailable"
+        );
+        let monitor = MonitorFromWindow(hwnd, 2);
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            monitor: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+        };
+        ensure!(
+            !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0,
+            "native monitor work area unavailable"
+        );
+        let available_w = info.work.right - info.work.left;
+        let available_h = info.work.bottom - info.work.top;
+        let width = (rect.right - rect.left).min(available_w - 24);
+        let height = (rect.bottom - rect.top).min(available_h - 24);
+        ensure!(
+            width >= 480 && height >= 420,
+            "hosted native working area too small for capture"
+        );
+        let x = info.work.left + (available_w - width) / 2;
+        let y = info.work.top + (available_h - height) / 2;
+        ensure!(
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, width, height, 0x14) != 0,
+            "synthetic window placement failed"
+        );
+        ensure!(
+            GetWindowRect(hwnd, &mut rect) != 0
+                && rect.left >= info.work.left
+                && rect.top >= info.work.top
+                && rect.right <= info.work.right
+                && rect.bottom <= info.work.bottom,
+            "synthetic window still outside working area"
+        );
+        println!(
+            "COMPOSER_WINDOW_LAYOUT {title}: outer {}x{} within work {}x{}, DPI {}",
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            available_w,
+            available_h,
+            GetDpiForWindow(hwnd)
+        );
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn fit_capture_window(_: &str) -> Result<()> {
+    Ok(())
+}
 #[cfg(windows)]
 fn capture(title: &str, name: &str) -> Result<()> {
     use std::{ffi::c_void, os::windows::process::CommandExt, process::Command, time::Instant};
@@ -297,6 +396,8 @@ async fn verify_main(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     handle.update(cx, |_, w, _| w.activate_window())?;
+    settle().await;
+    fit_capture_window(MAIN_TITLE)?;
     settle().await;
     one_row("main")?;
     capture(MAIN_TITLE, "main-composer.png")?;
@@ -471,6 +572,8 @@ fn actual_native_compact_composer_design() {
                 settle().await;
                 let pop=handle.update(cx,|_,_,cx|studio.read(cx).popout_windows.get(&id).copied().context("independent window missing"))??;
                 pop.update(cx,|_,w,_|w.activate_window())?;
+                settle().await;
+                fit_capture_window(POP_TITLE)?;
                 settle().await;
                 one_row("pop")?;
                 capture(POP_TITLE,"popout-composer.png")?;
