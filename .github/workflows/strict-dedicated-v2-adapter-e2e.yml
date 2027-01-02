@@ -39,7 +39,7 @@ jobs:
           $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($p.workflow)" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or
               $run.head_sha -ne $p.commit -or $run.head_branch -ne $p.branch) { throw 'Experimental runtime proof run is not green or mismatched' }
-          foreach ($j in @(@{ id=$p.positiveJob; name='windows-native' }, @{ id=$p.linuxPositiveJob; name='linux-positive' })) {
+          foreach ($j in @(@{ id=$p.positiveJob; name='windows-positive' }, @{ id=$p.linuxPositiveJob; name='linux-positive' })) {
             $job=gh api "repos/$env:GITHUB_REPOSITORY/actions/jobs/$($j.id)" | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne "$($p.workflow)" -or
                 $job.name -ne $j.name -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') {
