@@ -1,0 +1,95 @@
+name: Runtime recovery smoke
+on:
+  push:
+    branches: [phase8-runtime-recovery]
+    paths-ignore: ["**.md", "docs/**"]
+permissions:
+  contents: read
+concurrency:
+  group: recovery-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Compile actual Studio test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable test --locked --no-run --message-format=json > recovery-build.json
+          test_binary="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          paths = {
+              row["executable"] for line in Path("recovery-build.json").read_text().splitlines()
+              for row in [json.loads(line)]
+              if row.get("reason") == "compiler-artifact"
+              and row.get("target", {}).get("name") == "omp-studio"
+              and row.get("profile", {}).get("test")
+              and row.get("executable")
+          }
+          assert len(paths) == 1, paths
+          print(next(iter(paths)))
+          PY
+          )"
+          echo "STUDIO_TEST_BINARY=$test_binary" >> "$GITHUB_ENV"
+      - name: Default regression suite and actual synthetic crash
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$STUDIO_TEST_BINARY" --nocapture | tee recovery-default.log
+          "$STUDIO_TEST_BINARY" --ignored --exact rpc::recovery::synthetic_crash_reconnect_never_replays_and_fences_missing_journal --nocapture | tee recovery-synthetic.log
+          grep -F '1 passed; 0 failed' recovery-synthetic.log
+      - name: Download and verify pinned official runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/omp-recovery-runtime"
+          curl --fail --silent --show-error --location --max-redirs 5 \
+            --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 600 --retry 2 \
+            --output "$runtime" https://github.com/can1357/oh-my-pi/releases/download/v19.9.2/omp-linux-x64
+          test "$(stat -c%s "$runtime")" = 394013200
+          echo "736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f  $runtime" | sha256sum --check
+          chmod 700 "$runtime"
+          echo "OMP_RECOVERY_RUNTIME=$runtime" >> "$GITHUB_ENV"
+      - name: Verified official OMP recovery against loopback fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/rpc-recovery-smoke.py "$OMP_RECOVERY_RUNTIME" \
+            --sha256 736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f \
+            --studio-test-binary "$STUDIO_TEST_BINARY" | tee recovery-official.log
+          grep -F 'exactly 2 explicit loopback model requests' recovery-official.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-test-logs
+          path: |
+            recovery-build.json
+            recovery-default.log
+            recovery-synthetic.log
+            recovery-official.log
+          retention-days: 7
