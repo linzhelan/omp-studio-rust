@@ -110,6 +110,7 @@ export function createFixture(vendor, key, secretFree, expectedOrigin) {
     if (!secretFree(raw)) return reject("body-secret");
     let body;
     try { body = JSON.parse(raw); } catch { return reject("malformed-json"); }
+    if (!secretFree(JSON.stringify(body ?? null))) return reject("decoded-body-secret");
     if (!body || typeof body !== "object" || body.model !== vendor.model || body.stream !== true || !Array.isArray(body.messages) || !body.messages.length) return reject("wrong-model-stream-or-messages");
     if (body.models !== undefined || body.fallbacks !== undefined || body.plugins !== undefined || body.provider?.allow_fallbacks === true) return reject("unapproved-fallback-or-server-plugin");
     const tools = toolNames(body);

@@ -38,6 +38,7 @@ check(digest.digest("hex") === evidence.exeSha256 && fs.statSync(exe).size === e
 const stock = { service: "sh.omp.agent", name: "credential-key" };
 const entry = id => ({ service: "sh.omp.studio.strict", name: "profile-v2:" + id });
 const root = fs.mkdtempSync(path.join(temp, "omp-strict-vendor-compat-"));
+const allSecrets = [], ownedSlots = [];
 
 function boundedRead(stream, max, label) {
   return (async () => {
@@ -51,22 +52,35 @@ function boundedRead(stream, max, label) {
   })();
 }
 function scanFixture(directory, keys) {
-  const needles = keys.map(key => Buffer.from(key));
+  const needles = [...new Set(keys.flatMap(key => [key, key.replaceAll("/", "\\/")]))].map(key => Buffer.from(key));
   const overlap = Math.max(0, ...needles.map(n => n.length - 1));
-  let total = 0;
-  for (const name of fs.readdirSync(directory, { recursive: true })) {
-    const full = path.join(directory, name), st = fs.lstatSync(full);
-    if (!st.isFile() || st.isSymbolicLink()) continue;
-    total += st.size; check(total <= MAX_SCAN, "Fixture scan exceeded byte limit");
-    const fd = fs.openSync(full, "r"); let carry = Buffer.alloc(0), n;
-    const buf = Buffer.alloc(1024 * 1024);
-    try {
-      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-        const data = Buffer.concat([carry, buf.subarray(0, n)]);
-        check(!needles.some(key => data.includes(key)), "Synthetic credential appeared in fixture file");
-        carry = data.subarray(Math.max(0, data.length - overlap));
+  let total = 0, visited = 0;
+  const pending = [directory];
+  while (pending.length) {
+    const dir = pending.pop();
+    check(fs.lstatSync(dir).isDirectory() && inside(directory, dir) || dir === directory, "Unverified fixture directory");
+    for (const name of fs.readdirSync(dir)) {
+      check(++visited <= 20_000, "Fixture tree exceeded entry limit");
+      const full = path.join(dir, name), st = fs.lstatSync(full);
+      // Do not recurse through symlinks/junctions or open external hardlinks.
+      check(!st.isSymbolicLink(), "Unexpected linked fixture entry");
+      if (st.isDirectory()) {
+        check(inside(directory, fs.realpathSync(full)), "Unexpected linked fixture directory");
+        pending.push(full);
+        continue;
       }
-    } finally { fs.closeSync(fd); }
+      check(st.isFile() && st.nlink === 1 && inside(directory, fs.realpathSync(full)), "Unexpected special or hardlinked fixture file");
+      total += st.size; check(total <= MAX_SCAN, "Fixture scan exceeded byte limit");
+      const fd = fs.openSync(full, "r"); let carry = Buffer.alloc(0), n;
+      const buf = Buffer.alloc(1024 * 1024);
+      try {
+        while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+          const data = Buffer.concat([carry, buf.subarray(0, n)]);
+          check(!needles.some(key => data.includes(key)), "Synthetic credential appeared in fixture file");
+          carry = data.subarray(Math.max(0, data.length - overlap));
+        }
+      } finally { fs.closeSync(fd); }
+    }
   }
 }
 
@@ -78,6 +92,7 @@ async function testVendor(vendor) {
   for (const d of [profile, project, home, ...["config", "data", "cache", "state", "tmp", "natives"].map(n => path.join(dir, n))]) fs.mkdirSync(d, { mode: 0o700 });
   // Deliberately do not make the agent directory; actual bootstrap owns it.
   const fake = "synthetic-strict-vendor-key-" + randomUUID();
+  allSecrets.push(fake);
   let master = null, attempted = false, client, server, proxy;
   const secrets = () => [master, fake].filter(k => typeof k === "string" && k.length);
   const secretFree = s => !secrets().some(key => s.includes(key));
@@ -151,6 +166,7 @@ async function testVendor(vendor) {
             if (!line) continue;
             if (!secretFree(line)) { this.leaked = true; throw new Error("Credential in RPC frame"); }
             const f = JSON.parse(line);
+            if (!secretFree(JSON.stringify(f))) { this.leaked = true; throw new Error("Credential in decoded RPC frame"); }
             if (typeof f.type !== "string") throw new Error("Invalid RPC frame");
             rpcEvents.add(f.type);
             if (f.type === "tool_execution_start" && (!fileTools || !["read", "write"].includes(f.toolName))) throw new Error("Unexpected tool");
@@ -238,10 +254,11 @@ async function testVendor(vendor) {
 
   try {
     check(await Bun.secrets.get(stock) === null && await Bun.secrets.get(slot) === null, "Unexpected occupied synthetic slot; refusing writes");
-    attempted = true;
+    attempted = true; ownedSlots.push(slot);
     await run(["auth", "bootstrap", "--require-encryption", "--studio-strict-id", id, "--create-dedicated-vault"], false);
     master = await Bun.secrets.get(slot);
     check(canonicalMaster(master) && await Bun.secrets.get(slot) === master, "Dedicated generated slot not verified");
+    allSecrets.push(master);
     const before = fs.readFileSync(db);
     const status = JSON.parse(await run(["auth", "studio-strict-status", "--require-encryption"], true));
     check(status.type === "studio_strict_status" && status.capabilityVersion === 2 && status.profileId === id &&
@@ -299,7 +316,7 @@ async function testVendor(vendor) {
       fs.readFileSync(path.join(project, "written.txt"), "utf8") === APPROVED_TEXT &&
       !fs.existsSync(path.join(project, "denied.txt")) && !fs.existsSync(path.join(project, "never-shell.txt")), "Unexpected final fixture filesystem");
     check(await Bun.secrets.get(stock) === null && await Bun.secrets.get(slot) === master, "Unexpected vault value change");
-    scanFixture(dir, secrets());
+    scanFixture(root, allSecrets);
     console.log("PASS vendor-compatible " + vendor.name + " synthetic explicit endpoint: " + vendor.path +
       "; exact model/auth/SSE; approved read/write; deny; restart; zero directory/proxy attempts; requests=" + JSON.stringify(fixture.stats.accepted));
     console.log("Observed native event types (names only, " + vendor.name + "): " + JSON.stringify([...rpcEvents].sort()));
@@ -324,6 +341,8 @@ async function testVendor(vendor) {
 try {
   check(await Bun.secrets.get(stock) === null, "Hosted stock slot must be absent");
   for (const vendor of VENDORS) await testVendor(vendor);
+  for (const slot of ownedSlots) check(await Bun.secrets.get(slot) === null, "Owned test slot cleanup not verified");
+  scanFixture(root, allSecrets);
   console.log("PASS: all 3 OpenAI-compatible vendor-route scenarios on exact bundled native executable; synthetic endpoints only, no real providers or keys.");
 } finally {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
