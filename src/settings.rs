@@ -10,6 +10,8 @@ mod native;
 pub(crate) mod probe;
 #[path = "settings_strict_gui.rs"]
 mod strict_gui;
+#[path = "settings_strict_install_ui.rs"]
+mod strict_install_ui;
 #[path = "settings_update.rs"]
 mod updates;
 use super::*;

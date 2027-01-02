@@ -10,32 +10,35 @@ use crate::rpc::strict_runtime::{
 const GUI_RELEASE_APPROVED: bool = false;
 type StrictResult<T> = std::result::Result<T, Failure>;
 
-fn release_available() -> bool {
+pub(super) fn release_available() -> bool {
     GUI_RELEASE_APPROVED && strict::production_available()
 }
 
 pub(super) fn status_card(cx: &C) -> Div {
     let available = release_available();
+    let reviewed = strict::reviewed_runtime_release().is_some();
     card()
         .child(title("独立严格凭据配置"))
         .child(hint("仅适用于精确审核的专用 OMP 运行时、独立配置和受支持的 OpenAI Chat Completions 接口；不迁移现有凭据，也不自动启用或回退到普通 OMP。"))
         .child(hint("严格模式当前仅允许项目内文件读取和写入、逐次审批；无 shell、MCP、Skills、扩展或 OAuth。并不是操作系统级沙箱。"))
+        .child(hint(strict::availability_text()))
         .when(!available, |d| {
-            d.child(text("尚未启用图形化密钥录入").text_color(rgb(DIM)))
-                .child(hint(strict::availability_text()))
-                .child(hint("专用固定二进制安装入口尚未开放；不会接受任意路径或要求安装 Rust、Node 或 Bun。"))
-                .child(hint("工作台不会采集 API Key，独立严格配置尚未接入普通会话。请继续使用已支持的官方登录或自定义环境变量名。"))
+            d.child(text("尚未启用图形化密钥录入与严格会话").text_color(rgb(DIM)))
+                .child(hint("工作台不会采集 API Key，也不会自动修改普通 OMP 的系统凭据槽。"))
         })
-        .when(available, |d| {
-            d.child(btn(cx, "独立严格配置", I::Settings, |s, _, cx| {
-                ensure!(s.project.is_dir(), "请先打开明确的本地项目");
-                open_production(home(), s.project.clone(), cx)
-                    .map_err(|e| anyhow::anyhow!(e.label()))
-            }))
+        .when(reviewed, |d| {
+            d.child(hint("可先显式检查或验证安装固定实验二进制（未签名）。安装成功不代表可以录入密钥或连接模型。"))
+                .child(btn(cx, "检查或安装专用运行时", I::Settings, |s, _, cx| {
+                    strict_install_ui::open_install(home(), s.project.clone(), cx)
+                        .map_err(|e| anyhow::anyhow!(e.label()))
+                }))
+        })
+        .when(!reviewed, |d| {
+            d.child(hint("此平台没有获准的独立安装入口；不会接受任意运行时路径。继续使用现有官方登录或环境变量名配置。"))
         })
 }
 
-fn open_production(studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
+pub(super) fn open_production(studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
     // Even if an adapter pin is later added, the GUI requires its own deliberate
     // release approval. Environment or UI preferences cannot enable this path.
     if !release_available() {

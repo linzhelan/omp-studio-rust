@@ -1,0 +1,338 @@
+//! Independent, data-only preparation of the exact reviewed Windows strict
+//! runtime asset. This screen never accepts credentials, runs a program, or
+//! changes ordinary Studio runtime settings.
+use super::*;
+use crate::rpc::strict_runtime::{
+    self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeRelease,
+};
+
+#[derive(Clone)]
+enum Stage {
+    Initial,
+    Checking,
+    State(RuntimeInstallState),
+    Picking,
+    PickerUnavailable,
+    Review(PathBuf),
+    Installing,
+    Complete(RuntimeInstallOutcome),
+    Error(Failure),
+}
+impl Stage {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Picking | Self::Installing)
+    }
+    fn can_pick(&self) -> bool {
+        matches!(self, Self::State(RuntimeInstallState::Missing))
+    }
+    fn verified(&self) -> bool {
+        matches!(
+            self,
+            Self::State(RuntimeInstallState::Verified) | Self::Complete(_)
+        )
+    }
+}
+
+struct InstallDialog {
+    release: RuntimeRelease,
+    studio: PathBuf,
+    project: PathBuf,
+    stage: Stage,
+}
+
+pub(super) fn open_install(
+    studio: PathBuf,
+    project: PathBuf,
+    cx: &mut App,
+) -> std::result::Result<(), Failure> {
+    let release = strict::reviewed_runtime_release().ok_or(Failure::Disabled)?;
+    let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.), px(480.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("OMP Studio · 专用实验运行时".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |w, cx| {
+            let view = cx.new(|_| InstallDialog {
+                release,
+                studio,
+                project,
+                stage: Stage::Initial,
+            });
+            cx.new(|cx| Root::new(view, w, cx))
+        },
+    )
+    .map_err(|_| Failure::Launch)?;
+    Ok(())
+}
+impl InstallDialog {
+    fn same_release(&self) -> bool {
+        strict::reviewed_runtime_release().is_some_and(|r| {
+            r.tag() == self.release.tag()
+                && r.file_name() == self.release.file_name()
+                && r.size() == self.release.size()
+                && r.sha256() == self.release.sha256()
+                && r.source_commit() == self.release.source_commit()
+                && r.release_url() == self.release.release_url()
+        })
+    }
+    fn check(&mut self, cx: &mut Context<Self>) {
+        if self.stage.busy() || !self.same_release() {
+            return;
+        }
+        self.stage = Stage::Checking;
+        let studio = self.studio.clone();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Manager::installed_state(&studio)
+            }))
+            .unwrap_or(RuntimeInstallState::Rejected)
+        });
+        cx.spawn(async move |this, cx| {
+            let state = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.stage = if s.same_release() {
+                    Stage::State(state)
+                } else {
+                    Stage::Error(Failure::Identity)
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn choose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.stage.can_pick() || !self.same_release() {
+            return;
+        }
+        self.stage = Stage::Picking;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择已从固定实验发行下载的 OMP EXE".into()),
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let selected = paths.await;
+            let _ = this.update_in(cx, |s, _, cx| {
+                if !matches!(s.stage, Stage::Picking) {
+                    return;
+                }
+                s.stage = match selected {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 && s.same_release() => {
+                        // Path is not trusted as proof of content: the adapter
+                        // will verify regular file, fixed size and SHA before
+                        // copying and re-verify the destination.
+                        Stage::Review(paths[0].clone())
+                    }
+                    Ok(Ok(None)) => Stage::State(RuntimeInstallState::Missing),
+                    _ => Stage::PickerUnavailable,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn cancel_review(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.stage, Stage::Review(_)) {
+            self.stage = Stage::State(RuntimeInstallState::Missing);
+            cx.notify();
+        }
+    }
+    fn install(&mut self, cx: &mut Context<Self>) {
+        if !self.same_release() || !matches!(self.stage, Stage::Review(_)) {
+            return;
+        }
+        let Stage::Review(source) = std::mem::replace(&mut self.stage, Stage::Installing) else {
+            return;
+        };
+        let studio = self.studio.clone();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let outcome = Manager::install_verified(&studio, &source)?;
+                if Manager::installed_state(&studio) != RuntimeInstallState::Verified {
+                    return Err(Failure::Identity);
+                }
+                Ok(outcome)
+            }))
+            .unwrap_or(Err(Failure::Unconfirmed))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.stage = if s.same_release() {
+                    match result {
+                        Ok(o) => Stage::Complete(o),
+                        Err(e) => Stage::Error(e),
+                    }
+                } else {
+                    Stage::Error(Failure::Identity)
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn configure(&mut self, cx: &mut Context<Self>) {
+        if !self.stage.verified()
+            || !self.same_release()
+            || !strict_gui::release_available()
+            || self.project.as_os_str().is_empty()
+        {
+            return;
+        }
+        // The isolated GUI does independent runtime, project, route and vault
+        // checks before creating any masked entry. A successful file hash is
+        // not a vault availability or model connectivity result.
+        if let Err(e) = strict_gui::open_production(self.studio.clone(), self.project.clone(), cx) {
+            self.stage = Stage::Error(e);
+            cx.notify();
+        }
+    }
+}
+fn action(
+    cx: &Context<InstallDialog>,
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    f: impl Fn(&mut InstallDialog, &mut Window, &mut Context<InstallDialog>) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .rounded(px(8.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if primary { BLUE } else { LINE }))
+        .bg(rgb(if primary { BLUE } else { 0xFFFFFF }))
+        .text_color(if primary { white() } else { rgb(INK).into() })
+        .px_3()
+        .py_2()
+        .text_size(px(13.))
+        .hover(move |d| d.bg(rgb(if primary { 0x1D4ED8 } else { TINT })))
+        .child(label)
+        .on_click(cx.listener(move |s, _, w, cx| f(s, w, cx)))
+}
+impl Render for InstallDialog {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root=col().size_full().min_h_0().p_5().gap_3().bg(white())
+            .child(title("独立实验运行时 · 验证安装"))
+            .child(hint("这是独立的固定实验 OMP 资产，不是正式主程序更新。未签名；精确摘要核验不等于代码签名。不要求自行安装开发工具。"));
+        let mut content=col().gap_3().min_w_0().child(card()
+            .child(title("仅允许这一已审核实验发行"))
+            .child(hint(format!("发行：{}",self.release.tag())))
+            .child(hint(format!("文件：{} · {:.1} MiB（{} 字节）",self.release.file_name(),self.release.size() as f64/1048576.,self.release.size())))
+            .child(hint(format!("SHA-256：{}",self.release.sha256())).whitespace_normal())
+            .child(hint(format!("源提交：{}",self.release.source_commit())).whitespace_normal())
+            .child(hint("仅复制到 Studio 自己的 strict-managed-v1/runtime 专用目录；不执行文件，不读取凭据或系统 vault，不改动普通 OMP、工作台 Runtime 或历史数据库。")));
+        if !self.same_release() {
+            return root.child(text("已审核发布不再匹配，不能安装。").text_color(rgb(RED)));
+        }
+        match &self.stage {
+            Stage::Initial=>content=content.child(hint("开始前先检查专用目录的固定文件身份，不联网、不启动程序。"))
+                .child(action(cx,"strict-check-installed","检查已安装的专用运行时",true,|s,_,cx|s.check(cx))),
+            Stage::Checking=>content=content.child(pill("正在后台核验固定文件")),
+            Stage::State(RuntimeInstallState::Missing)=>content=content
+                .child(text("尚未安装该专用运行时").text_color(rgb(DIM)))
+                .child(hint("在官方实验发行页下载指定文件，再选择已下载的 EXE。不会自动联网下载。系统安全警告不能被此摘要核验替代。"))
+                .child(row().flex_wrap().gap_2()
+                    .child(action(cx,"strict-open-release","打开官方实验发行页",false,|s,_,cx|{
+                        if s.same_release(){cx.open_url(s.release.release_url());}
+                    }))
+                    .child(action(cx,"strict-select-local","选择已下载的 EXE",true,|s,w,cx|s.choose(w,cx)))),
+            Stage::State(RuntimeInstallState::Rejected)=>content=content
+                .child(text("现有路径或文件身份未通过核验，不能使用或覆盖。").text_color(rgb(RED)))
+                .child(hint("不会删除或替换不匹配的文件，不会改用普通运行时。请先核对专用安装目录；之后可重新检查。"))
+                .child(action(cx,"strict-recheck-rejected","重新检查",false,|s,_,cx|s.check(cx))),
+            Stage::State(RuntimeInstallState::Verified)=>content=content
+                .child(text("已找到且通过固定摘要核验（未执行）").text_color(rgb(GREEN))),
+            Stage::Picking=>content=content.child(hint("等待选择本地文件；取消不会写入任何文件。")),
+            Stage::PickerUnavailable=>content=content.child(text("系统文件选择器未能打开；未选择或安装任何文件。").text_color(rgb(RED)))
+                .child(action(cx,"strict-picker-recheck","返回检查后重试",false,|s,_,cx|s.check(cx))),
+            Stage::Review(source)=>content=content.child(card()
+                .child(title("确认仅复制并校验？"))
+                .child(hint(format!("选中文件：{}",source.display())).whitespace_normal())
+                .child(hint(format!("独立目标：strict-managed-v1/runtime/{}",self.release.file_name())).whitespace_normal())
+                .child(hint("只有固定大小与 SHA-256 完全匹配才可安装；不覆盖其他文件、不启动程序、不登录、不新建普通账号配置。已开始的复制完成后关闭窗口不会撤销。"))
+                .child(row().flex_wrap().gap_2()
+                    .child(action(cx,"strict-install-confirm","确认仅复制并校验",true,|s,_,cx|s.install(cx)))
+                    .child(action(cx,"strict-install-cancel","取消",false,|s,_,cx|s.cancel_review(cx))))),
+            Stage::Installing=>content=content.child(pill("正在后台复制并核验"))
+                .child(hint("已开始的复制不因关闭窗口撤销；不执行或启用运行时，不会自动重试。")),
+            Stage::Complete(outcome)=>content=content.child(text(match outcome {
+                RuntimeInstallOutcome::Installed=>"复制完成且独立文件通过固定摘要核验（未执行）",
+                RuntimeInstallOutcome::AlreadyVerified=>"独立文件已存在且通过固定摘要核验；未覆盖",
+            }).text_color(rgb(GREEN))),
+            Stage::Error(failure)=>content=content.child(text(failure.label()).text_color(rgb(RED)))
+                .child(hint("未确认/失败时不自动尝试其他文件或删除现有文件。重新检查专用目录后再决定。"))
+                .child(action(cx,"strict-install-recheck","重新检查",false,|s,_,cx|s.check(cx))),
+        }
+        if self.stage.verified() {
+            content=content.child(hint("文件已验证不代表 OS vault、密钥录入或模型连接已经可用。现阶段只支持专用 adapter 实际核验的凭据状态；未完成的首次系统凭据库初始化不自动修改普通 OMP 凭据槽。"));
+            if strict_gui::release_available() {
+                if self.project.as_os_str().is_empty() {
+                    content = content.child(hint(
+                        "先在主工作台选择本地项目，再回来明确配置独立严格凭据。",
+                    ));
+                } else {
+                    content = content.child(action(
+                        cx,
+                        "strict-configure-after-install",
+                        "继续审核专用模型与凭据配置",
+                        true,
+                        |s, _, cx| s.configure(cx),
+                    ));
+                }
+            } else {
+                content = content.child(hint(
+                    "此版本只允许验证安装实验运行时；图形密钥录入与严格会话仍未启用。",
+                ));
+            }
+            content = content.child(action(
+                cx,
+                "strict-recheck-verified",
+                "重新核验文件",
+                false,
+                |s, _, cx| s.check(cx),
+            ));
+        }
+        root.child(
+            div()
+                .id("strict-install-scroll")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(content),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RuntimeInstallOutcome, RuntimeInstallState, Stage};
+    #[test]
+    fn install_selection_only_for_missing_and_never_rejected_or_verified() {
+        assert!(Stage::State(RuntimeInstallState::Missing).can_pick());
+        for state in [
+            Stage::Initial,
+            Stage::State(RuntimeInstallState::Rejected),
+            Stage::State(RuntimeInstallState::Verified),
+            Stage::Checking,
+            Stage::Installing,
+            Stage::Complete(RuntimeInstallOutcome::Installed),
+        ] {
+            assert!(!state.can_pick());
+        }
+        assert!(Stage::State(RuntimeInstallState::Verified).verified());
+        assert!(Stage::Complete(RuntimeInstallOutcome::AlreadyVerified).verified());
+        assert!(!Stage::State(RuntimeInstallState::Missing).verified());
+        assert!(!Stage::Installing.verified());
+    }
+}
