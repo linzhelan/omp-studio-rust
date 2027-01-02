@@ -1,0 +1,75 @@
+{
+  "assets": [
+    {
+      "digest": "sha256:14c63ebfe9ea520acf5e4e5f813a923c0e4958a90e9b5529fa29a39138791d82",
+      "id": 988647861,
+      "name": "README-EXPERIMENTAL.txt",
+      "size": 441,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/README-EXPERIMENTAL.txt"
+    },
+    {
+      "digest": "sha256:5d41624fa2e5046f2af87075337a39485b934f3cbe9c44aec908d0cf36e547bb",
+      "id": 988647901,
+      "name": "SHA256SUMS",
+      "size": 742,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/SHA256SUMS"
+    },
+    {
+      "digest": "sha256:076bb369b6f955bd6a60dd9488876560b9593338ba2a300cbe180b04d3949d1c",
+      "id": 988647934,
+      "name": "linux-bundle-evidence.json",
+      "size": 862,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/linux-bundle-evidence.json"
+    },
+    {
+      "digest": "sha256:9f78c6219934238095ed8af33dcf53c611eaf7d159d56a22fa8f7343ebfa6d78",
+      "id": 988647973,
+      "name": "omp-linux-x64",
+      "size": 394299920,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/omp-linux-x64"
+    },
+    {
+      "digest": "sha256:043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae",
+      "id": 988649373,
+      "name": "omp-windows-x64.exe",
+      "size": 394761216,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/omp-windows-x64.exe"
+    },
+    {
+      "digest": "sha256:7ebf2606e30cad165ad77aeb4e98eab64bc5f85a88e72490874b5cbd4c1134b1",
+      "id": 988650097,
+      "name": "promotion-evidence.json",
+      "size": 5683,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/promotion-evidence.json"
+    },
+    {
+      "digest": "sha256:bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde",
+      "id": 988650152,
+      "name": "strict-literal-rpc-v2.patch",
+      "size": 248028,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/strict-literal-rpc-v2.patch"
+    },
+    {
+      "digest": "sha256:a927066d4af165348bae7329385f5ab3d801469f027decb98ecfefb236aa65dc",
+      "id": 988650221,
+      "name": "strict-runtime-source-recipe-and-notices.tar.gz",
+      "size": 218666,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/strict-runtime-source-recipe-and-notices.tar.gz"
+    },
+    {
+      "digest": "sha256:62d36178d66cfcf7b8b357c9ddabb114e1018950b50c6ca35877f53f58095411",
+      "id": 988650293,
+      "name": "windows-bundle-evidence.json",
+      "size": 903,
+      "url": "https://github.com/linzhelan/omp-studio-rust/releases/download/experimental-omp-v19.9.2-strict-phase17/windows-bundle-evidence.json"
+    }
+  ],
+  "auditedCandidateSha256": "5af38cf86319d7f1f724d5f8d4e83cedafe99cc11e77a3cb42182a0594250add",
+  "draft": false,
+  "latestBeforeAndAfter": null,
+  "prerelease": true,
+  "releaseId": 507419953,
+  "tag": "experimental-omp-v19.9.2-strict-phase17",
+  "tagSource": "36ccb299434ee461fa3a13d80471ec1be97802bd",
+  "url": "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase17"
+}
