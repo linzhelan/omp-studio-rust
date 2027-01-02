@@ -3910,24 +3910,50 @@ impl Studio {
             .child(transfer)
     }
     fn cancel_skill_activation(&mut self) {
-        if self.settings_panel.skill_activation_waiting.take().is_some() {
-            self.settings_panel.skill_context_epoch = self.settings_panel.skill_context_epoch.wrapping_add(1);
+        if self
+            .settings_panel
+            .skill_activation_waiting
+            .take()
+            .is_some()
+        {
+            self.settings_panel.skill_context_epoch =
+                self.settings_panel.skill_context_epoch.wrapping_add(1);
         }
         self.settings_panel.skill_activation_ready = None;
     }
     fn review_skill_activation(&mut self, row: SkillRow, cx: &C) -> Result<()> {
-        ensure!(!self.settings_panel.busy && self.settings_panel.active_mcp.is_none()
-            && self.settings_panel.mcp_restart.is_none(), "请等待当前配置操作完成");
-        ensure!(!self.settings_panel.skill_editing || self.settings_panel.preview.as_ref()
-            .is_none_or(|p| self.val("skill_body", cx) == p.original),
-            "技能内容尚未保存；请先保存或放弃修改");
-        let inv = self.settings_panel.inventory.as_ref().context("请先刷新原生技能目录")?;
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待当前配置操作完成"
+        );
+        ensure!(
+            !self.settings_panel.skill_editing
+                || self
+                    .settings_panel
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| self.val("skill_body", cx) == p.original),
+            "技能内容尚未保存；请先保存或放弃修改"
+        );
+        let inv = self
+            .settings_panel
+            .inventory
+            .as_ref()
+            .context("请先刷新原生技能目录")?;
         let scope = self.settings_panel.scope;
-        ensure!(!row.enabled && row.native == Some(scope)
-            && inv.project == self.project && inv.runtime == self.store.runtime
-            && inv.skills.iter().any(|r| r.file == row.file && r.name == row.name
-                && r.native == row.native && !r.enabled),
-            "技能、范围或项目已经改变，请刷新");
+        ensure!(
+            !row.enabled
+                && row.native == Some(scope)
+                && inv.project == self.project
+                && inv.runtime == self.store.runtime
+                && inv.skills.iter().any(|r| r.file == row.file
+                    && r.name == row.name
+                    && r.native == row.native
+                    && !r.enabled),
+            "技能、范围或项目已经改变，请刷新"
+        );
         let agent = inv.agent.clone();
         let project = self.project.clone();
         let runtime = self.store.runtime.clone();
@@ -3938,52 +3964,93 @@ impl Studio {
         self.settings_panel.skill_activation_ready = None;
         self.settings_panel.skill_activation_waiting = Some(row.file.clone());
         self.settings_panel.busy = true;
-        self.job(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ensure!(native::agent_dir(&project)? == agent, "OMP 配置目录已改变，请刷新");
-                native::prepare_skill_activation(&agent, &project, &row)
-            })).unwrap_or_else(|_| Err(anyhow::anyhow!("技能审核操作异常终止")));
-            Ok(result)
-        }, move |s, result| {
-            s.settings_panel.busy = false;
-            let waiting = s.settings_panel.skill_activation_waiting.take();
-            if s.project != expected_project || s.store.runtime != runtime
-                || s.settings_panel.scope != scope || s.settings_panel.skill_context_epoch != epoch
-                || waiting.is_none() {
-                return;
-            }
-            match result {
-                Ok(review) => {
-                    s.settings_panel.skill_activation_ready = Some(PendingSkillActivation {
-                        review, project: expected_project, agent: expected_agent, runtime, epoch,
-                    });
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ensure!(
+                        native::agent_dir(&project)? == agent,
+                        "OMP 配置目录已改变，请刷新"
+                    );
+                    native::prepare_skill_activation(&agent, &project, &row)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("技能审核操作异常终止")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.settings_panel.busy = false;
+                let waiting = s.settings_panel.skill_activation_waiting.take();
+                if s.project != expected_project
+                    || s.store.runtime != runtime
+                    || s.settings_panel.scope != scope
+                    || s.settings_panel.skill_context_epoch != epoch
+                    || waiting.is_none()
+                {
+                    return;
                 }
-                Err(e) => s.report(Err(e)),
-            }
-        });
+                match result {
+                    Ok(review) => {
+                        s.settings_panel.skill_activation_ready = Some(PendingSkillActivation {
+                            review,
+                            project: expected_project,
+                            agent: expected_agent,
+                            runtime,
+                            epoch,
+                        });
+                    }
+                    Err(e) => s.report(Err(e)),
+                }
+            },
+        );
         Ok(())
     }
     fn apply_selected_skill_activation(&mut self, cx: &C) -> Result<()> {
-        ensure!(!self.settings_panel.skill_editing || self.settings_panel.preview.as_ref()
-            .is_none_or(|p| self.val("skill_body", cx) == p.original),
-            "技能内容尚未保存；请先保存或放弃修改");
-        let pending = self.settings_panel.skill_activation_ready.take().context("请先审核完整技能目录")?;
+        ensure!(
+            !self.settings_panel.skill_editing
+                || self
+                    .settings_panel
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| self.val("skill_body", cx) == p.original),
+            "技能内容尚未保存；请先保存或放弃修改"
+        );
+        let pending = self
+            .settings_panel
+            .skill_activation_ready
+            .take()
+            .context("请先审核完整技能目录")?;
         let row = pending.review.row();
-        ensure!(row.native == Some(self.settings_panel.scope) && pending.project == self.project
-            && pending.runtime == self.store.runtime && pending.epoch == self.settings_panel.skill_context_epoch
-            && self.settings_panel.inventory.as_ref().is_some_and(|inv|
-                inv.agent == pending.agent && inv.project == pending.project && inv.runtime == pending.runtime
-                && inv.skills.iter().any(|r| r.file == row.file && r.name == row.name
-                    && r.native == row.native && !r.enabled)),
-            "技能审核范围或项目已经改变，请刷新并重新审核");
-        self.settings_work("技能目录已启用；OMP 在后续发现时才可能读取，不执行技能", move |a,p| {
-            native::apply_skill_activation(a,p,pending.review)
-        })
+        ensure!(
+            row.native == Some(self.settings_panel.scope)
+                && pending.project == self.project
+                && pending.runtime == self.store.runtime
+                && pending.epoch == self.settings_panel.skill_context_epoch
+                && self
+                    .settings_panel
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|inv| inv.agent == pending.agent
+                        && inv.project == pending.project
+                        && inv.runtime == pending.runtime
+                        && inv.skills.iter().any(|r| r.file == row.file
+                            && r.name == row.name
+                            && r.native == row.native
+                            && !r.enabled)),
+            "技能审核范围或项目已经改变，请刷新并重新审核"
+        );
+        self.settings_work(
+            "技能目录已启用；OMP 在后续发现时才可能读取，不执行技能",
+            move |a, p| native::apply_skill_activation(a, p, pending.review),
+        )
     }
     fn skill_activation_card(&self, pending: &PendingSkillActivation, cx: &C) -> Div {
         let row = pending.review.row();
         let (files, bytes, executable) = pending.review.stats();
-        let command = pending.review.command_name().chars().take(160).collect::<String>();
+        let command = pending
+            .review
+            .command_name()
+            .chars()
+            .take(160)
+            .collect::<String>();
         let mut d = card()
             .child(title(format!("审核启用：{}", row.name)))
             .child(hint(format!("{} · 原生技能名：{}", self.settings_panel.scope.label(), command)))
@@ -3993,11 +4060,28 @@ impl Studio {
         if cfg!(unix) {
             d = d.child(hint(format!("Unix 执行权限文件：{executable}")));
         } else {
-            d = d.child(hint("Windows 检查只读属性；不判断脚本是否可执行或 ACL 是否安全。"));
+            d = d.child(hint(
+                "Windows 检查只读属性；不判断脚本是否可执行或 ACL 是否安全。",
+            ));
         }
-        d.child(settings_row()
-            .child(action(cx,"skill-activation-cancel","取消",|s,_,_|{s.cancel_skill_activation();Ok(())}))
-            .child(action(cx,"skill-activation-confirm","确认启用所审核目录",|s,_,cx|s.apply_selected_skill_activation(cx))))
+        d.child(
+            settings_row()
+                .child(action(
+                    cx,
+                    "skill-activation-cancel",
+                    "取消",
+                    |s, _, _| {
+                        s.cancel_skill_activation();
+                        Ok(())
+                    },
+                ))
+                .child(action(
+                    cx,
+                    "skill-activation-confirm",
+                    "确认启用所审核目录",
+                    |s, _, cx| s.apply_selected_skill_activation(cx),
+                )),
+        )
     }
     fn discard_skill_stage(&mut self) {
         if let Some(stage) = self.settings_panel.skill_update_ready.take() {
@@ -4657,16 +4741,25 @@ impl Studio {
                         }),
                 );
                 if state.skill_activation_waiting.as_ref() == Some(&r.file) {
-                    list = list.child(settings_row()
-                        .child(hint("正在本地核对技能目录…"))
-                        .child(action(cx,"skill-activation-discard-scan","取消审核",|s,_,_|{
-                            s.cancel_skill_activation(); Ok(())
-                        })));
+                    list = list.child(settings_row().child(hint("正在本地核对技能目录…")).child(
+                        action(
+                            cx,
+                            "skill-activation-discard-scan",
+                            "取消审核",
+                            |s, _, _| {
+                                s.cancel_skill_activation();
+                                Ok(())
+                            },
+                        ),
+                    ));
                 }
-                if let Some(pending) = state.skill_activation_ready.as_ref().filter(|p|
-                    p.review.row().file == r.file && p.review.row().native == Some(state.scope)
-                    && p.project == self.project && p.runtime == self.store.runtime
-                    && p.epoch == state.skill_context_epoch) {
+                if let Some(pending) = state.skill_activation_ready.as_ref().filter(|p| {
+                    p.review.row().file == r.file
+                        && p.review.row().native == Some(state.scope)
+                        && p.project == self.project
+                        && p.runtime == self.store.runtime
+                        && p.epoch == state.skill_context_epoch
+                }) {
                     list = list.child(self.skill_activation_card(pending, cx));
                 }
             }

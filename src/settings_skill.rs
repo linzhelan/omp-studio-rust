@@ -521,15 +521,21 @@ fn activation_bytes(path: &Path, max: u64) -> Result<(zeroize::Zeroizing<Vec<u8>
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(path).map_err(|_| anyhow::anyhow!("无法安全打开技能文件"))?;
+    let mut file = options
+        .open(path)
+        .map_err(|_| anyhow::anyhow!("无法安全打开技能文件"))?;
     let opened = file.metadata()?;
-    ensure!(opened.is_file() && !opened.file_type().is_symlink() && opened.len() <= max,
-        "技能文件不是普通文件或超出审核大小限制");
+    ensure!(
+        opened.is_file() && !opened.file_type().is_symlink() && opened.len() <= max,
+        "技能文件不是普通文件或超出审核大小限制"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(opened.nlink() == 1 && opened.dev() == initial.dev()
-            && opened.ino() == initial.ino(), "技能文件身份已变更或为硬链接");
+        ensure!(
+            opened.nlink() == 1 && opened.dev() == initial.dev() && opened.ino() == initial.ino(),
+            "技能文件身份已变更或为硬链接"
+        );
     }
     #[cfg(windows)]
     {
@@ -538,18 +544,26 @@ fn activation_bytes(path: &Path, max: u64) -> Result<(zeroize::Zeroizing<Vec<u8>
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
         };
         let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        ensure!(unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut information) } != 0
-            && information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && information.nNumberOfLinks == 1,
-            "技能文件身份不可核验、含重解析点或硬链接");
+        ensure!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut information) } != 0
+                && information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && information.nNumberOfLinks == 1,
+            "技能文件身份不可核验、含重解析点或硬链接"
+        );
     }
     let mut data = zeroize::Zeroizing::new(Vec::new());
     (&mut file).take(max + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= max && data.len() as u64 == opened.len(),
-        "技能文件在读取期间发生变化或超过审核限制");
+    ensure!(
+        data.len() as u64 <= max && data.len() as u64 == opened.len(),
+        "技能文件在读取期间发生变化或超过审核限制"
+    );
     let after = file.metadata()?;
-    ensure!(after.len() == opened.len() && after.modified().ok() == opened.modified().ok()
-        && after.permissions() == opened.permissions(), "技能文件在读取期间发生变化");
+    ensure!(
+        after.len() == opened.len()
+            && after.modified().ok() == opened.modified().ok()
+            && after.permissions() == opened.permissions(),
+        "技能文件在读取期间发生变化"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -558,7 +572,10 @@ fn activation_bytes(path: &Path, max: u64) -> Result<(zeroize::Zeroizing<Vec<u8>
     Ok((data, after))
 }
 
-fn tree_digest_inner(root: &Path, activation: Option<&str>) -> Result<(String, Stats, Option<SkillMetadata>)> {
+fn tree_digest_inner(
+    root: &Path,
+    activation: Option<&str>,
+) -> Result<(String, Stats, Option<SkillMetadata>)> {
     fn record(h: &mut Sha256, kind: u8, name: &str, content: &[u8]) {
         h.update([kind]);
         h.update((name.len() as u64).to_be_bytes());
@@ -577,7 +594,8 @@ fn tree_digest_inner(root: &Path, activation: Option<&str>) -> Result<(String, S
     ) -> Result<()> {
         safe_metadata(dir, true)?;
         let remaining_entries = MAX_SKILL_FILES.saturating_sub(*count);
-        let mut entries = fs::read_dir(dir)?.take(remaining_entries + 1)
+        let mut entries = fs::read_dir(dir)?
+            .take(remaining_entries + 1)
             .collect::<std::io::Result<Vec<_>>>()?;
         ensure!(entries.len() <= remaining_entries, "技能目录条目过多");
         entries.sort_by_key(|e| e.file_name());
@@ -607,16 +625,31 @@ fn tree_digest_inner(root: &Path, activation: Option<&str>) -> Result<(String, S
             } else {
                 let remaining = MAX_SKILL_BYTES.saturating_sub(stats.bytes);
                 let (data, opened) = if activation.is_some() {
-                    activation_bytes(&path, if rel == "SKILL.md" { remaining.min(MAX_CONFIG) } else { remaining })?
+                    activation_bytes(
+                        &path,
+                        if rel == "SKILL.md" {
+                            remaining.min(MAX_CONFIG)
+                        } else {
+                            remaining
+                        },
+                    )?
                 } else {
-                    (zeroize::Zeroizing::new(bytes(&path, remaining)?.context("技能文件已不存在")?), m)
+                    (
+                        zeroize::Zeroizing::new(
+                            bytes(&path, remaining)?.context("技能文件已不存在")?,
+                        ),
+                        m,
+                    )
                 };
                 let perms = permission_bits(&opened);
                 record(h, 0, &rel, &perms.to_be_bytes());
                 if let Some(folder) = activation.filter(|_| rel == "SKILL.md") {
-                    let content = std::str::from_utf8(&data).map_err(|_| anyhow::anyhow!("SKILL.md 不是 UTF-8"))?;
-                    *metadata = Some(skill_metadata(content, folder)
-                        .map_err(|_| anyhow::anyhow!("SKILL.md 原生元数据无效；请先预览并修正"))?);
+                    let content = std::str::from_utf8(&data)
+                        .map_err(|_| anyhow::anyhow!("SKILL.md 不是 UTF-8"))?;
+                    *metadata =
+                        Some(skill_metadata(content, folder).map_err(|_| {
+                            anyhow::anyhow!("SKILL.md 原生元数据无效；请先预览并修正")
+                        })?);
                 }
                 stats.files += 1;
                 stats.bytes += data.len() as u64;
@@ -651,7 +684,15 @@ fn tree_digest_inner(root: &Path, activation: Option<&str>) -> Result<(String, S
     let meta = safe_metadata(root, true)?;
     h.update(permission_bits(&meta).to_be_bytes());
     let mut metadata = None;
-    recurse(root, root, &mut h, &mut stats, &mut count, activation, &mut metadata)?;
+    recurse(
+        root,
+        root,
+        &mut h,
+        &mut stats,
+        &mut count,
+        activation,
+        &mut metadata,
+    )?;
     if activation.is_none() {
         validate_skill_text(&root.join("SKILL.md"))?;
     }

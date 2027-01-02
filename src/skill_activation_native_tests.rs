@@ -7,7 +7,7 @@ use gpui::{
     WindowOptions, prelude::*, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
- use std::{
+use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
@@ -43,8 +43,15 @@ async fn wait_panel(
     anyhow::bail!("isolated native Skill activation operation did not complete")
 }
 fn selected(s: &Studio) -> SkillRow {
-    s.settings_panel.inventory.as_ref().unwrap().skills.iter().find(|r|
-        r.name == "target" && r.native == Some(Scope::Project) && !r.enabled).unwrap().clone()
+    s.settings_panel
+        .inventory
+        .as_ref()
+        .unwrap()
+        .skills
+        .iter()
+        .find(|r| r.name == "target" && r.native == Some(Scope::Project) && !r.enabled)
+        .unwrap()
+        .clone()
 }
 #[test]
 #[ignore = "run only with a fresh explicitly isolated native GUI test profile"]
@@ -69,15 +76,16 @@ fn actual_native_skill_activation_review() {
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     let project = project.canonicalize().unwrap();
-    let source=project.join(".omp/.studio-disabled-skills/target");
-    let destination=project.join(".omp/skills/target");
-    let global=agent_dir.join(".studio-disabled-skills/target");
+    let source = project.join(".omp/.studio-disabled-skills/target");
+    let destination = project.join(".omp/skills/target");
+    let global = agent_dir.join(".studio-disabled-skills/target");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::create_dir_all(&global).unwrap();
-    let skill_text="---\nname: fixture-command\ndescription: Synthetic fixture only\n---\nInert fixture";
-    std::fs::write(source.join("SKILL.md"),skill_text).unwrap();
-    std::fs::write(source.join("companion.sh"),"# synthetic companion").unwrap();
-    std::fs::write(global.join("SKILL.md"),skill_text).unwrap();
+    let skill_text =
+        "---\nname: fixture-command\ndescription: Synthetic fixture only\n---\nInert fixture";
+    std::fs::write(source.join("SKILL.md"), skill_text).unwrap();
+    std::fs::write(source.join("companion.sh"), "# synthetic companion").unwrap();
+    std::fs::write(global.join("SKILL.md"), skill_text).unwrap();
     let mut store = Store::default();
     store.runtime = root
         .join("missing-synthetic-runtime")
@@ -132,76 +140,149 @@ fn actual_native_skill_activation_review() {
                     })
                 })?;
                 wait_panel(handle, &studio, cx, true).await?;
-                handle.update(cx, |_, _, cx| studio.update(cx,|s,cx| {
-                    s.review_skill_activation(selected(s),cx)
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|->Result<()> {
-                    let p=s.settings_panel.skill_activation_ready.as_ref().expect("actual review missing");
-                    ensure!(p.review.command_name()=="fixture-command" && p.review.stats().0==2
-                        && source.exists() && !destination.exists(),"review changed directory or metadata mismatch");
-                    s.change_settings_scope(Scope::User,cx)?;
-                    s.change_settings_scope(Scope::Project,cx)?;
-                    ensure!(s.apply_selected_skill_activation(cx).is_err(),"changed scope retained approval");
-                    s.review_skill_activation(selected(s),cx)
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|->Result<()>{
-                    s.cancel_skill_activation();
-                    ensure!(s.apply_selected_skill_activation(cx).is_err(),"cancelled approval accepted");
-                    s.review_skill_activation(selected(s),cx)
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                std::fs::write(source.join("companion.sh"),"# changed fixture companion")?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.apply_selected_skill_activation(cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(source.exists() && !destination.exists(),"stale companion activated");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.review_skill_activation(selected(s),cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                std::fs::write(source.join("SKILL.md"),skill_text.replace("fixture-command","new-fixture-command"))?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.apply_selected_skill_activation(cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(source.exists() && !destination.exists(),"stale metadata activated");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.review_skill_activation(selected(s),cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.review_skill_activation(selected(s), cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| -> Result<()> {
+                        let p = s
+                            .settings_panel
+                            .skill_activation_ready
+                            .as_ref()
+                            .expect("actual review missing");
+                        ensure!(
+                            p.review.command_name() == "fixture-command"
+                                && p.review.stats().0 == 2
+                                && source.exists()
+                                && !destination.exists(),
+                            "review changed directory or metadata mismatch"
+                        );
+                        s.change_settings_scope(Scope::User, cx)?;
+                        s.change_settings_scope(Scope::Project, cx)?;
+                        ensure!(
+                            s.apply_selected_skill_activation(cx).is_err(),
+                            "changed scope retained approval"
+                        );
+                        s.review_skill_activation(selected(s), cx)
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| -> Result<()> {
+                        s.cancel_skill_activation();
+                        ensure!(
+                            s.apply_selected_skill_activation(cx).is_err(),
+                            "cancelled approval accepted"
+                        );
+                        s.review_skill_activation(selected(s), cx)
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                std::fs::write(source.join("companion.sh"), "# changed fixture companion")?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.apply_selected_skill_activation(cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    source.exists() && !destination.exists(),
+                    "stale companion activated"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.review_skill_activation(selected(s), cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                std::fs::write(
+                    source.join("SKILL.md"),
+                    skill_text.replace("fixture-command", "new-fixture-command"),
+                )?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.apply_selected_skill_activation(cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    source.exists() && !destination.exists(),
+                    "stale metadata activated"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.review_skill_activation(selected(s), cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
                 std::fs::create_dir_all(&destination)?;
-                std::fs::write(destination.join("keep"),"unrelated")?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.apply_selected_skill_activation(cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(source.exists() && std::fs::read_to_string(destination.join("keep"))?=="unrelated",
-                    "destination collision modified unrelated files");
+                std::fs::write(destination.join("keep"), "unrelated")?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.apply_selected_skill_activation(cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    source.exists()
+                        && std::fs::read_to_string(destination.join("keep"))? == "unrelated",
+                    "destination collision modified unrelated files"
+                );
                 std::fs::remove_dir_all(&destination)?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx| {
-                    s.refresh_settings(); cx.notify();
-                }))?;
-                wait_panel(handle,&studio,cx,false).await?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|s.review_skill_activation(selected(s),cx)))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,cx|->Result<()>{
-                    ensure!(s.settings_panel.skill_activation_ready.as_ref()
-                        .is_some_and(|p|p.review.command_name()=="new-fixture-command"),"actual refreshed command mismatch");
-                    s.apply_selected_skill_activation(cx)
-                }))??;
-                wait_panel(handle,&studio,cx,false).await?;
-                ensure!(!source.exists() && destination.is_dir()
-                    && std::fs::read_to_string(destination.join("companion.sh"))?=="# changed fixture companion"
-                    && std::fs::read_to_string(global.join("SKILL.md"))?==skill_text,
-                    "confirmed activation or unrelated global definition mismatch");
-                handle.update(cx,|_,_,cx|studio.update(cx,|s,_|->Result<()>{
-                    ensure!(s.agents.is_empty() && s.settings_panel.skill_activation_ready.is_none(),
-                        "unexpected runtime or reused approval");
-                    Ok(())
-                }))??;
-                ensure!(!agent_dir.join("agent.db").exists(),"unexpected account DB");
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| {
+                        s.refresh_settings();
+                        cx.notify();
+                    })
+                })?;
+                wait_panel(handle, &studio, cx, false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| s.review_skill_activation(selected(s), cx))
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, cx| -> Result<()> {
+                        ensure!(
+                            s.settings_panel
+                                .skill_activation_ready
+                                .as_ref()
+                                .is_some_and(|p| p.review.command_name() == "new-fixture-command"),
+                            "actual refreshed command mismatch"
+                        );
+                        s.apply_selected_skill_activation(cx)
+                    })
+                })??;
+                wait_panel(handle, &studio, cx, false).await?;
+                ensure!(
+                    !source.exists()
+                        && destination.is_dir()
+                        && std::fs::read_to_string(destination.join("companion.sh"))?
+                            == "# changed fixture companion"
+                        && std::fs::read_to_string(global.join("SKILL.md"))? == skill_text,
+                    "confirmed activation or unrelated global definition mismatch"
+                );
+                handle.update(cx, |_, _, cx| {
+                    studio.update(cx, |s, _| -> Result<()> {
+                        ensure!(
+                            s.agents.is_empty()
+                                && s.settings_panel.skill_activation_ready.is_none(),
+                            "unexpected runtime or reused approval"
+                        );
+                        Ok(())
+                    })
+                })??;
+                ensure!(
+                    !agent_dir.join("agent.db").exists(),
+                    "unexpected account DB"
+                );
                 Ok::<(), anyhow::Error>(())
-            }.await;
+            }
+            .await;
             match result {
-                Ok(()) => { finished.store(true,Ordering::Release); println!("ACTUAL NATIVE SKILL ACTIVATION REVIEW VERIFIED"); }
+                Ok(()) => {
+                    finished.store(true, Ordering::Release);
+                    println!("ACTUAL NATIVE SKILL ACTIVATION REVIEW VERIFIED");
+                }
                 Err(e) => eprintln!("isolated native Skill fixture failed: {e:#}"),
             }
-            let _=handle.update(cx,|_,w,_|w.remove_window());
-            let _=cx.update(|cx|cx.quit());
-        }).detach();
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
-    assert!(success.load(Ordering::Acquire),"actual native Skill activation fixture failed");
+    assert!(
+        success.load(Ordering::Acquire),
+        "actual native Skill activation fixture failed"
+    );
 }
