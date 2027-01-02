@@ -102,6 +102,13 @@ pub(super) struct Asset {
     url: String,
 }
 impl Asset {
+    pub(super) fn is_studio_package(&self) -> bool {
+        matches!(self.target, Target::StudioStable | Target::StudioPreview)
+            && matches!(
+                self.name.as_str(),
+                "OMP-Studio-Windows-x64.msi" | "OMP-Studio-Windows-x64.zip"
+            )
+    }
     pub(super) fn is_native_runtime(&self) -> bool {
         self.target == Target::RuntimeStable && native_asset() == Some(self.name.as_str())
     }
@@ -1133,6 +1140,136 @@ fn reveal_with(
     let dir = verified_directory(root, asset, path, flag)?;
     opener(&dir)
 }
+/// No installer is executed. Exact official Studio ZIP/MSI path is
+/// reverified from the downloaded asset record before a selection is requested.
+pub(super) fn verify_install_handoff(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        asset.is_studio_package(),
+        "只允许已核验的 Studio 官方 MSI / ZIP"
+    );
+    verified_directory(root, asset, path, flag)?;
+    Ok(())
+}
+fn select_verified_handoff_with(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+    selector: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    verify_install_handoff(root, asset, path, flag)?;
+    cancelled(flag)?;
+    selector(path)
+}
+pub(super) fn select_verified_handoff(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+) -> Result<()> {
+    select_verified_handoff_with(root, asset, path, flag, select_windows_package)
+}
+#[cfg(not(windows))]
+fn select_windows_package(_: &Path) -> Result<()> {
+    anyhow::bail!("仅 Windows 支持选择安装包，其他平台可以使用已校验目录交接")
+}
+#[cfg(windows)]
+fn select_windows_package(path: &Path) -> Result<()> {
+    // Native Shell selection, not a command line, ShellExecute, or file launch.
+    // Microsoft SHOpenFolderAndSelectItems(cidl=0) accepts a fully qualified
+    // item PIDL and opens its parent with this item selected.
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(pointer: *mut c_void);
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHParseDisplayName(
+            name: *const u16,
+            bind: *mut c_void,
+            item: *mut *mut c_void,
+            attributes: u32,
+            found: *mut u32,
+        ) -> i32;
+        fn SHOpenFolderAndSelectItems(
+            item: *const c_void,
+            count: u32,
+            items: *const *const c_void,
+            flags: u32,
+        ) -> i32;
+    }
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    struct Pidl(*mut c_void);
+    impl Drop for Pidl {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0) }
+            }
+        }
+    }
+    regular_metadata(path, false)?;
+    ensure!(
+        path.is_absolute() && path.canonicalize()? == path,
+        "安装包路径已改变"
+    );
+    ensure!(
+        path.to_str().is_some(),
+        "安装包路径无法精确表示为 Windows 文件路径"
+    );
+    let display = PathBuf::from(user_path(path));
+    ensure!(display.is_absolute(), "安装包路径无效");
+    let mut wide: Vec<u16> = display.as_os_str().encode_wide().collect();
+    ensure!(!wide.contains(&0), "安装包路径包含无效字符");
+    wide.push(0);
+    // A fresh background worker owns its apartment, and both S_OK and S_FALSE
+    // require one matching CoUninitialize. Failed initialization never proceeds.
+    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 2) };
+    ensure!(
+        hr >= 0,
+        "无法初始化 Windows Shell（HRESULT 0x{:08x}）",
+        hr as u32
+    );
+    let _com = Com;
+    let mut item = Pidl(std::ptr::null_mut());
+    let hr = unsafe {
+        SHParseDisplayName(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut item.0,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(
+        hr >= 0 && !item.0.is_null(),
+        "Windows 无法定位安装包（HRESULT 0x{:08x}）",
+        hr as u32
+    );
+    // Recheck just before selecting; still never launches the selected file.
+    regular_metadata(path, false)?;
+    ensure!(path.canonicalize()? == path, "安装包路径已改变");
+    let hr = unsafe { SHOpenFolderAndSelectItems(item.0, 0, std::ptr::null(), 0) };
+    ensure!(
+        hr >= 0,
+        "Windows 无法选择安装包（HRESULT 0x{:08x}）；请手动打开已校验目录",
+        hr as u32
+    );
+    Ok(())
+}
+
 pub(super) fn user_path(path: &Path) -> String {
     let s = path.display().to_string();
     #[cfg(windows)]
@@ -1269,6 +1406,72 @@ mod tests {
             browser_download_url: asset_url(target, tag, name).unwrap(),
             state: "uploaded".into(),
         }
+    }
+    #[test]
+    fn guarded_handoff_selects_only_exact_verified_studio_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"synthetic MSI bytes; never execute";
+        let target = Target::StudioStable;
+        let tag = "v0.1.4";
+        let name = "OMP-Studio-Windows-x64.msi";
+        let asset = validated_asset(target, tag, &raw(target, tag, name, bytes)).unwrap();
+        let path = safe_download_dir(dir.path(), &asset).unwrap().join(name);
+        fs::write(&path, bytes).unwrap();
+        let flag = AtomicBool::new(false);
+        let selected = std::cell::Cell::new(0);
+        select_verified_handoff_with(dir.path(), &asset, &path, &flag, |item| {
+            assert_eq!(item, path);
+            assert_eq!(fs::read(item).unwrap(), bytes);
+            selected.set(selected.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(selected.get(), 1);
+        let other = path.with_file_name("other.msi");
+        fs::write(&other, bytes).unwrap();
+        assert!(
+            select_verified_handoff_with(dir.path(), &asset, &other, &flag, |_| {
+                panic!("wrong path must not be selected")
+            })
+            .is_err()
+        );
+        fs::write(&path, b"tampered").unwrap();
+        assert!(
+            select_verified_handoff_with(dir.path(), &asset, &path, &flag, |_| {
+                panic!("tampered MSI must not be selected")
+            })
+            .is_err()
+        );
+        fs::write(&path, bytes).unwrap();
+        flag.store(true, Ordering::Release);
+        assert!(
+            select_verified_handoff_with(dir.path(), &asset, &path, &flag, |_| {
+                panic!("cancelled MSI must not be selected")
+            })
+            .is_err()
+        );
+        flag.store(false, Ordering::Release);
+        if let Some(runtime) = pinned_runtime_asset() {
+            assert!(verify_install_handoff(dir.path(), &runtime, &path, &flag).is_err());
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated interactive Windows desktop; requests file selection only"]
+    fn windows_shell_selects_synthetic_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"synthetic inert MSI fixture; never an installer";
+        let target = Target::StudioStable;
+        let tag = "v0.1.4";
+        let name = "OMP-Studio-Windows-x64.msi";
+        let asset = validated_asset(target, tag, &raw(target, tag, name, bytes)).unwrap();
+        let path = safe_download_dir(dir.path(), &asset).unwrap().join(name);
+        fs::write(&path, bytes).unwrap();
+        select_verified_handoff(dir.path(), &asset, &path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Shell receives selection only (no ShellExecute, MSI or ZIP launch).
+        // API success is not a visual screenshot of Explorer.
     }
     #[test]
     fn automatic_preview_requires_consistent_official_ancestor_fields() {

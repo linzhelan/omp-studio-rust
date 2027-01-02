@@ -1,0 +1,39 @@
+name: Windows guarded update handoff
+on:
+  push:
+    branches: [phase7-windows-update]
+    paths:
+      - "src/settings_update.rs"
+      - "src/update_release.rs"
+      - "src/data.rs"
+      - "src/main.rs"
+      - ".github/workflows/windows-update-handoff.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-handoff-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  guarded-handoff:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - run: cargo +stable check --all-targets --locked
+      - name: Verify exact package and saved profile on inert fixtures
+        run: cargo +stable test --locked guarded_handoff -- --nocapture
+      - name: Native Windows Shell selection (only synthetic inert bytes)
+        run: cargo +stable test --locked windows_shell_selects_synthetic_package -- --ignored --nocapture

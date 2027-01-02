@@ -43,6 +43,19 @@ struct Downloaded {
     asset: Asset,
     path: PathBuf,
 }
+struct ExitHandoff {
+    asset: Asset,
+    path: PathBuf,
+}
+impl ExitHandoff {
+    fn matches_download(&self, download: &Downloaded) -> bool {
+        self.path == download.path
+            && self.asset.name == download.asset.name
+            && self.asset.digest == download.asset.digest
+            && self.asset.size == download.asset.size
+            && download.asset.is_studio_package()
+    }
+}
 struct RevealTask {
     cancel: Arc<AtomicBool>,
 }
@@ -102,6 +115,11 @@ pub(super) struct Panel {
     runtime_installed: Option<InstalledRuntime>,
     runtime_task: Option<RuntimeTask>,
     runtime_status: Option<(String, bool)>,
+    handoff_confirm: bool,
+    handoff: Option<ExitHandoff>,
+    handoff_saving: bool,
+    handoff_saved: bool,
+    handoff_status: Option<(String, bool)>,
 }
 impl Panel {
     pub(super) fn progress_changed(&mut self) -> bool {
@@ -380,7 +398,7 @@ impl Studio {
     fn begin_update_download(&mut self, asset: Asset, fresh: bool) -> Result<()> {
         let p = &mut self.settings_panel.updates;
         ensure!(
-            p.download.is_none() && p.reveal.is_none() && !p.runtime_busy(),
+            p.download.is_none() && p.reveal.is_none() && !p.runtime_busy() && !p.handoff_saving,
             "请等待当前下载/校验/Runtime 安装或取消"
         );
         let root = home();
@@ -390,6 +408,10 @@ impl Studio {
         let worker_flag = flag.clone();
         let worker_progress = progress.clone();
         p.error = None;
+        p.handoff_confirm = false;
+        p.handoff = None;
+        p.handoff_saved = false;
+        p.handoff_status = None;
         p.runtime_install_pending = false;
         p.runtime_select_pending = false;
         p.downloaded = None;
@@ -629,6 +651,12 @@ impl Studio {
                 "{active} 个会话仍有运行任务、排队消息或待审批，请正常完成或停止。"
             ));
         }
+        let idle = self.agents.len().saturating_sub(active);
+        if idle > 0 {
+            out.push(format!(
+                "还有 {idle} 个空闲但仍连接的 OMP 会话；请断开并等待所属进程退出。"
+            ));
+        }
         let terminals = self.terminals.iter().filter(|t| !t.closed).count();
         if terminals > 0 {
             out.push(format!("{terminals} 个终端仍开启，请结束命令并关闭终端。"));
@@ -644,7 +672,8 @@ impl Studio {
                 "{scheduled} 个定时发送尚未完成；关闭 Studio 会取消这些等待。"
             ));
         }
-        if !self.pending_snapshots.is_empty()
+        if !self.forking_sessions.is_empty()
+            || !self.pending_snapshots.is_empty()
             || !self.finishing_snapshots.is_empty()
             || !self.project_io.is_empty()
             || self.git_busy
@@ -654,8 +683,11 @@ impl Studio {
         if self.attachments.values().any(|a| !a.is_empty()) {
             out.push("存在未发送附件，请先发送或移除。".into());
         }
-        if self.pending > 0 {
-            out.push("仍有后台操作等待完成。".into());
+        if self.pending > 0
+            || self.settings_panel.updates.watch_busy()
+            || self.settings_panel.updates.release_busy()
+        {
+            out.push("仍有后台操作或更新校验等待完成。".into());
         }
         if !self.save_enabled {
             out.push("当前历史记录写入不可用；不能确认会话已安全保存。".into());
@@ -667,6 +699,176 @@ impl Studio {
         }
         out
     }
+    // Guarded handoff is separate from the ordinary window-close workflow.
+    // The app never invokes MSI, ShellExecute or direct process installation.
+    fn begin_guarded_handoff(&mut self, cx: &mut C) -> Result<()> {
+        ensure!(cfg!(windows), "仅 Windows 可使用安装包定位与安全退出");
+        self.check_doc(cx)?;
+        self.keep_draft(cx);
+        let blockers = self.install_handoff_blockers(cx);
+        ensure!(blockers.is_empty(), "请先处理：{}", blockers.join("\\n"));
+        let p = &mut self.settings_panel.updates;
+        ensure!(
+            p.handoff_confirm && !p.release_busy(),
+            "请先确认安装交接并等待当前操作结束"
+        );
+        let file = p
+            .downloaded
+            .as_ref()
+            .context("没有此次已校验的 Studio 安装包")?;
+        ensure!(
+            file.asset.is_studio_package(),
+            "只能交接本次已校验的 Studio MSI 或 ZIP"
+        );
+        let asset = file.asset.clone();
+        let path = file.path.clone();
+        let root = home();
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        let worker_asset = asset.clone();
+        let worker_path = path.clone();
+        p.handoff_confirm = false;
+        p.handoff = None;
+        p.handoff_saved = false;
+        p.handoff_status = Some((
+            "正在重新核对安装文件并请求 Windows 文件管理器定位…".into(),
+            true,
+        ));
+        p.reveal = Some(RevealTask {
+            cancel: flag.clone(),
+        });
+        self.job(
+            move||Ok(std::panic::catch_unwind(||release::select_verified_handoff(&root,&worker_asset,&worker_path,&worker_flag))
+                    .unwrap_or_else(|_|Err(anyhow::anyhow!("安装文件定位异常终止")))),
+            move|s,result|{
+                let p=&mut s.settings_panel.updates;
+                let cancelled=flag.load(Ordering::Acquire);
+                p.reveal=None;
+                if cancelled {
+                    p.handoff_status=Some(("已取消退出准备，没有运行安装包。".into(),false));
+                    return;
+                }
+                match result {
+                    Ok(())=>{
+                        let handoff=ExitHandoff{asset,path};
+                        if p.downloaded.as_ref().is_some_and(|file|handoff.matches_download(file)) {
+                            p.handoff=Some(handoff);
+                            p.handoff_status=Some(("安装文件已重新校验并请求 Windows 文件管理器选中。下一步保存并核对工作台数据；请勿现在启动安装。".into(),true));
+                        }
+                    }
+                    Err(error)=>p.handoff_status=Some((format!("无法安全准备安装交接：{error:#}；仍可手动打开已校验目录。"),false)),
+                }
+            },
+        );
+        Ok(())
+    }
+    fn begin_guarded_handoff_save(&mut self, cx: &mut C) -> Result<()> {
+        self.check_doc(cx)?;
+        self.keep_draft(cx);
+        let blockers = self.install_handoff_blockers(cx);
+        ensure!(blockers.is_empty(), "请先处理：{}", blockers.join("\\n"));
+        ensure!(
+            self.save_enabled && self.save_thread.is_none() && self.save_retry_after.is_none(),
+            "请先解决工作台保存问题"
+        );
+        let p = &mut self.settings_panel.updates;
+        let handoff = p.handoff.as_ref().context("请先重新核验并定位安装文件")?;
+        ensure!(
+            p.downloaded
+                .as_ref()
+                .is_some_and(|file| handoff.matches_download(file)),
+            "安装包已变更，请重新准备"
+        );
+        let asset = handoff.asset.clone();
+        let path = handoff.path.clone();
+        p.handoff_saving = true;
+        p.handoff_saved = false;
+        p.handoff_status = Some((
+            "正在重新核验安装文件、原子保存工作台数据并读回验证；请勿退出或修改任务。".into(),
+            true,
+        ));
+        self.sync_layout();
+        let store = self.store.clone();
+        let dir = home();
+        self.dirty = false;
+        // Reuse the only coalesced save worker slot so autosave cannot race
+        // with this dedicated, verified snapshot of exactly the current Store.
+        self.save_thread = Some(thread::spawn(move || {
+            release::verify_install_handoff(&dir, &asset, &path, &AtomicBool::new(false))?;
+            store.save_verified_handoff(&dir)
+        }));
+        Ok(())
+    }
+    pub(crate) fn handoff_save_in_progress(&self) -> bool {
+        self.settings_panel.updates.handoff_saving
+    }
+    pub(crate) fn handoff_save_completed(&mut self, failed: bool) {
+        let p = &mut self.settings_panel.updates;
+        if !p.handoff_saving {
+            return;
+        }
+        p.handoff_saving = false;
+        let current = p
+            .handoff
+            .as_ref()
+            .is_some_and(|h| p.downloaded.as_ref().is_some_and(|d| h.matches_download(d)));
+        p.handoff_saved = !failed && !self.dirty && current;
+        p.handoff_status = Some((
+            if p.handoff_saved {
+                "工作台数据已原子保存并逐字节读回验证。最后检查通过才能正常退出；安装包仍未执行。"
+                    .into()
+            } else {
+                "保存或重新校验失败，或保存期间工作台数据发生变化；不能确认安全退出，请重新准备。"
+                    .into()
+            },
+            p.handoff_saved,
+        ));
+    }
+    pub(crate) fn invalidate_handoff_save_proof(&mut self) {
+        let p = &mut self.settings_panel.updates;
+        if p.handoff_saved {
+            p.handoff_saved = false;
+            p.handoff_status = Some((
+                "工作台数据已有新的保存操作。为防止旧状态证明误用，请重新完成安装交接保存。".into(),
+                false,
+            ));
+        }
+    }
+    fn finish_guarded_handoff(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        self.check_doc(cx)?;
+        self.keep_draft(cx);
+        let p = &self.settings_panel.updates;
+        ensure!(
+            p.handoff_saved
+                && p.handoff
+                    .as_ref()
+                    .is_some_and(|h| p.downloaded.as_ref().is_some_and(|d| h.matches_download(d))),
+            "请先重新校验并验证本地数据保存"
+        );
+        let blockers = self.install_handoff_blockers(cx);
+        ensure!(
+            blockers.is_empty() && !self.dirty && self.save_thread.is_none(),
+            "安全退出条件发生变化：{}",
+            blockers.join("\\n")
+        );
+        ensure!(
+            self.save_enabled && self.save_retry_after.is_none(),
+            "工作台未确认安全保存"
+        );
+        self.stop_update_watch_on_close();
+        self.cancel_runtime_operation_on_close();
+        ensure!(
+            !self.dirty && self.save_thread.is_none(),
+            "退出前数据发生变化，请重新保存"
+        );
+        // There is exactly one Studio window, no attached agents/terminals,
+        // no pending jobs or unsaved documents, and read-back verified data.
+        // GPUI removes this window normally; on_window_closed handles quit.
+        self.settings_panel.updates.handoff_saved = false;
+        w.remove_window();
+        Ok(())
+    }
+
     fn save_for_install_handoff(&mut self, cx: &mut C) -> Result<()> {
         self.check_doc(cx)?;
         ensure!(self.save_enabled, "会话保存不可用，请先解决数据目录问题");
@@ -1032,21 +1234,86 @@ impl Studio {
     }
     fn install_handoff_card(&self, cx: &C) -> Div {
         let blockers = self.install_handoff_blockers(cx);
+        let p = &self.settings_panel.updates;
         let mut d = card().child(section_title(
             "退出准备检查",
             "Studio 不会强制退出、杀进程、自动运行 MSI 或覆盖正在运行的文件。",
         ));
         if blockers.is_empty() {
-            d=d.child(hint("当前 Studio 未检测到未保存编辑、活动任务、终端或正在保存的数据。此检查不代表其他独立 OMP 进程已经退出。"));
+            d=d.child(hint("当前 Studio 未检测到未保存编辑、运行或连接的会话、终端或正在保存的数据。此检查不代表其他独立 OMP / Studio 进程已经退出。"));
         } else {
-            for blocker in blockers {
-                d = d.child(text(blocker).text_color(rgb(RED)));
+            for blocker in &blockers {
+                d = d.child(text(blocker.clone()).text_color(rgb(RED)));
             }
         }
-        d.child(row().child(action(cx,"update-handoff-save","保存会话草稿与布局",|s,_,cx|s.save_for_install_handoff(cx)))
-            .child(action(cx,"update-handoff-files","前往文件页",|s,_,_|{s.page=Files;Ok(())}))
-            .child(action(cx,"update-handoff-terminal","前往终端",|s,_,_|{s.page=Shell;Ok(())})))
-            .child(hint("打开已校验目录后，使用右上角关闭按钮正常退出所有 Studio 窗口及其他 OMP 进程，再从文件管理器双击 MSI（核对发布者/签名）或把 ZIP 解压到新目录。无需终端命令。"))
+        d = d
+            .child(
+                row()
+                    .child(action(
+                        cx,
+                        "update-handoff-save",
+                        "保存会话草稿与布局",
+                        |s, _, cx| s.save_for_install_handoff(cx),
+                    ))
+                    .child(action(
+                        cx,
+                        "update-handoff-files",
+                        "前往文件页",
+                        |s, _, _| {
+                            s.page = Files;
+                            Ok(())
+                        },
+                    ))
+                    .child(action(
+                        cx,
+                        "update-handoff-terminal",
+                        "前往终端",
+                        |s, _, _| {
+                            s.page = Shell;
+                            Ok(())
+                        },
+                    )),
+            )
+            .when(!self.agents.is_empty(), |d| {
+                d.child(action(
+                    cx,
+                    "update-handoff-disconnect",
+                    "断开全部明确空闲的 OMP 会话",
+                    |s, _, _| s.disconnect_idle_runtime_agents(),
+                ))
+            });
+        if cfg!(windows)
+            && let Some(file) = p
+                .downloaded
+                .as_ref()
+                .filter(|f| f.asset.is_studio_package())
+        {
+            let ready = blockers.is_empty() && !p.handoff_saving;
+            d=d.child(card().child(section_title("已验证安装文件的安全退出交接","先定位并保存，再由你单独确认正常退出，关闭后手动启动安装；Studio 不会执行安装包。"))
+                .child(pill(file.asset.name.clone()))
+                .child(hint(release::user_path(&file.path)))
+                .child(mono(file.asset.digest.clone()))
+                .when(ready && p.handoff.is_none() && !p.handoff_confirm,|d|d.child(action(cx,"guarded-handoff-prepare","准备已校验安装文件并安全退出",|s,_,_|{
+                    s.settings_panel.updates.handoff_confirm=true;Ok(())
+                })))
+                .when(p.handoff_confirm,|d|d.child(card().child(title("确认准备安装交接？"))
+                    .child(hint("请先结束其他独立 Studio 和 OMP 进程（Studio 无法识别全部外部进程）。下一步只重新校验并在 Windows 文件管理器选中文件，不执行 MSI、不解压 ZIP；请勿在退出前启动安装。"))
+                    .child(row().child(action(cx,"guarded-handoff-prepare-cancel","取消",|s,_,_|{s.settings_panel.updates.handoff_confirm=false;Ok(())}))
+                        .when(ready,|d|d.child(action(cx,"guarded-handoff-prepare-confirm","确认校验并定位文件",|s,_,cx|s.begin_guarded_handoff(cx)))))))
+                .when(p.handoff.is_some() && !p.handoff_saved && !p.handoff_saving && ready,|d|d.child(action(cx,"guarded-handoff-verified-save","保存工作台并读回验证",|s,_,cx|s.begin_guarded_handoff_save(cx))))
+                .when(p.handoff_saving,|d|d.child(pill("正在核验安装文件并保存工作台…")))
+                .when(p.handoff_saved && ready,|d|d.child(card().child(title("已完成保存验证，准备正常退出？"))
+                    .child(hint("确认最后一次退出后，Studio 正常关闭。等待所有相关进程退出后，在文件管理器手动打开 MSI（核对发布者和签名）或把 ZIP 解压到新目录。若文件之后被改动，请重新核验。"))
+                    .child(action(cx,"guarded-handoff-exit-confirm","正常退出 Studio（不执行安装包）",|s,w,cx|s.finish_guarded_handoff(w,cx)))))
+                .when(p.handoff.is_some() && !p.handoff_saving,|d|d.child(action(cx,"guarded-handoff-abandon","取消退出准备（保留下载文件）",|s,_,_|{
+                    let p=&mut s.settings_panel.updates;p.handoff=None;p.handoff_saved=false;p.handoff_status=None;Ok(())
+                })))
+                .when(p.handoff_status.is_some(),|d|{
+                    let (status,ok)=p.handoff_status.as_ref().unwrap();
+                    d.child(text(status.clone()).text_color(rgb(if *ok{GREEN}else{RED})))
+                }));
+        }
+        d.child(hint("若不使用安全退出交接，仍可打开已校验目录，使用窗口关闭按钮正常退出所有 Studio 窗口及其他 OMP 进程，再从文件管理器双击 MSI（核对发布者/签名）或把 ZIP 解压到新目录。无需终端命令。"))
     }
     pub(super) fn studio_update_view(&self, cx: &C) -> Div {
         let p = &self.settings_panel.updates;

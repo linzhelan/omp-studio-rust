@@ -456,6 +456,11 @@ impl Studio {
         w.on_window_should_close(cx, move |_, cx| {
             handle
                 .update(cx, |studio, cx| {
+                    if studio.handoff_save_in_progress() {
+                        studio.info("正在核验安装文件和保存工作台，请等待验证完成或失败后再退出。");
+                        cx.notify();
+                        return false;
+                    }
                     // A fork temporarily owns the native Agent on a worker
                     // thread; do not exit before it is reaped and its new
                     // journal identity is either registered or rejected.
@@ -715,8 +720,10 @@ impl Studio {
                 }
             }
             if self.dirty || self.save_thread.as_ref().is_some_and(|t| t.is_finished()) {
+                let handoff_finished = self.handoff_save_in_progress()
+                    && self.save_thread.as_ref().is_some_and(|t| t.is_finished());
                 self.usage_stale |= self.dirty;
-                redraw |= self.save();
+                redraw |= self.save() || handoff_finished;
             }
         }
         if matches!(self.page, Home | Usage)
@@ -777,6 +784,7 @@ impl Studio {
             } else {
                 self.save_retry_after = None;
             }
+            self.handoff_save_completed(failed);
             self.report(result);
             return failed;
         }
@@ -800,6 +808,7 @@ impl Studio {
         {
             return failed;
         }
+        self.invalidate_handoff_save_proof();
         self.sync_layout();
         let store = self.store.clone();
         self.dirty = false;
