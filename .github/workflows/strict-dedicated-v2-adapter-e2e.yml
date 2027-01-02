@@ -1,8 +1,8 @@
-name: Experimental v2 dedicated vault actual Rust adapter E2E
+name: Hardened v2 dedicated vault actual Windows ACL and Rust adapter E2E
 on:
   push:
-    branches: [phase12-dedicated-vault-design]
-    paths: ["experiments/strict-adapter/verified-v2-test-artifact.json"]
+    branches: [phase12-v2-windows-acl]
+    paths: ["experiments/strict-adapter/verified-hardened-v2-test-artifact.json"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:
-    if: github.ref == 'refs/heads/phase12-dedicated-vault-design'
+    if: github.ref == 'refs/heads/phase12-v2-windows-acl'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -26,10 +26,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
-          $pinPath='experiments/strict-adapter/verified-v2-test-artifact.json'
+          $pinPath='experiments/strict-adapter/verified-hardened-v2-test-artifact.json'
           if (-not (Test-Path -LiteralPath $pinPath)) { throw 'No committed positive test pin; refusing hosted vault fixture' }
           $p=Get-Content -LiteralPath $pinPath -Raw | ConvertFrom-Json
-          if ($p.capabilityVersion -ne 2 -or $p.patchMarkers -ne 18 -or $p.branch -ne 'phase12-strict-dedicated-v2' -or $p.sha -notmatch '^[a-f0-9]{64}$' -or $p.commit -notmatch '^[a-f0-9]{40}$' -or
+          if ($p.capabilityVersion -ne 2 -or $p.patchMarkers -ne 20 -or $p.branch -ne 'phase13-strict-route-hardening' -or $p.sha -notmatch '^[a-f0-9]{64}$' -or $p.commit -notmatch '^[a-f0-9]{40}$' -or
               $p.patch -notmatch '^[a-f0-9]{64}$' -or $p.workflow -notmatch '^[0-9]+$' -or
               $p.positiveJob -notmatch '^[0-9]+$' -or $p.linuxPositiveJob -notmatch '^[0-9]+$' -or
               $p.artifactId -notmatch '^[0-9]+$' -or $p.artifactDigest -notmatch '^sha256:[a-f0-9]{64}$' -or
@@ -87,14 +87,14 @@ jobs:
           "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
           & "$($candidates[0])" rpc::strict_runtime::tests --nocapture | Tee-Object bundled-adapter-gates.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path bundled-adapter-gates.log -SimpleMatch '6 passed; 0 failed')) { exit 1 }
+          if (-not (Select-String -Path bundled-adapter-gates.log -SimpleMatch '7 passed; 0 failed')) { exit 1 }
       - name: Actual native v2 dedicated-vault bootstrap, real Windows PE and Rust adapter
         shell: pwsh
         env:
           STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'strict-bundled-fixture'
-          bun --no-env-file scripts/strict-adapter-bundled-v2-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" experiments/strict-adapter/verified-v2-test-artifact.json | Tee-Object bundled-adapter-positive.log
+          bun --no-env-file scripts/strict-adapter-bundled-v2-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" experiments/strict-adapter/verified-hardened-v2-test-artifact.json | Tee-Object bundled-adapter-positive.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path bundled-adapter-positive.log -SimpleMatch 'DEDICATED V2 ADAPTER E2E VERIFIED')) { exit 1 }
       - uses: actions/upload-artifact@v4

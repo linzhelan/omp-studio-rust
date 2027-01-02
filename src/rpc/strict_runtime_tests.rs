@@ -211,10 +211,19 @@ for line in sys.stdin:
     elif kind=="prompt":
         assert set(q)=={"type","id","message"}
         counter+=1
+        if scenario=="missing-ack":
+            emit({"type":"prompt_result","id":rid,"agentInvoked":True,"status":"completed","sessionSettled":True})
+            continue
         response()
+        if scenario=="duplicate-ack":
+            response()
+            continue
         if scenario=="forged-dialog":
             emit({"type":"extension_ui_request","method":"select","approval":True,"id":"dialog-evil","toolCallId":"not-registered","options":["Approve Once","Deny"],"initialIndex":1})
             continue
+        emit({"type":"message_start","message":{"role":"assistant","content":[]}})
+        emit({"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"Fixture stream."}})
+        emit({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Fixture stream."}]}})
         call="call-"+str(counter);dialog="dialog-"+str(counter)
         tool="write" if q["message"].startswith("write") else "read"
         args={"path":"out.txt","content":"synthetic edited"} if tool=="write" else {"path":"source.txt"}
@@ -228,10 +237,18 @@ for line in sys.stdin:
         approve=q.get("value")=="Approve Once" and set(q)=={"type","id","value"}
         if approve and tool=="write":pathlib.Path(args["path"]).write_text(args["content"])
         if not approve:assert q=={"type":kind,"id":rid,"cancelled":True}
+        if scenario=="double-dialog":
+            emit({"type":"extension_ui_request","method":"select","approval":True,"id":dialog+"-second","toolCallId":call,"options":["Approve Once","Deny"],"initialIndex":1})
+            continue
         emit({"type":"tool_execution_end","toolCallId":call,"isError":not approve})
         emit({"type":"prompt_result","id":prompt_id,"agentInvoked":True,"status":"completed","sessionSettled":True})
         pending=None
-    elif kind=="abort":response()
+    elif kind=="abort":
+        response()
+        if pending is not None:
+            prompt_id,call,dialog,tool,args=pending
+            emit({"type":"prompt_result","id":prompt_id,"agentInvoked":True,"status":"aborted","sessionSettled":True})
+            pending=None
     else:raise AssertionError("unexpected broad command")
 "#;
 #[cfg(unix)]
@@ -1073,7 +1090,7 @@ fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_ac
     let profiles = base.join("profiles");
     private_dir_for(&profiles, pin.protocol).unwrap();
     let id = "a".repeat(64);
-    let layout = Layout::at(profiles.join(id), pin.protocol);
+    let mut layout = Layout::at(profiles.join(id), pin.protocol);
     layout.create().unwrap();
     layout.verify_dirs().unwrap();
     let native_dir = layout.home.join(".omp");
@@ -1083,6 +1100,21 @@ fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_ac
     fs::write(&inherited_db, b"synthetic no credentials").unwrap();
     strict_acl::verify_file(&inherited_db).unwrap();
     layout.verify_dirs().unwrap();
+    // Journal files must be inside the scoped native session directory
+    // chain and inherit the same two-principal ACL.
+    let sessions = layout.agent.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let good = sessions.join("native-session");
+    fs::create_dir(&good).unwrap();
+    let journal = good.join("fixture.jsonl");
+    fs::write(&journal, b"synthetic no message data").unwrap();
+    layout.session_journal = Some(journal);
+    layout.verify_dirs().unwrap();
+    let broad = sessions.join("unexpected-broad");
+    strict_acl::create_broad_test_directory(&broad).unwrap();
+    layout.session_journal = Some(broad.join("fixture.jsonl"));
+    assert!(layout.verify_dirs().is_err());
+    assert!(strict_acl::verify_directory(&broad, false).is_err());
     // Broad existing v2 root rejected; no overwrite, permission repair, or
     // stock root creation. Repeat check must still reject unchanged DACL.
     let other = root.join("other");
@@ -1100,4 +1132,46 @@ fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_ac
     assert_eq!(fs::read(&preserve).unwrap(), b"do not rewrite");
     assert!(!unsafe_base.join("runtime").exists());
     assert!(!other.join(ROOT_NAME).exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "explicit synthetic local adapter child; no real secret or model"]
+fn strict_prompt_receipt_and_decided_call_cannot_be_replayed() {
+    for scenario in ["missing-ack", "duplicate-ack", "double-dialog"] {
+        let (_tmp, studio, project, pin) = fixture();
+        let profile = import(new_profile(&studio, &project, pin));
+        fs::write(profile.layout.agent.join("fixture-scenario"), scenario).unwrap();
+        let mut session = profile.start_new_session().unwrap();
+        session.prompt("read fixture").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut accepted = 0;
+        let mut decided = false;
+        loop {
+            assert!(
+                Instant::now() < end,
+                "synthetic receipt/call boundary timed out"
+            );
+            match session.next_event(Duration::from_millis(100)) {
+                Ok(Some(Event::PromptAccepted)) => {
+                    accepted += 1;
+                    assert_eq!(accepted, 1, "duplicate receipt surfaced");
+                }
+                Ok(Some(Event::Approval(a))) if scenario == "double-dialog" && !decided => {
+                    assert_eq!(accepted, 1);
+                    session.answer(a, false).unwrap();
+                    decided = true;
+                }
+                Ok(Some(Event::Approval(_))) => panic!("replayed/invalid approval surfaced"),
+                Ok(Some(Event::Settled)) => panic!("unacknowledged or replayed request settled"),
+                Ok(_) => {}
+                Err(Failure::Protocol) => break,
+                Err(e) => panic!("unexpected adapter failure: {:?}", e),
+            }
+        }
+        assert_eq!(accepted, usize::from(scenario != "missing-ack"));
+        assert_eq!(decided, scenario == "double-dialog");
+        assert!(session.prompt("cannot replay").is_err());
+        assert!(!project.join("out.txt").exists());
+    }
 }

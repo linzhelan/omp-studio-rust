@@ -364,6 +364,17 @@ fn sensitive_if_exists(path: &Path, protocol: VaultProtocol) -> Result<()> {
     let _ = (path, protocol);
     Ok(())
 }
+fn under_private_dir(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+            .starts_with(PathBuf::from(root.to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
 fn overlaps(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -789,6 +800,7 @@ struct Manifest {
 }
 struct Layout {
     protocol: VaultProtocol,
+    session_journal: Option<PathBuf>,
     root: PathBuf,
     agent: PathBuf,
     home: PathBuf,
@@ -806,6 +818,7 @@ impl Layout {
     fn at(root: PathBuf, protocol: VaultProtocol) -> Self {
         Self {
             protocol,
+            session_journal: None,
             agent: root.join("agent"),
             home: root.join("home"),
             config: root.join("config"),
@@ -863,6 +876,38 @@ impl Layout {
             let config = self.home.join(".omp");
             private_existing_for(&config, self.protocol, false)?;
             no_overlay(&config, true)?;
+        }
+        // The native get_state validated the exact new journal destination.
+        // Recheck its known directory ancestor chain/DACL without traversing
+        // unrelated history or reading any journal bytes.
+        if self.protocol == VaultProtocol::DedicatedV2 {
+            if let Some(file) = &self.session_journal {
+                let sessions = child_path(
+                    &self
+                        .agent
+                        .join("sessions")
+                        .canonicalize()
+                        .map_err(|_| Failure::Profile)?,
+                )?;
+                let mut current = child_path(
+                    &file
+                        .parent()
+                        .ok_or(Failure::Profile)?
+                        .canonicalize()
+                        .map_err(|_| Failure::Profile)?,
+                )?;
+                if !under_private_dir(&current, &sessions) {
+                    return Err(Failure::Profile);
+                }
+                loop {
+                    private_existing_for(&current, self.protocol, false)?;
+                    if under_private_dir(&sessions, &current) {
+                        break;
+                    }
+                    current = current.parent().ok_or(Failure::Profile)?.to_owned();
+                }
+                sensitive_if_exists(file, self.protocol)?;
+            }
         }
         // Database and mutable sidecars are native-created under the protected
         // agent directory. Verify their actual DACL before sensitive operations.
