@@ -1,0 +1,44 @@
+# Phase12 设计：首次使用即具备独立 OS vault，不触及普通 OMP
+
+**这是独立后续协议设计，不是 Phase11 已实现能力。** Phase11 实验 runtime 和 host pin 已经验证专用 profile 的严格 status/import/approved-file RPC，但只支持已有 stock OS master（不能自己创建）。普通用户没有该槽时 Phase11 必须 fail closed；不应要求用户把 master 放到文件、环境变量或命令行，也不应为了获得一个槽去暗中触发普通 OMP `auth key`。Phase11 保持不变。Phase12 需要新的 runtime source、实际 hosted bundle proof、实际 host E2E、单独发布与 pin 审核。无 Phase12 proof 不启用。
+
+## 1. 明确 opt-in 与身份
+
+用户选择“创建新的专用严格配置”后，宿主生成与 Phase11 相同的强随机 64 lowercase hex public profile ID；review 显示本地项目、严格 endpoint、选定 provider/model、model context/output limits 和新的**独立 OS 凭据槽**。提示本次会在系统凭据库中创建随机加密 master，不改普通 OMP；master 由 runtime CSPRNG 生成，用户无需输入。确认是一次性 `BootstrapReview`；取消在任何创建前生效。后台 worker 不通过聊天/一般 InputState/日志保存密钥。
+
+v2 新独立 runtime 中唯一严格 slot：`{service:'sh.omp.studio.strict',name:'profile-v2:'+id}`；既有 stock slot service/name 从未用于任何 marked strict v2 操作。通过 fingerprint 区别 v1/v2 实验 二进制，**不**通过缺少 env 选择 stock/global 回退。普通 OMP 不变。现有专用 profile 如有记录，以其明确 manifest release/hash/schema 决定允许的 runtime/协议，不能把 v1 DB copy/relabel 成 v2。新建/恢复分别 review，同一个已核验 profile ID+project+endpoint 对应的 exact runtime，不自动迁移、重复 import 或复用失败 ID。
+
+宿主 layout：`<studio-home>/strict-managed-v1/profiles/<id>/agent`（实际 PI_CODING_AGENT_DIR），owner root/profile/agent canonical；host `studio.lock` held through whole profile lifecycle。Native 需要验证 agent leaf、parent 与 ID、无 reparse/symlink/overlay、agent 尚未初始化，使用独立 sibling reservation lock，不能与 host lock 误判冲突。v2 marker 与 sealed database challenge 要验证 id+protocol+dedicated slot scope；任何旧 v1 DB、错误 slot、错误 project/identity 都拒绝。
+
+## 2. Exact argv/status/ready
+
+Native fresh bootstrap（marker env ABSENT, no stdin）：
+
+```text
+omp auth bootstrap --require-encryption --studio-strict-id <id> --create-dedicated-vault
+```
+
+要求全新空 agent dir，exclusive durable reservation 同一 ID，明确检查两个时点 slot absent，runtime cryptographic random 32 bytes，写入唯一新 slot，读回验证，再使用该 key 初始化 sealed DB challenge；Bun.secrets.set 是 upsert 不是原子 CAS；唯一随机 ID + native/host exclusive file lock 对 cooperating processes 避免竞争，不声称阻挡恶意 same-user 进程。遇到存在值、vault unavailable/throw、可疑 marker/path、竞争、无法 readback、初始化不完整，拒绝并不暴露值。成功 stdout empty, stderr exact new marker 待 native implementation 固定。不能让用户在 bootstrap 结果不明的情况下录入 key。
+
+既有 v2 专用 profile status/import/RPC env 仅 profile ID marker（跟随同一 verified runtime；env_clear/strict sterilization unchanged）：
+`OMP_STUDIO_STRICT_PROFILE_ID=<id>`，`PI_CODING_AGENT_DIR=<canonical dedicated agent>`。
+
+`auth studio-strict-status --require-encryption` closed stdin、bounded exact one JSON line、stderr empty：
+```json
+{"type":"studio_strict_status","capabilityVersion":2,"profileId":"<id>","status":"ready_for_encrypted_import","keyStorage":"dedicated_os_vault_verified","capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}}
+```
+Native 检查 exact physical DB marker/challenge/schema/slot identity/live key；ready 不要求已录入模型 key。Rust v2 pin 必须精确接受 v2 status，不允许在 v2 失败后再试 v1 status/import。已有 import protocol `auth import --require-encryption -` bounded JSON stdin only，v2 成功 marker 待 native 固定（若和 v1 marker 同文字也必须先有 v2 status 和 pin）。每次 import/read/write/prompt/approve 都重新核验 scoped vault; `ready.studioStrict` 必须 capabilityVersion:2、keyStorage:dedicated_os_vault_verified、profileId、mode、provider/model/sessionId、activeTools 精确匹配 actual `get_state`。不开放 shell/MCP/extension/slash/ordinary runtime fallback。
+
+## 3. 失败与不确定结果
+
+Vault absent 且 OS 可用才允许新 bootstrap；错误／不可读／已有专用槽均不允许自动覆盖。后端不能安全区分 absent 与 unavailable 时，写后 readback/sealed challenge 任何错误即不确认，绝不放宽。确认失败或进程 EOF/kill/timeout 可能已写入专用 vault slot 或不完整 DB，保留目录与 identity、明确展示“结果未确认，未采集密钥”，不重试相同 ID、不创建下一 profile（直到新的用户明示 review）、不自动删除（可能是已有有效槽）。不删除未知 OS 槽，不执行 stock key rotation，不自动从已有 v1/普通 DB 导入任何 material。显式删除/清理 orphan 必须另行设计与验证，不属于本阶段。
+
+## 4. 验收（必须真实运行）
+
+1. Native actual Windows bundled PE 在明确 disposable hosted Windows runner 中使用独立随机 profile IDs；先确认没有本次专用槽，无需写 stock slot。Bootstrap 后实测 scoped slot 确实创建，v2 status/ready exact schema，stock slot 未被使用/修改；两个 fresh profiles slot 独立，错 ID、旧 v1 challenge、复制 DB 到另一 ID、已存在槽、重试同 ID、路径 reparse/overlay，全部拒绝。两条 profile 加密 master 字节必须不同，测试只比较不输出。不读任何真实用户 vault。OS slot unavailable/changed/remove/revoke 后 status/import/prompt/pending write 必须拒绝。
+2. Native hosted Linux 仅 runner temp 独立 D-Bus Secret Service/gnome-keyring session，不能借用户 D-Bus；独立正向/失效试验，不因 Linux native proof 就启用 Linux 宿主功能。
+3. Fixture 内唯一 fake model endpoint localhost OpenAI-compatible，精确 key/header、真实 SSE、读/写逐次 approval+deny、vault loss 导致批准中的写入和下一 inference 拒绝，0 外部 proxy 尝试、无明文 synthetic key/master in DB/config/log/argv/env。测试 wrapper 只清理本次随机创建且已验证拥有的 synthetic slots，绝不删除未知值。
+4. Native packaged proof 完整绿色后，再用 exact artifact/approved provenance 的 Windows Rust adapter worker 实际 `Manager::install_verified`、native v2 bootstrap、不需要预置 stock master、typed status、masked secret input、approved read/write/session close/reopen (新 UUID，原历史不伪造)、vault unavailable and close/abort. UI 使用实际 adapter fixture，确认、取消、错误状态、明确单次批准，未开放真实用户 credentials 前通过独立真实 UI smoke。
+5. Phase11 已发布实验 runtime 与 stock binary/profile 不覆盖、普通 workflow 无变化；Phase12 使用独立 tag、hash/size/source/promotion records。未来只有经审核的 v2 exact release metadata 可供 explicit install，实际 integrated GUI lifecycle 再决定 launch/key gate，unsigned experimental artifact 明确告知；无硬网络/OS 同用户 isolation 宣称。
+
+当前阶段仅协议设计；native agent 实现与 actual hosted evidence 尚未完成。
