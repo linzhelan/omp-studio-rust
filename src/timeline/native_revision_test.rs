@@ -1,6 +1,18 @@
 //! Native fixture exercises actual rendered recovery/redo buttons and worker barriers.
 //! Never runs a model or opens the regular profile.
-use super::*;
+// Explicit imports avoid GPUI's procedural `test` macro; this is the
+// standard Rust test starting a genuine native Application.
+use super::{Current, RevisionDirection, ReviewData, Snapshot, snapshot};
+use crate::{Store, Studio, StudioAssets, composer_keys, home};
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    AnyWindowHandle, Application, AsyncApp, Bounds, Div, Entity, Stateful, Timer,
+    TitlebarOptions, WindowBounds, WindowOptions, div, prelude::*, px, size,
+};
+use gpui_component::{Root, Theme, ThemeMode};
+use serde_json::Value as V;
+use std::{path::{Path, PathBuf}, time::Duration};
+use uuid::Uuid;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
