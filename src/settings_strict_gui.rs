@@ -1,14 +1,18 @@
 //! Isolated strict-profile onboarding prototype. The release gate is deliberately
 //! independent of the runtime pin gate. No ordinary Studio input/state/Agent is
 //! given an API key or the managed profile. Test-only native fixture uses the
-//! actual fail-closed adapter with a pinned synthetic process, never real vault.
+//! actual fail-closed adapter with synthetic isolated profiles; the Windows
+//! fixture uses a disposable hosted OS-vault slot, never user credentials.
 use super::*;
 use crate::rpc::strict_runtime::{
     self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, Selection,
 };
 use crate::strict_route_presets::StrictRoutePreset;
 
-const GUI_RELEASE_APPROVED: bool = false;
+// Independent approval of the exact Phase14 setup GUI and its actual
+// Windows hosted proof: 5c2b8ed9 / run 53239803159. Runtime build policy,
+// fixed pin, profile status and explicit key consent still all apply.
+const GUI_RELEASE_APPROVED: bool = true;
 type StrictResult<T> = std::result::Result<T, Failure>;
 
 pub(super) fn release_available() -> bool {
@@ -23,6 +27,12 @@ pub(super) fn status_card(cx: &C) -> Div {
         .child(hint("仅适用于精确审核的专用 OMP 运行时、独立配置和受支持的 OpenAI Chat Completions 接口；不迁移现有凭据，也不自动启用或回退到普通 OMP。"))
         .child(hint("严格模式当前仅允许项目内文件读取和写入、逐次审批；无 shell、MCP、Skills、扩展或 OAuth。并不是操作系统级沙箱。"))
         .child(hint(strict::availability_text()))
+        .when(available, |d| {
+            d.child(text("Windows x64 可选严格模式（实验预览）").text_color(rgb(GREEN)))
+                .child(hint(
+                    "先验证安装专用运行时，再单独审核项目、模型地址和加密凭据库；不会自动下载、创建配置、采集密钥或启动模型。",
+                ))
+        })
         .when(!available, |d| {
             d.child(text("尚未启用图形化密钥录入与严格会话").text_color(rgb(DIM)))
                 .child(hint("工作台不会采集 API Key，也不会自动修改普通 OMP 的系统凭据槽。"))
