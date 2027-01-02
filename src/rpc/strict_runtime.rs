@@ -847,36 +847,6 @@ impl Layout {
         ] {
             private_existing_for(path, self.protocol, true)?;
         }
-        Ok(())
-    }
-    fn verify(&self) -> Result<()> {
-        self.verify_dirs()?;
-        // Only the deterministic model/config files for the explicitly
-        // reviewed route are allowed. No dotenv, alternate model definitions,
-        // brokers, arbitrary settings or extension overlays.
-        for path in [&self.agent, &self.home, &self.config, &self.sterile] {
-            if path == &self.agent {
-                if let Some(route) = &self.route {
-                    route.verify(path)?;
-                    no_overlay_with(path, true, |_, name| {
-                        Ok(matches!(name, "models.yml" | "config.yml"))
-                    })?;
-                    continue;
-                }
-            }
-            no_overlay(path, true)?;
-        }
-        // Native global config root is HOME/.omp for this isolated HOME.
-        if self
-            .home
-            .join(".omp")
-            .try_exists()
-            .map_err(|_| Failure::Profile)?
-        {
-            let config = self.home.join(".omp");
-            private_existing_for(&config, self.protocol, false)?;
-            no_overlay(&config, true)?;
-        }
         // The native get_state validated the exact new journal destination.
         // Recheck its known directory ancestor chain/DACL without traversing
         // unrelated history or reading any journal bytes.
@@ -921,6 +891,36 @@ impl Layout {
             self.root.join("studio.lock"),
         ] {
             sensitive_if_exists(&file, self.protocol)?;
+        }
+        Ok(())
+    }
+    fn verify(&self) -> Result<()> {
+        self.verify_dirs()?;
+        // Only the deterministic model/config files for the explicitly
+        // reviewed route are allowed. No dotenv, alternate model definitions,
+        // brokers, arbitrary settings or extension overlays.
+        for path in [&self.agent, &self.home, &self.config, &self.sterile] {
+            if path == &self.agent {
+                if let Some(route) = &self.route {
+                    route.verify(path)?;
+                    no_overlay_with(path, true, |_, name| {
+                        Ok(matches!(name, "models.yml" | "config.yml"))
+                    })?;
+                    continue;
+                }
+            }
+            no_overlay(path, true)?;
+        }
+        // Native global config root is HOME/.omp for this isolated HOME.
+        if self
+            .home
+            .join(".omp")
+            .try_exists()
+            .map_err(|_| Failure::Profile)?
+        {
+            let config = self.home.join(".omp");
+            private_existing_for(&config, self.protocol, false)?;
+            no_overlay(&config, true)?;
         }
         Ok(())
     }

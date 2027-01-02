@@ -1,0 +1,17 @@
+{
+  "sha": "112aab338288abe6371eaaad9f338966b8879eff7ebea7a09498b4e0abb7c092",
+  "size": 394693632,
+  "workflow": "53234495662",
+  "commit": "a34452b829c9434a3017e5ca05f020ebfcea7f3c",
+  "sourceTree": "4e79fe49034ebc9523c8f2b57ce6dac40e3ad83f",
+  "patch": "5e03757afd7c7a93d55864b2c15922cc45eb7d68f9c8bd8a47b5a8bae4f45f47",
+  "upstream": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+  "positiveJob": "164856088465",
+  "linuxPositiveJob": "164855608412",
+  "artifactId": "18438658995",
+  "artifactDigest": "sha256:c50e6995fc1ef3afb5489603381f71af59a5828ce814e87d8fe8824e25122e08",
+  "artifactName": "experimental-strict-route-hardened-v2-omp-windows-x64-no-release",
+  "branch": "phase13-strict-route-hardening",
+  "capabilityVersion": 2,
+  "patchMarkers": 20
+}
