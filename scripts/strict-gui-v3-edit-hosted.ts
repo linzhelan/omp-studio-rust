@@ -1,4 +1,4 @@
-/** Actual unsigned Phase16 candidate native exact edit GUI. Hosted disposable runner ONLY.
+/** Actual unsigned marker27 candidate native exact edit GUI. Hosted disposable runner ONLY.
  * The verified unsigned CI binary is a test fixture, never an approved product
  * pin. No user account/vault, no production configuration or real model calls.
  * Actual native dedicated per-profile slot creation; never provision stock.
@@ -13,18 +13,18 @@ check(process.platform==="win32"&&env.RUNNER_OS==="Windows"&&env.GITHUB_ACTIONS=
   env.RUNNER_ENVIRONMENT==="github-hosted"&&env.STUDIO_DISPOSABLE_HOSTED_PROBE==="1",
   "Explicit disposable hosted Windows runner required");
 const [assetArg,evidenceArg,testArg,mode]=process.argv.slice(2);
-check(mode==="v3-edit-ui"&&assetArg&&evidenceArg&&testArg,"Explicit Phase16 exact edit fixture required");
+check(mode==="v3-edit-ui"&&assetArg&&evidenceArg&&testArg,"Explicit marker27 exact edit fixture required");
 const sessionFlow=true;
 const temp=fs.realpathSync(env.RUNNER_TEMP!), workspace=fs.realpathSync(env.GITHUB_WORKSPACE!);
 const exe=fs.realpathSync(assetArg!), evidencePath=fs.realpathSync(evidenceArg!), test=fs.realpathSync(testArg!);
 const within=(root:string,file:string)=>{const relative=path.relative(root,file);return relative!==""&&!path.isAbsolute(relative)&&relative.split(path.sep)[0]!=="..";};
 check(within(temp,exe)&&within(temp,evidencePath)&&within(workspace,test),"Only hosted runner candidate and tracked Studio build allowed");
 const expected={
-  sha:"f0be8d515d5592e42daf08dccb9af05631ab8110ead3360ca3875ebd3864cc36",
-  size:394760704,
-  commit:"02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
-  workflow:"53268130507",upstream:"7b1cdd452dae9650787ed1a42058ea1ee646d643",
-  patch:"bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12",patchMarkers:26
+  sha:"043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae",
+  size:394761216,
+  commit:"36ccb299434ee461fa3a13d80471ec1be97802bd",
+  workflow:"53272813521",upstream:"7b1cdd452dae9650787ed1a42058ea1ee646d643",
+  patch:"bea03cb0b561e83565d4e26126f5d5a6e65b846f1e9c34511c81e34b4b8f5dde",patchMarkers:27
 };
 const evidence=JSON.parse(fs.readFileSync(evidencePath,"utf8"));
 check(evidence.workflowCommit===expected.commit&&String(evidence.workflowRun)===expected.workflow&&
@@ -202,7 +202,7 @@ try{
     modelDirectoryRequests, blockedProxyRequests, syntheticCredentialScan:"no persisted fake/master",
     realUserCredentials:false, productionGate:false, restrictedSession:sessionFlow, oneEmptyRequestNoRetry:true, actualExactEditReview:true,exactEditBeforeSha256:hashText(editBefore),exactEditAfterSha256:hashText(editAfter)
   },null,2));
-  console.log("BUNDLED V3 EXACT EDIT GUI VERIFIED: exact unsigned Phase16 PE fixture, dedicated per-profile vault, masked import, complete one-time before/after approval, deny/stale/success, vault refusal and no stock changes.");
+  console.log("BUNDLED V3 EXACT EDIT GUI VERIFIED: exact unsigned marker27 PE fixture, dedicated per-profile vault, masked import, complete one-time before/after approval, deny/stale/success, vault refusal and no stock changes.");
 }finally{
   try{
     if(attempted&&slot&&master){

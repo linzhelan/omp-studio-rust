@@ -1,4 +1,4 @@
-name: Actual Phase16 Rust host GUI exact edit on unsigned native CI artifact
+name: Actual hardened v3 host GUI exact edit on unsigned marker27 CI artifact
 on:
   push:
     branches: [phase16-v3-host-gui-edit]
@@ -18,32 +18,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Require exact unsigned verified Phase16 artifact provenance, never release
+      - name: Require exact unsigned verified marker27 artifact provenance, never release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
           $repo=$env:GITHUB_REPOSITORY
-          $c=gh api "repos/$repo/git/commits/02dba12f3f2f0b68cd6117656a1aaf54a62c3f14" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $c.tree.sha -ne '8fe66a883fd138186e8450c5e094fe59c379a370') { throw 'Exact source tree mismatch' }
-          $r=gh api "repos/$repo/actions/runs/53268130507" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $r.status -ne 'completed' -or $r.conclusion -ne 'success' -or $r.head_sha -ne '02dba12f3f2f0b68cd6117656a1aaf54a62c3f14' -or $r.head_branch -ne 'phase16-strict-literal-edit') { throw 'Exact native source run not green' }
-          foreach ($j in @(@{id='164962219258';name='cross-build'},@{id='164962219453';name='linux-build'},@{id='164962631612';name='windows-native'},@{id='164962780014';name='linux-positive'},@{id='164963240777';name='windows-positive'})) {
+          $c=gh api "repos/$repo/git/commits/36ccb299434ee461fa3a13d80471ec1be97802bd" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $c.tree.sha -ne 'de8a8396624dd7dfde4f2c8c9423525cde38f936') { throw 'Exact source tree mismatch' }
+          $r=gh api "repos/$repo/actions/runs/53272813521" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.status -ne 'completed' -or $r.conclusion -ne 'success' -or $r.run_attempt -ne 2 -or $r.head_sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd' -or $r.head_branch -ne 'phase17-strict-edit-explicit-once') { throw 'Exact native source run not green' }
+          foreach ($j in @(@{id='164978427657';name='cross-build'},@{id='164978428507';name='linux-build'},@{id='164978426655';name='windows-native'},@{id='164978465437';name='linux-positive'},@{id='164978993319';name='windows-positive'})) {
             $job=gh api "repos/$repo/actions/jobs/$($j.id)" | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53268130507' -or $job.name -ne $j.name -or $job.conclusion -ne 'success' -or $job.status -ne 'completed') { throw "Exact native proof failed: $($j.name)" }
+            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53272813521' -or $job.name -ne $j.name -or $job.conclusion -ne 'success' -or $job.status -ne 'completed') { throw "Exact native proof failed: $($j.name)" }
           }
-          $artifact=gh api "repos/$repo/actions/artifacts/18453721486" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'experimental-phase16-strict-edit-omp-windows-x64-no-release' -or $artifact.digest -ne 'sha256:30ca6948452f0406e817b8db79e2ab0bb4c95e6f40aaaaf127858831b0709f68' -or "$($artifact.workflow_run.id)" -ne '53268130507' -or $artifact.workflow_run.head_sha -ne '02dba12f3f2f0b68cd6117656a1aaf54a62c3f14') { throw 'Exact unsigned Windows artifact provenance mismatch' }
-          $zip=Join-Path $env:RUNNER_TEMP 'phase16-verified-candidate.zip'
-          curl.exe --disable --fail --location --proto '=https' --proto-redir '=https' --max-time 600 --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o $zip "https://api.github.com/repos/$repo/actions/artifacts/18453721486/zip"
-          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '30ca6948452f0406e817b8db79e2ab0bb4c95e6f40aaaaf127858831b0709f68') { throw 'Candidate ZIP fingerprint mismatch' }
-          $root=Join-Path $env:RUNNER_TEMP 'phase16-fixture'
+          $artifact=gh api "repos/$repo/actions/artifacts/18454918122" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'experimental-phase17-strict-edit-once-omp-windows-x64-no-release' -or $artifact.digest -ne 'sha256:30fc9193b9056d35ee01530ad4729c47cdf890e2a8c9802e69a2dba96b3327ae' -or "$($artifact.workflow_run.id)" -ne '53272813521' -or $artifact.workflow_run.head_sha -ne '36ccb299434ee461fa3a13d80471ec1be97802bd') { throw 'Exact unsigned Windows artifact provenance mismatch' }
+          $zip=Join-Path $env:RUNNER_TEMP 'marker27-verified-candidate.zip'
+          curl.exe --disable --fail --location --proto '=https' --proto-redir '=https' --max-time 600 --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o $zip "https://api.github.com/repos/$repo/actions/artifacts/18454918122/zip"
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '30fc9193b9056d35ee01530ad4729c47cdf890e2a8c9802e69a2dba96b3327ae') { throw 'Candidate ZIP fingerprint mismatch' }
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
           Expand-Archive -LiteralPath $zip -DestinationPath $root
           $files=@(Get-ChildItem -LiteralPath $root -File)
           if ($files.Count -ne 2) { throw 'Unexpected candidate files' }
           $exe=Join-Path $root 'omp-windows-x64.exe'
-          if ((Get-Item -LiteralPath $exe).Length -ne 394760704 -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'f0be8d515d5592e42daf08dccb9af05631ab8110ead3360ca3875ebd3864cc36') { throw 'Exact candidate PE fingerprint mismatch' }
+          if ((Get-Item -LiteralPath $exe).Length -ne 394761216 -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne '043b83e2563972deb9106b0ab364f3c0f239de2589901e51ef8b7dcfef7220ae') { throw 'Exact candidate PE fingerprint mismatch' }
           Remove-Item -LiteralPath $zip
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
@@ -79,7 +79,7 @@ jobs:
         env:
           STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
         run: |
-          $root=Join-Path $env:RUNNER_TEMP 'phase16-fixture'
+          $root=Join-Path $env:RUNNER_TEMP 'marker27-fixture'
           bun --no-env-file scripts/strict-gui-v3-edit-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" v3-edit-ui | Tee-Object v3-host-native.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path v3-host-native.log -SimpleMatch 'BUNDLED V3 EXACT EDIT GUI VERIFIED')) { exit 1 }

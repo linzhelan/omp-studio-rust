@@ -163,19 +163,19 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 });
-// Exact unsigned ephemeral Phase16 artifact, never a production/release pin.
+// Exact unsigned ephemeral marker27 artifact, never a production/release pin.
 #[cfg(all(test, windows))]
 const V3_WINDOWS_FIXTURE_PIN: ReleasePin = ReleasePin {
-    release: "fixture-only-phase16-exact-edit",
-    source_commit: "02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
+    release: "fixture-only-phase17-exact-once",
+    source_commit: "36ccb299434ee461fa3a13d80471ec1be97802bd",
     file_name: "omp-fixture-v3-windows-x64.exe",
     asset_name: "omp-windows-x64.exe",
     release_url: "",
-    size: 394760704,
+    size: 394761216,
     sha256: [
-        0xf0, 0xbe, 0x8d, 0x51, 0x5d, 0x55, 0x92, 0xe4, 0x2d, 0xaf, 0x08, 0xdc, 0xcb, 0x9a, 0xf0,
-        0x56, 0x31, 0xab, 0x81, 0x10, 0xea, 0xd3, 0x36, 0x0c, 0xa3, 0x87, 0x5e, 0xbd, 0x38, 0x64,
-        0xcc, 0x36,
+        0x04, 0x3b, 0x83, 0xe2, 0x56, 0x39, 0x72, 0xde, 0xb9, 0x10, 0x6b, 0x0a, 0xb3, 0x64, 0xf3,
+        0xc0, 0xf2, 0x39, 0xde, 0x25, 0x89, 0x90, 0x1e, 0x51, 0xef, 0x8b, 0x7d, 0xcf, 0xef, 0x72,
+        0x20, 0xae,
     ],
     published_provenance_reviewed: false,
     vault_lifecycle_reviewed: false,
