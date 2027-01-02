@@ -54,11 +54,56 @@ async fn wait_request(
             }
         })?;
         if let Some(binding) = found {
+            println!("approval fixture: runtime request {}", binding.id());
             return Ok(binding);
         }
         Timer::after(Duration::from_millis(100)).await;
     }
     anyhow::bail!("local fixture request did not arrive: {id}")
+}
+async fn prepare_main_draft(
+    main: AnyWindowHandle,
+    studio: &Entity<Studio>,
+    i: usize,
+    binding: &UiRequestBinding,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let key = (i, binding.id().to_owned());
+    for _ in 0..80 {
+        let prepared = main.update(cx, |_, w, cx| -> Result<bool> {
+            let field = {
+                let s = studio.read(cx);
+                ensure!(
+                    s.agents
+                        .get(&i)
+                        .is_some_and(|a| a.state.matches_request(binding)),
+                    "main request cancelled or replaced"
+                );
+                s.chat_approvals
+                    .get(&key)
+                    .filter(|d| d.binding() == binding)
+                    .and_then(|d| d.probe_field("value", false))
+            };
+            let Some(field) = field else {
+                return Ok(false);
+            };
+            // A user edit of the actual main-window field, not a seeded draft.
+            // The identical runtime request must have a distinct popout field.
+            field.update(cx, |f, cx| {
+                f.set_value("main-window-only unsent draft", w, cx)
+            });
+            Ok(true)
+        })??;
+        if prepared {
+            println!("approval fixture: main native draft {}", binding.id());
+            return Ok(());
+        }
+        Timer::after(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!(
+        "actual main native form was not initialized for request {}",
+        binding.id()
+    )
 }
 async fn wait_draft(
     pop: AnyWindowHandle,
@@ -74,11 +119,25 @@ async fn wait_draft(
                 .is_some_and(|d| d.binding() == binding))
         })??;
         if ready {
+            println!("approval fixture: detached native draft {}", binding.id());
             return Ok(());
         }
         Timer::after(Duration::from_millis(100)).await;
     }
-    anyhow::bail!("actual detached native form was not initialized")
+    let (active, draft_id) = pop.update(cx, |root, w, cx| -> Result<_> {
+        Ok((
+            w.is_window_active(),
+            panel(root, cx)?
+                .read(cx)
+                .approval_draft
+                .as_ref()
+                .map(|d| d.binding().id().to_owned()),
+        ))
+    })??;
+    anyhow::bail!(
+        "actual detached native form was not initialized for request {} (active={active}, draft={draft_id:?})",
+        binding.id()
+    )
 }
 fn edit_pop<F>(pop: AnyWindowHandle, cx: &mut AsyncApp, f: F) -> Result<()>
 where
@@ -134,9 +193,22 @@ async fn exercise(
         Timer::after(Duration::from_millis(100)).await;
     }
     let pop = pop.context("independent native window did not open")?;
+    main.update(cx, |_, w, _| w.activate_window())?;
+    Timer::after(Duration::from_millis(500)).await;
     let binding = wait_request(main, studio, i, "input", None, cx).await?;
+    prepare_main_draft(main, studio, i, &binding, cx).await?;
+    pop.update(cx, |_, w, _| w.activate_window())?;
+    Timer::after(Duration::from_millis(500)).await;
     wait_draft(pop, &binding, cx).await?;
     edit_pop(pop, cx, |p, w, cx| {
+        let field = p
+            .approval_draft_mut(&binding, cx)?
+            .probe_field("value", false)
+            .context("detached native input field missing")?;
+        ensure!(
+            field.read(cx).value().to_string().is_empty(),
+            "main approval draft leaked into detached window"
+        );
         set_field(p, &binding, "value", false, "local answer", w, cx)?;
         p.submit_approval(&binding, w, cx);
         ensure!(p.error.is_empty(), "native input submit failed");
