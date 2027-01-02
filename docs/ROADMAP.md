@@ -183,7 +183,10 @@ cargo build --release --locked
 - [x] 0.1.11 正式主分支完整 Windows/Linux、安装包、0.1.10 实际升级、发布文件完整流式校验。[正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d47743c8) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670471) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53277670495)。
 - [ ] 下一轮：独立严格 v3 精确编辑可复现运行时及独立生产选项审核；未通过前不改变当前生产 v2。
 
-### 0.1.12 最终候选（本地恢复后）
-- [ ] [最终完整门禁与发行](FINAL-RELEASE-GATE.md)：当前整合源码格式、部分预检通过；仍须完整本地五项、实际 Windows/Linux 原生验收、升级和发行完整校验。
-- [ ] 新版复杂原生审批、宽目录分页、可信外部 IDE、存储核对、可选系统通知及严格编辑只读审核重新整体验收。
-- [ ] 物理多 DPI/实际用户 IME、付费商业模型与原生协议不支持的能力如实列出，不降低权限检查或虚构结果；严格只读审核不是恢复写入。
+### 0.1.12 Windows 预览（已发布）
+
+- [x] [最终完整门禁与发行](FINAL-RELEASE-GATE.md)：本地五项、同一精确 SHA 的 Windows/Linux 五项及原生验收、实际 MSI 安装卸载、0.1.11→0.1.12 升级与实际公开文件完整摘要均通过。
+- [x] 复杂原生主/独立窗口审批、宽目录分页、可信外部 IDE、快照存储核对、可选系统通知、严格 v3 精确编辑及只读审查已纳入发布；Windows Shell API、严格编辑和入口、Linux 原生复杂表单与14项官方运行时验证均通过。Windows 实际外部 IDE GUI 待真实设备补验。
+- [ ] 物理多 DPI、真实用户中文 IME、完整 macOS 运行及商业模型账号待实际设备/账号条件验收；严格模式认证逆操作暂无原生协议支持，不能绕过权限。此发行不声称实现或通过未获支持/未实测的全部扩展能力。
+
+[正式下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-bea1974b) · [Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53299106397) · [Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53299106277)。

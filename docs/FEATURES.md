@@ -387,11 +387,11 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 实际非测试打包程序的绿色可选 v2 strict 入口：[设置截图](screenshots/windows-0111-production-strict-settings.png)、[初始验证窗口](screenshots/windows-0111-production-strict-entry.png)、[结果 JSON](screenshots/windows-0111-production-strict-result.json)。证据 artifact18457876204 SHA256 46b6bef15e4edfeaa37d2a7ab578fb0864fff09298f4b74ed55761fe9e3682f5；实际 exe SHA256 C8E7455B5BDDFD24928A7542D33D43B7AEA3DBD6CD7C6B24DB2B30306F39DD36，实际入口点击、正常退出、出站阻止、零 proxy/vault 数、无自动下载或配置创建、合成项目与固定 Runtime 不变。严格 v3 仍未启用；用户实际物理 DPI/IME/商业账号未实测。
 - [0.1.11 正式预览与下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-d47743c8) 两个实际公开文件完整流式读取并独立 SHA256 匹配：MSI205725696 bytes SHA45ef90dcfff533cabc5ed1aee0beacdb804e1fe509b5094806e81150afd402e6；ZIP209441726 bytes SHAed91dc0994868a98eb2e8c3692840c4574e83153fbe0bee57f04aff9c12f3f77；SHA256SUMS188 bytes SHAd6369e5a1dc7f7080a5c6ef6a2ff722b9b01eac2baafd474ffa0395ef16456ed。
 
-### 0.1.12 最终本地候选（未发布）
+### 0.1.12 Windows 预览（已发布）
 
-- [真实原生复杂审批](APPROVAL-DIALOGS.md)：主窗口与独立窗口同一到达身份、显式表单/多选/取消、旧协议回退。此前原始源码常规测试通过；恢复源码需以最终本地测试及实际 native fixture 重验。
-- [可选后台系统通知](SYSTEM-NOTIFICATIONS.md)：默认关闭，真实后台会话状态及不含敏感内容的固定文字；应用内通知仍为权威。实际 Windows Shell API 接受及删除尚待验收，并不等价于横幅实际显示。
-- [宽目录分页](FILE-TREE-PAGING.md)、[可信外部 IDE](EXTERNAL-EDITOR.md)、[快照存储核对](SNAPSHOT-STORAGE.md) 已本地整合；宽目录此前独立 10/10 真实扫描和状态测试通过，恢复源须重新测试；快照恢复版实际文件独立测试 2/2 通过。外部 IDE 一次明确选择、程序身份与普通文本文件核对后打开，不运行项目命令。
-- 严格 v3 最后一次已真实核验的编辑仅作有界只读审查，不提供自动恢复或重放。当前可信原生协议没有独立认证的逆操作，保留普通模式实际快照恢复，不伪造严格模式写回能力。
-- [候选性能及最终发行门禁](FINAL-RELEASE-GATE.md)：独立候选性能静态合同 4/4、YAML/bash 静态验证通过；固定上一版 0.1.11 升级基线，普通推送不发布、只允许精确 SHA 的双平台成功后明确发布。实际新版本候选性能/GUI/安装升级待最终验证。
-- 恢复候选的 Windows GNU 独立类型预检采用固定 Rust 1.101.0 与项目锁定依赖，真实 editor/storage/notification backend 生产代码全部通过，editor/storage 测试类型也通过，50 项依赖版本/校验一致；不算 Windows 真实 GUI、安装或运行验收。
+- [最终验收、安装包与校验](FINAL-RELEASE-GATE.md)；源提交 `bea1974b34e916a3fc2a55eb8dfb7a63f235b131`。双平台五项门禁、Linux 264/0/31、Windows 250/0/30、真实原生验收、Windows 安装卸载与 0.1.11 升级保留配置、发行文件完整下载及摘要全部通过。
+- [真实原生复杂审批](APPROVAL-DIALOGS.md)：主窗口与独立窗口同一到达身份、独立草稿、显式表单/多选/取消、旧协议回退；Linux 真实窗口和精确本地 stdio 应答通过。
+- [可选后台系统通知](SYSTEM-NOTIFICATIONS.md)：默认关闭、真实后台状态、不含敏感内容；Windows Shell API 接受/清除通过，不等于实际用户系统横幅展示。
+- [宽目录分页](FILE-TREE-PAGING.md)、[可信外部 IDE](EXTERNAL-EDITOR.md)、[快照存储核对](SNAPSHOT-STORAGE.md)：整合编译及常规测试通过；可信编辑器需明确选择并核对程序、项目与普通文本文件，不执行项目命令。Windows 用户实际外部 IDE 调用未实测。
+- 严格 v3 最后一次真实核验的编辑只读审查，真实 Windows 严格回归通过；没有独立认证逆操作，不提供严格模式恢复写入或重放，普通模式保留安全快照恢复。
+- [候选性能及发行门禁](FINAL-RELEASE-GATE.md)：实际 Windows 性能、真实双平台原生测试和发布工件完整校验均通过；未覆盖物理多 DPI、真实用户中文 IME、macOS 完整运行及真实商业账户。
