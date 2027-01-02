@@ -2240,6 +2240,9 @@ impl WindowsGuiFixture {
     pub(crate) fn session_flow(&self) -> bool {
         self.session_flow
     }
+    pub(crate) fn uses_dedicated_vault(&self) -> bool {
+        self.pin.protocol == VaultProtocol::DedicatedV2
+    }
     pub(crate) fn revoke_fixture_vault(&self) -> anyhow::Result<()> {
         anyhow::ensure!(disposable_hosted() && self.session_flow);
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));

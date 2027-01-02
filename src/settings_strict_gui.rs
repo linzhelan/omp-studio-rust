@@ -643,6 +643,7 @@ impl Dialog {
                     Ok(handle) => {
                         let project = route.project.clone();
                         let revoke = fixture.clone();
+                        let expect_empty = fixture.uses_dedicated_vault();
                         self.handoff = true;
                         fixture.record("session_window_open", 0);
                         cx.spawn(async move |_, cx| {
@@ -650,6 +651,7 @@ impl Dialog {
                                 handle,
                                 cx,
                                 project,
+                                expect_empty,
                                 move || revoke.revoke_fixture_vault(),
                             )
                             .await;

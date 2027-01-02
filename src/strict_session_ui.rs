@@ -27,6 +27,8 @@ use std::{
 
 const RELEASE_APPROVED: bool = false;
 const DISPLAY_TEXT: usize = 64 * 1024;
+const EMPTY_OUTPUT_HINT: &str =
+    "模型没有返回内容，自动重试已停止。此轮结束后可手动决定是否再次发送。";
 const MAX_HISTORY: usize = 80;
 const MAX_HISTORY_BYTES: usize = 512 * 1024;
 const MAX_REVIEW_RAW: usize = 64 * 1024;
@@ -796,9 +798,8 @@ impl Dialog {
                     );
                 }
                 UiEvent::EmptyOutput => {
-                    self.error_hint = Some(
-                        "模型没有返回内容，自动重试已停止。此轮结束后可手动决定是否再次发送。",
-                    );
+                    self.error_hint = Some(EMPTY_OUTPUT_HINT);
+                    self.add("运行时", EMPTY_OUTPUT_HINT.into());
                 }
                 UiEvent::Settled => {
                     self.finish_partial(None);
@@ -1514,6 +1515,7 @@ pub(crate) async fn verify_hosted_session_window(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
     project: PathBuf,
+    expect_empty: bool,
     revoke: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
@@ -1646,6 +1648,31 @@ pub(crate) async fn verify_hosted_session_window(
         Ok(())
     })??;
     println!("actual hosted native strict text delta and final message verified");
+    if expect_empty {
+        prompt(handle, &dialog, cx, "ADAPTER_EMPTY").await?;
+        wait_for(handle, &dialog, cx, |d| {
+            d.phase == Phase::Ready && d.error_hint == Some(EMPTY_OUTPUT_HINT)
+        })
+        .await?;
+        Timer::after(Duration::from_millis(400)).await;
+        handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+            let d = dialog.read(cx);
+            ensure!(
+                d.phase == Phase::Ready && d.error_hint == Some(EMPTY_OUTPUT_HINT),
+                "empty-output warning lost or automatic retry started"
+            );
+            ensure!(
+                d.rows
+                    .iter()
+                    .any(|r| r.title == "运行时" && r.text == EMPTY_OUTPUT_HINT),
+                "typed empty-output warning absent"
+            );
+            Ok(())
+        })??;
+        println!(
+            "actual native GUI empty-output warning persisted after settled; next prompt only explicit"
+        );
+    }
     prompt(handle, &dialog, cx, "ADAPTER_READ").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.phase == Phase::Busy && d.review.is_some()
