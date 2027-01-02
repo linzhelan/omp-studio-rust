@@ -983,6 +983,7 @@ pub struct ReviewData {
     pub recorded: usize,
     pub completed: bool,
     pub notice: String,
+    plain_folder: bool,
 }
 impl ReviewData {
     pub fn loading(root: PathBuf, id: String, dir: PathBuf, notice: String) -> Self {
@@ -994,6 +995,7 @@ impl ReviewData {
             recorded: 0,
             completed: false,
             notice,
+            plain_folder: false,
         }
     }
     pub fn load(root: &Path, dir: &Path, id: &str) -> Result<Self> {
@@ -1115,7 +1117,40 @@ impl ReviewData {
             recorded: snap.before.entries.len(),
             completed,
             notice,
+            plain_folder: snap.version == 2,
         })
+    }
+    /// Line links are deliberately narrower than current-file browsing.
+    /// A read-only/conflicted review cannot claim historical coordinates.
+    pub fn can_locate(&self, path: &Path) -> bool {
+        self.completed
+            && self
+                .changes
+                .iter()
+                .any(|c| c.path == path && c.current == Current::Ready && c.after.text().is_some())
+    }
+    pub fn navigation_text(&self, path: &Path) -> Result<&str> {
+        ensure!(
+            self.can_locate(path),
+            "此差异只读或已冲突，不能定位历史行号"
+        );
+        let expected = self
+            .changes
+            .iter()
+            .find(|c| c.path == path)
+            .and_then(|c| c.after.text())
+            .context("此差异没有新版本文本")?;
+        if self.plain_folder {
+            // Re-evaluate ordinary-folder exclusions and safe ancestor/handle
+            // checks before reading any formerly recorded path. No recovery
+            // or writes are invoked; only the existing scoped-read helper.
+            let current = plain::read_recovery(&self.project, path)?;
+            ensure!(
+                current.text() == Some(expected),
+                "当前磁盘内容与差异的新版本不一致"
+            );
+        }
+        Ok(expected)
     }
     pub fn counts(&self) -> (usize, usize, usize) {
         self.changes

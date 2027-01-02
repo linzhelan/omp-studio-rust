@@ -1,9 +1,11 @@
 // Native GPUI task-change review, with explicit confirmation for verified
 // single-file and batch recovery. The engine is independent of the UI.
 mod diff;
+mod navigation;
 mod snapshot;
 use super::*;
 use diff::{CodeLine, DiffPreview, DiffRow, Mark, visible_cell};
+pub(super) use navigation::{verified_document, verify_editor};
 pub use snapshot::Snapshot;
 use snapshot::{Change, Current, ReviewData, State};
 use std::collections::BTreeSet;
@@ -43,7 +45,76 @@ impl ChangeFilter {
     }
 }
 
-fn diff_cell(line: Option<&CodeLine>, left: bool, wrap: bool) -> Div {
+#[derive(Clone)]
+struct DiffSource {
+    review: Uuid,
+    patch: Uuid,
+    path: PathBuf,
+}
+#[derive(Clone, Copy)]
+enum DiffLocation {
+    Row { split: bool, index: usize },
+    FirstNearby,
+}
+impl DiffLocation {
+    fn line(self, preview: &DiffPreview) -> Option<usize> {
+        match self {
+            Self::Row { split, index } => preview.new_line_at(split, index),
+            Self::FirstNearby => preview.first_new_line,
+        }
+    }
+}
+#[derive(Clone)]
+struct DiffJump {
+    source: DiffSource,
+    location: DiffLocation,
+    line: usize,
+}
+impl DiffSource {
+    fn jump(&self, preview: &DiffPreview, location: DiffLocation) -> Option<DiffJump> {
+        Some(DiffJump {
+            source: self.clone(),
+            location,
+            line: location.line(preview)?,
+        })
+    }
+}
+impl DiffJump {
+    fn id(&self) -> String {
+        let index = match self.location {
+            DiffLocation::Row { split, index } => format!("{split}-{index}"),
+            DiffLocation::FirstNearby => "first".into(),
+        };
+        format!("diff-jump-{}-{index}", self.source.patch)
+    }
+}
+fn line_gutter(number: String, gutter: u32, jump: Option<DiffJump>, cx: &C) -> AnyElement {
+    let cell = mono(number)
+        .text_size(px(11.))
+        .text_right()
+        .w(px(45.))
+        .h_full()
+        .flex_shrink_0()
+        .pr_2()
+        .bg(rgb(gutter));
+    if let Some(jump) = jump {
+        click(cx, jump.id(), move |s, w, cx| {
+            s.open_diff_jump(&jump, w, cx)
+        })
+        .flex_shrink_0()
+        .child(cell.text_color(rgb(BLUE)).underline())
+        .into_any_element()
+    } else {
+        cell.text_color(rgb(DIM)).into_any_element()
+    }
+}
+fn diff_cell(
+    line: Option<&CodeLine>,
+    left: bool,
+    wrap: bool,
+    jump: Option<DiffJump>,
+    cx: &C,
+) -> Div {
     let (number, sign, content, no_newline, fg, bg, gutter) = match line {
         Some(line) => {
             let (sign, fg, bg, gutter) = match line.mark {
@@ -79,17 +150,7 @@ fn diff_cell(line: Option<&CodeLine>, left: bool, wrap: bool) -> Div {
         .min_h(px(23.))
         .bg(rgb(bg))
         .when(left, |d| d.border_r_1().border_color(rgb(LINE)))
-        .child(
-            mono(number)
-                .text_size(px(11.))
-                .text_right()
-                .w(px(45.))
-                .h_full()
-                .flex_shrink_0()
-                .pr_2()
-                .bg(rgb(gutter))
-                .text_color(rgb(DIM)),
-        )
+        .child(line_gutter(number, gutter, jump, cx))
         .child(
             mono(sign)
                 .w(px(16.))
@@ -111,7 +172,13 @@ fn diff_cell(line: Option<&CodeLine>, left: bool, wrap: bool) -> Div {
         })
 }
 
-fn split_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
+fn split_diff(
+    preview: &DiffPreview,
+    page: usize,
+    wrap: bool,
+    source: Option<&DiffSource>,
+    cx: &C,
+) -> Div {
     let mut panel = col().gap_0().min_w_0().border_1().border_color(rgb(LINE));
     panel = panel.child(
         row()
@@ -153,7 +220,13 @@ fn split_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
             );
         }
     }
-    for line in preview.rows.iter().skip(start).take(DIFF_PAGE_SIZE) {
+    for (index, line) in preview
+        .rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(DIFF_PAGE_SIZE)
+    {
         panel = panel.child(match line {
             DiffRow::Hunk(header) => mono(header)
                 .px_2()
@@ -169,14 +242,26 @@ fn split_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
                     d.style().align_items = Some(AlignItems::Stretch);
                     d
                 })
-                .child(diff_cell(old.as_ref(), true, wrap))
-                .child(diff_cell(new.as_ref(), false, wrap)),
+                .child(diff_cell(old.as_ref(), true, wrap, None, cx))
+                .child(diff_cell(
+                    new.as_ref(),
+                    false,
+                    wrap,
+                    source.and_then(|s| s.jump(preview, DiffLocation::Row { split: true, index })),
+                    cx,
+                )),
         });
     }
     panel
 }
 
-fn unified_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
+fn unified_diff(
+    preview: &DiffPreview,
+    page: usize,
+    wrap: bool,
+    source: Option<&DiffSource>,
+    cx: &C,
+) -> Div {
     col()
         .gap_0()
         .min_w_0()
@@ -186,22 +271,44 @@ fn unified_diff(preview: &DiffPreview, page: usize, wrap: bool) -> Div {
             preview
                 .unified
                 .split_terminator('\n')
+                .enumerate()
                 .skip(page * DIFF_PAGE_SIZE)
                 .take(DIFF_PAGE_SIZE)
-                .map(|line| {
+                .map(|(index, line)| {
                     let (fg, bg) = match line.chars().next() {
                         Some('+') => (GREEN, 0xeaf8ee),
                         Some('-') => (RED, 0xffeff0),
                         Some('@') => (BLUE, TINT),
                         _ => (INK, 0xffffff),
                     };
-                    mono(visible_cell(line))
-                        .px_2()
+                    let number = preview
+                        .new_line_at(false, index)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let jump = source.and_then(|s| {
+                        s.jump(
+                            preview,
+                            DiffLocation::Row {
+                                split: false,
+                                index,
+                            },
+                        )
+                    });
+                    row()
+                        .gap_0()
+                        .items_start()
                         .min_w_0()
                         .bg(rgb(bg))
-                        .text_color(rgb(fg))
-                        .when(wrap, |d| d.whitespace_normal().line_clamp(8))
-                        .when(!wrap, |d| d.truncate())
+                        .child(line_gutter(number, GRAY, jump, cx))
+                        .child(
+                            mono(visible_cell(line))
+                                .px_2()
+                                .min_w_0()
+                                .flex_1()
+                                .text_color(rgb(fg))
+                                .when(wrap, |d| d.whitespace_normal().line_clamp(8))
+                                .when(!wrap, |d| d.truncate()),
+                        )
                 }),
         )
 }
@@ -376,20 +483,38 @@ impl Studio {
             change.before.text().is_some() || change.after.text().is_some(),
             "此文件没有可浏览的文本记录"
         );
-        let line = if review.patch_path.as_deref() == Some(path) {
-            review
-                .patch
-                .as_ref()
-                .and_then(|p| p.first_new_line)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        // The existing editor performs unsaved-draft, project confinement, and
-        // symlink checks before replacing the editor state. The actual current
-        // disk file is opened, not historical text; its line may have moved.
-        self.open_file(path, line, w, cx)?;
+        // Ordinary current-file navigation intentionally makes no historical
+        // line claim; a modified buffer remains available without replacement.
+        self.open_file(path, 0, w, cx)?;
         self.enter_directory(path.parent().unwrap_or(Path::new("")).to_owned(), w, cx)
+    }
+
+    fn open_diff_jump(&mut self, jump: &DiffJump, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.page == Timeline, "代码审查已关闭，请重新选择");
+        let review = self.snapshot.as_ref().context("没有快照")?;
+        ensure!(
+            review.project == self.project
+                && review.request == jump.source.review
+                && review.patch_request == Some(jump.source.patch)
+                && review.patch_path.as_ref() == Some(&jump.source.path),
+            "快照或差异已改变，请重新选择"
+        );
+        let preview = review.patch.as_ref().context("差异还未加载")?;
+        ensure!(
+            jump.location.line(preview) == Some(jump.line),
+            "差异行已改变，请重新选择"
+        );
+        let expected = review.navigation_text(&jump.source.path)?.to_owned();
+        self.open_verified_review_line(&jump.source.path, &expected, jump.line, w, cx)?;
+        self.enter_directory(
+            jump.source
+                .path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_owned(),
+            w,
+            cx,
+        )
     }
 
     fn snapshot_origin(&self, id: &str) -> Option<(usize, usize)> {
@@ -503,6 +628,16 @@ impl Studio {
         let Some(preview) = &review.patch else {
             return hint("正在生成差异…");
         };
+        let source = review
+            .patch_path
+            .as_ref()
+            .zip(review.patch_request)
+            .filter(|(path, _)| review.can_locate(path))
+            .map(|(path, patch)| DiffSource {
+                review: review.request,
+                patch,
+                path: path.clone(),
+            });
         let split = wide && review.split && preview.aligned;
         let len = if split {
             preview.rows.len()
@@ -568,11 +703,31 @@ impl Studio {
                 .text_color(rgb(BLUE))
                 .child("复制差异"),
             );
+        if let Some(jump) = source
+            .as_ref()
+            .and_then(|s| s.jump(preview, DiffLocation::FirstNearby))
+        {
+            controls = controls.child(
+                click(cx, jump.id(), move |s, w, cx| {
+                    s.open_diff_jump(&jump, w, cx)
+                })
+                .p_1()
+                .text_color(rgb(BLUE))
+                .child("定位首处变更附近"),
+            );
+        }
         let mut panel = col().gap_2().min_w_0().child(controls);
+        if source.is_some() && preview.aligned {
+            panel = panel.child(hint("点击蓝色新侧行号定位当前文件；仅磁盘及编辑标签仍与差异新版本一致时跳转，不覆盖草稿。"));
+        } else if preview.aligned {
+            panel = panel.child(hint(
+                "此记录只读、已恢复或存在冲突；历史行号仅供查看，可打开当前文件。",
+            ));
+        }
         panel = panel.child(if split {
-            split_diff(preview, page, review.wrap_lines)
+            split_diff(preview, page, review.wrap_lines, source.as_ref(), cx)
         } else {
-            unified_diff(preview, page, review.wrap_lines)
+            unified_diff(preview, page, review.wrap_lines, source.as_ref(), cx)
         });
         panel = panel.child(hint(
             "单行最多显示 512 字符；长行可换行查看或复制有界差异。恢复仍使用完整快照。",

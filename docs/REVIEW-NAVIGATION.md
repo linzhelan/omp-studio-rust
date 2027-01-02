@@ -1,0 +1,8 @@
+# Historical diff line navigation
+
+- A completed review's still-current text rows support per-line new-side navigation in both side-by-side and unified hunks. Added and context lines use the native hunk's one-based new line number; deleted lines and metadata have no target. “定位首处变更附近” is a convenience, not a deletion-to-line mapping. “打开当前文件” remains a separate ordinary editor action and makes no historical line promise.
+- The selected review and patch request ID, project, path and line index are rechecked on click. The disk file must exactly match the recorded new text. For ordinary-folder reviews the existing safe scoped read rechecks root ancestry, ignore rules, and links before opening. A clean cached editor tab must also match the new text; stale or unsaved tabs/IME compositions are not displaced. No recovery or write is performed.
+- The user can still open the ordinary current file and return to review if historical navigation is unavailable. Completed-ready state is required; read-only, restored and known-conflict reviews retain their ordinary actions.
+- Isolated parser and Document tests cover native/Git hunk coordinates, insertion/deletion, malformed ranges, CRLF, no-newline markers, changed or deleted files, traversal, external links and dirty/stale editor state. A real ordinary-folder snapshot before/after fixture with two separated changes verifies both native diff views map to actual changed line 40; new ignore policy invalidates the already-visible link. No recovery or live user project was used. Full integrated GPUI build and actual GUI cursor placement are separate acceptance checks.
+
+Run production focused tests: `cargo test timeline::diff::tests` and `cargo test timeline::navigation::tests`.
