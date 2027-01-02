@@ -8,6 +8,8 @@ mod native_entries;
 #[cfg(test)]
 #[path = "rpc/recovery.rs"]
 mod recovery;
+#[path = "rpc/strict_runtime.rs"]
+pub(crate) mod strict_runtime;
 pub use native_entries::{EntryPage, EntrySelection};
 #[path = "rpc/native_fork.rs"]
 mod native_fork;
