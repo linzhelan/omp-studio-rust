@@ -1739,20 +1739,108 @@ pub fn install_skill(
     }
     Ok(())
 }
-pub fn toggle_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
-    let source = skill_dir(row, agent, project)?;
-    if !row.enabled {
-        let metadata = validate_native_skill(&source.join("SKILL.md"), &row.name)?;
-        ensure!(
-            metadata.enabled,
-            "SKILL.md frontmatter 已设置 enabled: false，请编辑确认后再启用目录"
-        );
+pub struct SkillActivationReview {
+    row: SkillRow,
+    agent: PathBuf,
+    project: PathBuf,
+    source: PathBuf,
+    target: PathBuf,
+    digest: String,
+    command_name: String,
+    stats: skill_update::Stats,
+}
+impl SkillActivationReview {
+    pub(crate) fn row(&self) -> &SkillRow {
+        &self.row
     }
+    pub(crate) fn command_name(&self) -> &str {
+        &self.command_name
+    }
+    pub(crate) fn stats(&self) -> (usize, u64, usize) {
+        (self.stats.files, self.stats.bytes, self.stats.executable_files)
+    }
+}
+pub fn prepare_skill_activation(agent: &Path, project: &Path, row: &SkillRow) -> Result<SkillActivationReview> {
+    ensure!(!row.enabled, "仅审核尚未开启的技能目录");
+    let scope = row.native.context("非原生技能")?;
+    let source = skill_dir(row, agent, project)?;
+    ensure!(source.file_name().and_then(|n| n.to_str()) == Some(row.name.as_str()),
+        "技能目录身份已改变，请刷新");
+    let target = skill_root(agent, project, scope, true, false)?.join(&row.name);
+    reject_existing_skill_target(&target)?;
+    let (digest, stats, metadata) = skill_update::activation_tree(&source, &row.name)?;
+    ensure!(metadata.enabled, "SKILL.md frontmatter 已设置 enabled: false，请编辑确认后再启用目录");
+    Ok(SkillActivationReview {
+        row: row.clone(), agent: agent.to_owned(), project: project.to_owned(), source, target,
+        digest, command_name: metadata.command_name, stats,
+    })
+}
+fn reject_existing_skill_target(target: &Path) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => bail!("目标已有同名技能，未覆盖"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => bail!("无法核验技能目标目录"),
+    }
+}
+/// Atomic no-replace move. A concurrent empty destination must not be
+/// overwritten. All supported platforms fail closed rather than emulate it
+/// with a check followed by a potentially clobbering rename.
+fn move_skill_no_replace(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let dst = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        ensure!(unsafe { libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) } == 0,
+            "无法无覆盖移动技能；目录可能已改变或文件系统不支持");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let dst = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        ensure!(unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) } == 0,
+            "无法无覆盖移动技能；目录可能已改变或文件系统不支持");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let src: Vec<u16> = source.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        ensure!(unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } != 0,
+            "无法无覆盖移动技能；目录可能已改变或文件系统不支持");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    bail!("当前平台没有核验过的无覆盖目录移动方式");
+    Ok(())
+}
+pub fn apply_skill_activation(agent: &Path, project: &Path, review: SkillActivationReview) -> Result<()> {
+    ensure!(agent == review.agent && project == review.project,
+        "项目或 OMP 配置目录已经改变，请重新审核");
+    let scope = review.row.native.context("非原生技能")?;
+    let source = skill_dir(&review.row, agent, project)?;
+    let target = skill_root(agent, project, scope, true, false)?.join(&review.row.name);
+    ensure!(source == review.source && target == review.target,
+        "技能来源或目标路径已改变，请重新审核");
+    reject_existing_skill_target(&target)?;
+    let (digest, _, metadata) = skill_update::activation_tree(&source, &review.row.name)?;
+    ensure!(digest == review.digest && metadata.command_name == review.command_name && metadata.enabled,
+        "技能内容、元数据或文件属性已经改变，请重新审核");
+    let root = skill_root(agent, project, scope, true, true)?;
+    ensure!(root.join(&review.row.name) == target, "技能目标目录已改变");
+    move_skill_no_replace(&source, &target)
+}
+pub fn toggle_skill(agent: &Path, project: &Path, row: &SkillRow) -> Result<()> {
+    // Activation deliberately has no unreviewed shortcut. Keep the existing
+    // disable path, including for skills whose metadata is no longer valid.
+    ensure!(row.enabled, "请先审核完整技能目录，再明确确认启用");
+    let source = skill_dir(row, agent, project)?;
     let root = skill_root(
         agent,
         project,
         row.native.context("非原生技能")?,
-        !row.enabled,
+        false,
         true,
     )?;
     let target = root.join(source.file_name().context("技能目录缺失")?);
@@ -2463,6 +2551,7 @@ mod tests {
             .remove(0);
         assert_eq!(row.command_name, "installed-folder");
         assert!(!row.frontmatter_enabled);
+        assert!(prepare_skill_activation(&agent, Path::new(""), &row).is_err());
         assert!(toggle_skill(&agent, Path::new(""), &row).is_err());
         fs::write(&file, "---\nname: missing-description\n---\nBody\n").unwrap();
         assert!(
@@ -2476,6 +2565,87 @@ mod tests {
             .is_err()
         );
         assert!(!agent.join(".studio-disabled-skills/invalid-skill").exists());
+    }
+    #[test]
+    fn skill_activation_review_requires_exact_tree_and_source_and_preserves_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        let project = temp.path().join("project");
+        let other_project = temp.path().join("other");
+        let source = temp.path().join("source");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other_project).unwrap();
+        fs::create_dir(&source).unwrap();
+        let skill_text = "---\nname: command-alias\ndescription: fixture\n---\nSynthetic content";
+        fs::write(source.join("SKILL.md"), skill_text).unwrap();
+        fs::write(source.join("companion.txt"), "before").unwrap();
+        install_skill(&agent,&project,Scope::Project,source.to_str().unwrap(),"fixture").unwrap();
+        install_skill(&agent,&other_project,Scope::Project,source.to_str().unwrap(),"fixture").unwrap();
+        let row = scan_skills(&agent,&project,Scope::Project,false).unwrap().remove(0);
+        let folder = row.file.parent().unwrap();
+        let companion = folder.join("companion.txt");
+        let target = project.join(".omp/skills/fixture");
+        assert!(toggle_skill(&agent,&project,&row).is_err());
+        let review=prepare_skill_activation(&agent,&project,&row).unwrap();
+        assert_eq!(review.command_name(),"command-alias");
+        assert_eq!(review.stats().0,2);
+        assert!(!target.exists());
+        fs::write(&companion,"changed").unwrap();
+        assert!(apply_skill_activation(&agent,&project,review).is_err());
+        assert_eq!(fs::read_to_string(&companion).unwrap(),"changed");
+        assert!(!target.exists());
+        let review=prepare_skill_activation(&agent,&project,&row).unwrap();
+        fs::write(&row.file,skill_text.replace("command-alias","changed-alias")).unwrap();
+        assert!(apply_skill_activation(&agent,&project,review).is_err());
+        let review=prepare_skill_activation(&agent,&project,&row).unwrap();
+        assert_eq!(review.command_name(),"changed-alias");
+        assert!(apply_skill_activation(&agent,&other_project,review).is_err());
+        assert!(other_project.join(".omp/.studio-disabled-skills/fixture/SKILL.md").exists());
+        let review=prepare_skill_activation(&agent,&project,&row).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"),"unrelated").unwrap();
+        assert!(apply_skill_activation(&agent,&project,review).is_err());
+        assert_eq!(fs::read_to_string(target.join("keep")).unwrap(),"unrelated");
+        fs::remove_dir_all(&target).unwrap();
+        // The primitive itself must never clobber even an empty destination.
+        fs::create_dir(&target).unwrap();
+        assert!(move_skill_no_replace(folder,&target).is_err());
+        assert!(folder.exists() && target.is_dir());
+        fs::remove_dir(&target).unwrap();
+        let review=prepare_skill_activation(&agent,&project,&row).unwrap();
+        apply_skill_activation(&agent,&project,review).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read_to_string(target.join("companion.txt")).unwrap(),"changed");
+        let active=scan_skills(&agent,&project,Scope::Project,true).unwrap().remove(0);
+        toggle_skill(&agent,&project,&active).unwrap();
+        assert!(folder.exists());
+    }
+    #[test]
+    fn skill_activation_rejects_excluded_and_hardlinked_files() {
+        let temp=tempfile::tempdir().unwrap();
+        let agent=temp.path().join("agent");
+        let source=temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"),"---\ndescription: fixture\n---\nSynthetic").unwrap();
+        install_skill(&agent,Path::new(""),Scope::User,source.to_str().unwrap(),"fixture").unwrap();
+        let row=scan_skills(&agent,Path::new(""),Scope::User,false).unwrap().remove(0);
+        let dir=row.file.parent().unwrap();
+        fs::write(dir.join(".env"),"SYNTHETIC_EXCLUDED").unwrap();
+        assert!(prepare_skill_activation(&agent,Path::new(""),&row).is_err());
+        fs::remove_file(dir.join(".env")).unwrap();
+        let outside=temp.path().join("outside");
+        fs::write(&outside,"SYNTHETIC_ONLY").unwrap();
+        fs::hard_link(&outside,dir.join("companion.txt")).unwrap();
+        assert!(prepare_skill_activation(&agent,Path::new(""),&row).is_err());
+        fs::remove_file(dir.join("companion.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside,dir.join("companion.txt")).unwrap();
+            assert!(prepare_skill_activation(&agent,Path::new(""),&row).is_err());
+            fs::remove_file(dir.join("companion.txt")).unwrap();
+        }
+        assert!(prepare_skill_activation(&agent,Path::new(""),&row).is_ok());
+        assert!(!agent.join("skills/fixture").exists());
     }
     #[test]
     fn local_skills_install_disabled_toggle_restore() {
@@ -2519,7 +2689,8 @@ mod tests {
         let row = scan_skills(&agent, Path::new(""), Scope::User, false)
             .unwrap()
             .remove(0);
-        toggle_skill(&agent, Path::new(""), &row).unwrap();
+        let review = prepare_skill_activation(&agent, Path::new(""), &row).unwrap();
+        apply_skill_activation(&agent, Path::new(""), review).unwrap();
         let row = scan_skills(&agent, Path::new(""), Scope::User, true)
             .unwrap()
             .remove(0);
