@@ -142,7 +142,7 @@ impl Dialog {
                 p.stage=Stage::Draft;
                 match selected {
                     Ok(Ok(Some(path)))=>match path.to_str(){
-                        Some(s)=>{p.field.update(cx,|i,cx|i.set_value(s,w,cx));p.notice="已选择路径，尚未写入文件。请核对保存位置。".into();}
+                        Some(s)=>{p.field.update(cx,|i,cx|i.set_value(s.to_owned(),w,cx));p.notice="已选择路径，尚未写入文件。请核对保存位置。".into();}
                         None=>p.error="文件路径不是 UTF-8，请选择其他位置。".into(),
                     },
                     Ok(Ok(None))=>p.notice="已取消选择，未创建文件。".into(),
@@ -197,7 +197,7 @@ impl Dialog {
                 });
                 match next {
                     Ok(Ok(true))=>break,
-                    Ok(Ok(false))=>Timer::after(Duration::from_millis(1)).await,
+                    Ok(Ok(false))=>{Timer::after(Duration::from_millis(1)).await;},
                     Ok(Err(error))=>{
                         let _=this.update(cx,|p,cx|{
                             p.stage=Stage::Reviewed(destination.clone());
