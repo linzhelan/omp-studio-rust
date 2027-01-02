@@ -204,7 +204,7 @@ for line in sys.stdin:
     else:raise AssertionError("unexpected broad command")
 "#;
 #[cfg(unix)]
-fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
+pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

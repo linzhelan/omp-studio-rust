@@ -1412,3 +1412,65 @@ fn invoke(cmd: Command, payload: Option<KeyDocument>) -> Result<Execution> {
 #[cfg(test)]
 #[path = "strict_runtime_tests.rs"]
 mod tests;
+
+// Native GUI fixture capability is compiled only into Unix unit-test binaries.
+// The pin and fake subprocess stay inside the existing synthetic test profile;
+// there is no environment/production path to this constructor.
+#[cfg(all(test, unix))]
+pub(crate) struct GuiFixture {
+    _root: tempfile::TempDir,
+    studio: PathBuf,
+    project: PathBuf,
+    pin: ReleasePin,
+}
+#[cfg(all(test, unix))]
+impl GuiFixture {
+    pub(crate) fn new() -> Self {
+        let (root, studio, project, pin) = tests::fixture();
+        Self {
+            _root: root,
+            studio,
+            project,
+            pin,
+        }
+    }
+    pub(crate) fn project(&self) -> &Path {
+        &self.project
+    }
+    pub(crate) fn manager(&self) -> Result<Manager> {
+        Manager::at(&self.studio, self.pin)
+    }
+    pub(crate) fn imported_once(&self) -> bool {
+        let Ok(profiles) = fs::read_dir(self.studio.join(ROOT_NAME).join("profiles")) else {
+            return false;
+        };
+        let mut imported = 0;
+        for row in profiles.flatten() {
+            let root = row.path();
+            let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let layout = Layout::at(root.clone());
+            let Ok(db) = fs::read_to_string(layout.agent.join("agent.db")) else {
+                return false;
+            };
+            if db == format!("{id} imported") {
+                imported += 1;
+            }
+            for path in [
+                root.join("manifest.json"),
+                layout.agent.join("models.yml"),
+                layout.agent.join("config.yml"),
+                layout.agent.join("agent.db"),
+            ] {
+                let Ok(text) = fs::read_to_string(path) else {
+                    return false;
+                };
+                if text.contains("synthetic-fixture-KEY-not-real") {
+                    return false;
+                }
+            }
+        }
+        imported == 1
+    }
+}

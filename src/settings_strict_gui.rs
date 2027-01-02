@@ -1,0 +1,787 @@
+//! Isolated strict-profile onboarding prototype. The release gate is deliberately
+//! independent of the runtime pin gate. No ordinary Studio input/state/Agent is
+//! given an API key or the managed profile. Test-only native fixture uses the
+//! actual fail-closed adapter with a pinned synthetic process, never real vault.
+use super::*;
+use crate::rpc::strict_runtime::{
+    self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, Selection,
+};
+
+const GUI_RELEASE_APPROVED: bool = false;
+type StrictResult<T> = std::result::Result<T, Failure>;
+
+fn release_available() -> bool {
+    GUI_RELEASE_APPROVED && strict::production_available()
+}
+
+pub(super) fn status_card(cx: &C) -> Div {
+    let available = release_available();
+    card()
+        .child(title("独立严格凭据配置"))
+        .child(hint("仅适用于精确审核的专用 OMP 运行时、独立配置和受支持的 OpenAI Chat Completions 接口；不迁移现有凭据，也不自动启用或回退到普通 OMP。"))
+        .child(hint("严格模式当前仅允许项目内文件读取和写入、逐次审批；无 shell、MCP、Skills、扩展或 OAuth。并不是操作系统级沙箱。"))
+        .when(!available, |d| {
+            d.child(text("尚未启用图形化密钥录入").text_color(rgb(DIM)))
+                .child(hint(strict::availability_text()))
+                .child(hint("专用固定二进制安装入口尚未开放；不会接受任意路径或要求安装 Rust、Node 或 Bun。"))
+                .child(hint("工作台不会采集 API Key，独立严格配置尚未接入普通会话。请继续使用已支持的官方登录或自定义环境变量名。"))
+        })
+        .when(available, |d| {
+            d.child(btn(cx, "独立严格配置", I::Settings, |s, _, cx| {
+                ensure!(s.project.is_dir(), "请先打开明确的本地项目");
+                open_production(home(), s.project.clone(), cx)
+                    .map_err(|e| anyhow::anyhow!(e.label()))
+            }))
+        })
+}
+
+fn open_production(studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
+    // Even if an adapter pin is later added, the GUI requires its own deliberate
+    // release approval. Environment or UI preferences cannot enable this path.
+    if !release_available() {
+        return Err(Failure::Disabled);
+    }
+    open_window(Backend::Production { studio, project }, cx)
+}
+
+#[derive(Clone)]
+enum Backend {
+    Production {
+        studio: PathBuf,
+        project: PathBuf,
+    },
+    #[cfg(all(test, unix))]
+    Fixture(std::sync::Arc<strict::GuiFixture>),
+}
+impl Backend {
+    fn manager(&self) -> StrictResult<Manager> {
+        match self {
+            Self::Production { studio, .. } => {
+                if !release_available() {
+                    return Err(Failure::Disabled);
+                }
+                Manager::production(studio)
+            }
+            #[cfg(all(test, unix))]
+            Self::Fixture(fixture) => fixture.manager(),
+        }
+    }
+    fn project(&self) -> &Path {
+        match self {
+            Self::Production { project, .. } => project,
+            #[cfg(all(test, unix))]
+            Self::Fixture(fixture) => fixture.project(),
+        }
+    }
+    fn permitted(&self) -> bool {
+        match self {
+            Self::Production { .. } => release_available(),
+            #[cfg(all(test, unix))]
+            Self::Fixture(_) => true,
+        }
+    }
+    fn synthetic(&self) -> bool {
+        match self {
+            Self::Production { .. } => false,
+            #[cfg(all(test, unix))]
+            Self::Fixture(_) => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    selection: Selection,
+    provider: String,
+    model: String,
+    endpoint: String,
+    context: u32,
+    output: u32,
+    project: PathBuf,
+    /// Existing profile ID or newly assigned ID from the adapter's plan.
+    profile: Option<String>,
+}
+impl Route {
+    fn validate(
+        provider: &str,
+        model: &str,
+        endpoint: &str,
+        context: &str,
+        output: &str,
+        project: &Path,
+        existing: Option<&str>,
+    ) -> StrictResult<Self> {
+        let context = context.parse::<u32>().map_err(|_| Failure::Input)?;
+        let output = output.parse::<u32>().map_err(|_| Failure::Input)?;
+        let selection = Selection::new(provider, model, endpoint, context, output)?;
+        let profile = existing.map(str::to_owned);
+        if profile.as_deref().is_some_and(|s| !profile_id_valid(s))
+            || project.as_os_str().is_empty()
+        {
+            return Err(Failure::Input);
+        }
+        Ok(Self {
+            endpoint: selection.base_url().to_owned(),
+            selection,
+            provider: provider.into(),
+            model: model.into(),
+            context,
+            output,
+            project: project.to_path_buf(),
+            profile,
+        })
+    }
+    fn model_key(&self) -> String {
+        format!("{}/{}", self.provider, self.model)
+    }
+    fn bind_bootstrap(&mut self, review: &BootstrapReview) -> StrictResult<()> {
+        if self.profile.is_some()
+            || !profile_id_valid(review.profile_id())
+            || review.model() != self.model_key()
+            || review.endpoint() != self.endpoint
+            || review.model_limits() != (self.context, self.output)
+        {
+            return Err(Failure::Profile);
+        }
+        self.project = review.project().to_path_buf();
+        self.profile = Some(review.profile_id().to_owned());
+        Ok(())
+    }
+    fn bind_import(&mut self, review: &ImportReview) -> StrictResult<()> {
+        if self.profile.as_deref() != Some(review.profile_id())
+            || review.model() != self.model_key()
+            || review.provider() != self.provider
+            || review.endpoint() != self.endpoint
+            || review.project() != self.project
+        {
+            return Err(Failure::Profile);
+        }
+        self.project = review.project().to_path_buf();
+        Ok(())
+    }
+}
+fn profile_id_valid(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// All background work returns these typed permits. No raw output, secret or
+/// credential DB is returned to the UI. Stage is intentionally not Debug/Clone.
+enum Stage {
+    Form,
+    Review(Route),
+    Bootstrap(Route, BootstrapReview),
+    Import(Route, ImportReview),
+    Entry(Route, ImportEntry),
+    Busy(Route, &'static str),
+    Complete(Route),
+    Failed(Option<Route>, Failure),
+    Cancelled(Option<Route>),
+}
+impl Stage {
+    fn route(&self) -> Option<&Route> {
+        match self {
+            Self::Review(r)
+            | Self::Bootstrap(r, _)
+            | Self::Import(r, _)
+            | Self::Entry(r, _)
+            | Self::Busy(r, _)
+            | Self::Complete(r) => Some(r),
+            Self::Failed(r, _) | Self::Cancelled(r) => r.as_ref(),
+            Self::Form => None,
+        }
+    }
+}
+fn failed(route: Route, result: StrictResult<Stage>) -> Stage {
+    result.unwrap_or_else(|e| Stage::Failed(Some(route), e))
+}
+fn preflight(backend: Backend, route: Route) -> Stage {
+    let keep = route.clone();
+    failed(
+        keep,
+        (|| {
+            let manager = backend.manager()?;
+            let mut route = route;
+            if let Some(id) = route.profile.as_deref() {
+                let profile = manager.open_existing(id, &route.project, &route.selection)?;
+                // There is no key field until the actual status validates.
+                let review = profile.review_import()?;
+                route.bind_import(&review)?;
+                Ok(Stage::Import(route, review))
+            } else {
+                let review = manager.plan_fresh(&route.project, route.selection.clone())?;
+                route.bind_bootstrap(&review)?;
+                Ok(Stage::Bootstrap(route, review))
+            }
+        })(),
+    )
+}
+fn bootstrap(route: Route, permit: BootstrapReview) -> Stage {
+    let keep = route.clone();
+    failed(
+        keep,
+        (|| {
+            let profile = permit.confirm_bootstrap()?;
+            let review = profile.review_import()?;
+            let mut route = route;
+            route.bind_import(&review)?;
+            Ok(Stage::Import(route, review))
+        })(),
+    )
+}
+fn submit(route: Route, entry: ImportEntry) -> Stage {
+    let keep = route.clone();
+    failed(
+        keep,
+        (|| {
+            // Adapter re-verifies executable, exact route, sealed DB + OS vault
+            // immediately before any secret enters stdin. Success is a storage
+            // observation, not model connectivity or a connected stock Agent.
+            let profile = entry.submit()?;
+            drop(profile); // Release exclusive lease; reopen explicitly by ID.
+            Ok(Stage::Complete(route))
+        })(),
+    )
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+enum KeyEdit {
+    Ignore,
+    Clear,
+    Erase,
+    Insert,
+}
+fn key_edit(key: &str, typed: Option<&str>, shortcut: bool) -> KeyEdit {
+    if shortcut {
+        return KeyEdit::Ignore;
+    }
+    match key {
+        "escape" => KeyEdit::Clear,
+        "backspace" => KeyEdit::Erase,
+        "enter" | "tab" | "delete" | "insert" => KeyEdit::Ignore,
+        _ => {
+            // No clipboard, composed strings, text handler, or IME. Only one
+            // printable ASCII byte from a native key event enters the unique
+            // adapter buffer. OS/GPUI event memory remains outside our control.
+            if typed.is_some_and(|s| s.len() == 1 && (32..=126).contains(&s.as_bytes()[0])) {
+                KeyEdit::Insert
+            } else {
+                KeyEdit::Ignore
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RouteEdit {
+    Back,
+    Reopen,
+    Other,
+}
+
+struct Dialog {
+    backend: Backend,
+    stage: Stage,
+    existing: bool,
+    provider: Field,
+    model: Field,
+    endpoint: Field,
+    context: Field,
+    output: Field,
+    profile_id: Field,
+    focus: FocusHandle,
+}
+fn input(
+    w: &mut Window,
+    cx: &mut Context<Dialog>,
+    placeholder: &'static str,
+    value: &str,
+) -> Field {
+    let f = cx.new(|cx| InputState::new(w, cx).placeholder(placeholder));
+    f.update(cx, |state, cx| {
+        state.set_value(value.to_owned(), w, cx);
+    });
+    f
+}
+impl Dialog {
+    fn new(backend: Backend, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let synthetic = backend.synthetic();
+        // Only non-secret route fields use InputState. Test-only fixture
+        // starts with the exact predetermined route, no credential.
+        Self {
+            backend,
+            stage: Stage::Form,
+            existing: false,
+            provider: input(
+                w,
+                cx,
+                "自定义服务商 ID",
+                if synthetic { "studio" } else { "" },
+            ),
+            model: input(w, cx, "模型 ID", if synthetic { "test" } else { "" }),
+            endpoint: input(
+                w,
+                cx,
+                "https://example.com/v1",
+                if synthetic {
+                    "https://fixture.example.invalid/v1"
+                } else {
+                    ""
+                },
+            ),
+            context: input(w, cx, "上下文 Token", if synthetic { "131072" } else { "" }),
+            output: input(w, cx, "最大输出 Token", if synthetic { "1024" } else { "" }),
+            profile_id: input(w, cx, "64 位专用配置 ID", ""),
+            focus: cx.focus_handle(),
+        }
+    }
+    fn read(f: &Field, cx: &App) -> String {
+        f.read(cx).value().to_string()
+    }
+    fn review(&mut self, cx: &mut Context<Self>) {
+        if !self.backend.permitted() || !matches!(self.stage, Stage::Form) {
+            return;
+        }
+        let id = Self::read(&self.profile_id, cx);
+        let route = Route::validate(
+            &Self::read(&self.provider, cx),
+            &Self::read(&self.model, cx),
+            &Self::read(&self.endpoint, cx),
+            &Self::read(&self.context, cx),
+            &Self::read(&self.output, cx),
+            self.backend.project(),
+            self.existing.then_some(id.as_str()),
+        );
+        self.stage = match route {
+            Ok(r) => Stage::Review(r),
+            Err(e) => Stage::Failed(None, e),
+        };
+        cx.notify();
+    }
+    fn run(
+        &mut self,
+        route: Route,
+        label: &'static str,
+        work: impl FnOnce() -> Stage + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage = Stage::Busy(route, label);
+        let fallback = self.stage.route().cloned();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or(Stage::Failed(fallback, Failure::Unconfirmed))
+        });
+        cx.spawn(async move |this, cx| {
+            let stage = task.await;
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.stage = stage;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn confirm_route(&mut self, cx: &mut Context<Self>) {
+        if !self.backend.permitted() || !matches!(self.stage, Stage::Review(_)) {
+            return;
+        }
+        let Stage::Review(route) = std::mem::replace(&mut self.stage, Stage::Form) else {
+            return;
+        };
+        let backend = self.backend.clone();
+        self.run(
+            route.clone(),
+            "正在核验专用运行时、配置及目标",
+            move || preflight(backend, route),
+            cx,
+        );
+    }
+    fn confirm_create(&mut self, cx: &mut Context<Self>) {
+        if !self.backend.permitted() || !matches!(self.stage, Stage::Bootstrap(_, _)) {
+            return;
+        }
+        let Stage::Bootstrap(route, permit) = std::mem::replace(&mut self.stage, Stage::Form)
+        else {
+            return;
+        };
+        self.run(
+            route.clone(),
+            "正在创建独立加密配置并核验无秘密状态",
+            move || bootstrap(route, permit),
+            cx,
+        );
+    }
+    fn confirm_import(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.backend.permitted() || !matches!(self.stage, Stage::Import(_, _)) {
+            return;
+        }
+        let Stage::Import(route, review) = std::mem::replace(&mut self.stage, Stage::Form) else {
+            return;
+        };
+        // Unique adapter permit and zeroizing buffer are allocated only now,
+        // after exact native status and a separate user confirmation.
+        self.stage = Stage::Entry(route, review.confirm());
+        self.focus.focus(w);
+        cx.notify();
+    }
+    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.backend.permitted() {
+            cx.stop_propagation();
+            return;
+        }
+        let synthetic = self.backend.synthetic();
+        let Stage::Entry(_, entry) = &mut self.stage else {
+            return;
+        };
+        let k = &event.keystroke;
+        let typed = k.key_char.as_deref();
+        let shortcut =
+            k.modifiers.control || k.modifiers.alt || k.modifiers.platform || k.modifiers.function;
+        match key_edit(k.key.as_str(), typed, shortcut) {
+            KeyEdit::Clear => entry.clear(),
+            KeyEdit::Erase => entry.erase(),
+            KeyEdit::Ignore => {}
+            KeyEdit::Insert => {
+                if let Some(ch) = typed {
+                    // In the test-only window, reject every nonfixture byte.
+                    // Even accidental typing cannot send a real credential.
+                    if !synthetic
+                        || b"synthetic-fixture-KEY-not-real".get(entry.len()).copied()
+                            == Some(ch.as_bytes()[0])
+                    {
+                        let _ = entry.push(ch);
+                    }
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn clear_key(&mut self, cx: &mut Context<Self>) {
+        if let Stage::Entry(_, entry) = &mut self.stage {
+            entry.clear();
+            cx.notify();
+        }
+    }
+    fn confirm_submit(&mut self, cx: &mut Context<Self>) {
+        if !self.backend.permitted()
+            || !matches!(&self.stage, Stage::Entry(_, entry) if entry.len() >= 8)
+        {
+            return;
+        }
+        let Stage::Entry(route, entry) = std::mem::replace(&mut self.stage, Stage::Form) else {
+            return;
+        };
+        // Move, never clone, the unique zeroizing adapter buffer into its
+        // one-shot worker. No ordinary Studio job/status/store is involved.
+        self.run(
+            route.clone(),
+            "正在执行一次严格加密录入",
+            move || submit(route, entry),
+            cx,
+        );
+    }
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.stage, Stage::Busy(..)) {
+            return;
+        }
+        let route = self.stage.route().cloned();
+        // Dropping Entry zeroizes; dropping others releases exclusive lease.
+        self.stage = Stage::Cancelled(route);
+        cx.notify();
+    }
+    fn edit_route(&mut self, mode: RouteEdit, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.stage, Stage::Busy(..) | Stage::Entry(..)) {
+            return;
+        }
+        let route = self.stage.route().cloned();
+        match mode {
+            RouteEdit::Back => {}
+            RouteEdit::Reopen => {
+                if let Some(id) = route.and_then(|r| r.profile) {
+                    self.profile_id.update(cx, |i, cx| i.set_value(id, w, cx));
+                    self.existing = true;
+                }
+            }
+            RouteEdit::Other => {
+                self.existing = false;
+                self.profile_id.update(cx, |i, cx| i.set_value("", w, cx));
+            }
+        }
+        self.stage = Stage::Form;
+        cx.notify();
+    }
+}
+
+fn action(
+    cx: &Context<Dialog>,
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    f: impl Fn(&mut Dialog, &mut Window, &mut Context<Dialog>) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(if primary { BLUE } else { LINE }))
+        .bg(rgb(if primary { BLUE } else { 0xFFFFFF }))
+        .text_color(if primary { white() } else { rgb(INK).into() })
+        .px_3()
+        .py_2()
+        .text_size(px(13.))
+        .hover(move |d| d.bg(rgb(if primary { 0x1D4ED8 } else { TINT })))
+        .child(label)
+        .on_click(cx.listener(move |s, _, w, cx| f(s, w, cx)))
+}
+fn route_card(route: &Route) -> Div {
+    card()
+        .gap_2()
+        .child(title("只为此专用配置授权"))
+        .child(hint(format!("项目：{}", route.project.display())).whitespace_normal())
+        .child(hint(format!("服务商与模型：{}", route.model_key())).whitespace_normal())
+        .child(hint(format!("Base URL：{}", route.endpoint)).whitespace_normal())
+        .child(hint(format!("上下文 {} Token · 最大输出 {} Token", route.context, route.output)))
+        .child(hint(format!("专用配置 ID：{}", route.profile.as_deref().unwrap_or("待规划创建"))).whitespace_normal())
+        .child(hint("OpenAI Chat Completions；只允许项目内文件读取/写入并逐次审批，无 shell、MCP、Skills、扩展、OAuth 或普通 OMP 回退。"))
+}
+
+impl Render for Dialog {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = col()
+            .size_full()
+            .min_h_0()
+            .bg(white())
+            .p_5()
+            .gap_3()
+            .child(title("独立严格配置 · 实验原型"));
+        if self.backend.synthetic() {
+            body = body.child(pill("合成测试 · 不访问真实凭据库或模型服务"));
+        }
+        if !self.backend.permitted() {
+            return body.child(text("尚未启用；不会采集秘密或启动运行时。"));
+        }
+        let mut content = col().gap_3().min_w_0();
+        if let Some(route) = self.stage.route() {
+            content = content.child(route_card(route));
+        }
+        match &self.stage {
+            Stage::Form => {
+                content=content
+                    .child(hint("当前项目：".to_owned()+&self.backend.project().display().to_string()))
+                    .child(hint("只填写非秘密模型配置；不要在此输入 API Key，误填请清除。审核专用目标及运行时后才可单独录入密钥。"))
+                    .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-new","创建新专用配置",!self.existing,|s,_,cx|{s.existing=false;cx.notify();}))
+                        .child(action(cx,"strict-existing","打开已有专用配置",self.existing,|s,_,cx|{s.existing=true;cx.notify();})))
+                    .when(self.existing,|d|d.child(hint("必须输入已知 64 位专用配置 ID，且重新审核相同项目、服务商、模型与地址；不使用普通 OMP 的数据库。")).child(Input::new(&self.profile_id)))
+                    .child(hint("服务商 ID（非密钥）")).child(Input::new(&self.provider))
+                    .child(hint("模型 ID")).child(Input::new(&self.model))
+                    .child(hint("Base URL（无用户名、密码、查询参数或密钥）")).child(Input::new(&self.endpoint))
+                    .child(row().gap_3()
+                        .child(col().flex_1().child(hint("上下文 Token")).child(Input::new(&self.context)))
+                        .child(col().flex_1().child(hint("最大输出 Token")).child(Input::new(&self.output))))
+                    .child(hint("当前仅支持项目内读写文件、逐次审批。不提供未验证的只读模式。"))
+                    .child(action(cx,"strict-review","审核配置",true,|s,_,cx|s.review(cx)));
+            }
+            Stage::Review(_) => {
+                content=content.child(hint("确认上述精确地址和模型，再检查独立固定运行时；此步尚不录入密钥，不调用模型，不修改已有凭据。"))
+                    .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-preflight","确认并核验专用配置",true,|s,_,cx|s.confirm_route(cx)))
+                        .child(action(cx,"strict-edit","返回修改",false,|s,w,cx|s.edit_route(RouteEdit::Back,w,cx))));
+            }
+            Stage::Bootstrap(_, _) => {
+                content=content.child(pill(if self.backend.synthetic() {"已核验固定合成进程（非真实凭据库）"} else {"已核验固定专用运行时"}))
+                    .child(hint("确认后仅创建一个新的专用加密配置；不迁移、清除或覆盖既有数据库。若创建结果无法确认，保留该配置 ID，勿盲目重试。"))
+                    .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-create","确认创建独立加密配置",true,|s,_,cx|s.confirm_create(cx)))
+                        .child(action(cx,"strict-cancel-plan","取消",false,|s,_,cx|s.cancel(cx))));
+            }
+            Stage::Import(_, _) => {
+                content=content.child(pill(if self.backend.synthetic() {"合成严格状态标记通过 · 非真实 OS vault"} else {"严格状态已核验：现有 OS vault 与已封存凭据库"}))
+                    .child(hint("此操作只针对上述专用配置，可能替换其中该服务商的一个已封存 API Key。已发生的写入不能通过关闭窗口撤销。"))
+                    .child(hint("不会读取或显示既有密钥，不迁移普通凭据库，不回退到普通导入。"))
+                    .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-entry-consent","确认一次目标，继续隔离录入",true,|s,w,cx|s.confirm_import(w,cx)))
+                        .child(action(cx,"strict-cancel-import","取消",false,|s,_,cx|s.cancel(cx))));
+            }
+            Stage::Entry(_, entry) => {
+                let mask = if entry.len() == 0 {
+                    "点击此处，逐字键入 API Key".to_owned()
+                } else {
+                    "●".repeat(entry.len().min(24))
+                };
+                content=content.child(hint("单独的遮罩控件，仅支持可打印 ASCII。禁止复制、粘贴、输入法、明文显示和撤销历史。Esc 清空，Backspace 删除。"))
+                    .child(hint("此设计不防止操作系统输入记录、同用户调试器或内存攻击；不承诺 RAM 隔离。"))
+                    .child(div().id("strict-masked-entry").track_focus(&self.focus).p_3()
+                        .border_1().border_color(rgb(BLUE)).rounded(px(8.)).cursor_pointer()
+                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|{s.focus.focus(w);cx.stop_propagation();}))
+                        .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|s.key(e,cx))).child(mask))
+                    .child(row().flex_wrap().gap_2()
+                        .when(entry.len()>=8,|d|d.child(action(cx,"strict-submit","确认严格录入一次",true,|s,_,cx|s.confirm_submit(cx))))
+                        .child(action(cx,"strict-clear","清空",false,|s,_,cx|s.clear_key(cx)))
+                        .child(action(cx,"strict-cancel-entry","取消",false,|s,_,cx|s.cancel(cx))));
+            }
+            Stage::Busy(_, label) => {
+                content=content.child(pill(*label))
+                    .child(hint("后台有界执行。不会自动重试、启动普通 OMP 或降低凭据保护。关闭窗口不能撤销已经执行的写入。"));
+            }
+            Stage::Complete(_) => {
+                content=content.child(text(if self.backend.synthetic() {"合成导入成功（未访问真实 OS vault 或商业模型）"} else {"运行时确认专用 API Key 严格加密导入成功"}).text_color(rgb(GREEN)))
+                    .child(hint("这不是模型连接测试或永久安全证明。专用配置尚未接入普通会话；本原型不会自动启动模型。"))
+                    .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-reopen","重新审核并打开此专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Reopen,w,cx)))
+                        .child(action(cx,"strict-other","选择另一个专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Other,w,cx))));
+            }
+            Stage::Failed(_, failure) => {
+                content=content.child(text(failure.label()).text_color(rgb(RED)))
+                    .child(hint("未确认则先核对上方专用配置 ID；不会自动重试、回退、导出或迁移。未进入遮罩录入时 Studio 未采集秘密。"))
+                    .child(action(cx,"strict-fail-edit","检查或重新审核配置",false,|s,w,cx|s.edit_route(RouteEdit::Reopen,w,cx)));
+            }
+            Stage::Cancelled(_) => {
+                content = content
+                    .child(hint(
+                        "已取消；未提交的密钥缓冲已清除。已创建的独立配置不会被自动删除。",
+                    ))
+                    .child(action(
+                        cx,
+                        "strict-cancel-edit",
+                        "返回配置",
+                        false,
+                        |s, w, cx| s.edit_route(RouteEdit::Reopen, w, cx),
+                    ));
+            }
+        }
+        body.child(
+            div()
+                .id("strict-prototype-scroll")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(content),
+        )
+    }
+}
+fn open_window(backend: Backend, cx: &mut App) -> StrictResult<()> {
+    if !backend.permitted() {
+        return Err(Failure::Disabled);
+    }
+    let bounds = Bounds::centered(None, size(px(780.), px(760.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(600.), px(500.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("OMP Studio · 独立严格配置原型".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |w, cx| {
+            let dialog = cx.new(|cx: &mut Context<Dialog>| Dialog::new(backend, w, cx));
+            cx.new(|cx| Root::new(dialog, w, cx))
+        },
+    )
+    .map_err(|_| Failure::Launch)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn release_gate_and_strict_profile_id() {
+        assert!(!release_available());
+        assert!(!strict::production_available());
+        assert!(profile_id_valid(&"a9".repeat(32)));
+        assert!(!profile_id_valid(&"A".repeat(64)));
+        assert!(!profile_id_valid(&"a".repeat(63)));
+        assert!(!profile_id_valid("../existing"));
+        // Background Stage moves the adapter permit/key buffer, not a raw
+        // native StrictSession or Windows Job Object handle.
+        fn assert_send<T: Send>() {}
+        assert_send::<Stage>();
+    }
+    #[test]
+    fn explicit_route_and_masked_key_rules() {
+        let r = Route::validate(
+            "studio",
+            "test",
+            "https://FIXTURE.example.invalid:443/v1/",
+            "4096",
+            "512",
+            Path::new("/fixture"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.endpoint, "https://fixture.example.invalid/v1");
+        assert!(
+            Route::validate(
+                "studio",
+                "test",
+                "https://x.invalid/v1?key=x",
+                "4096",
+                "512",
+                Path::new("/fixture"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            Route::validate(
+                "studio",
+                "test",
+                "https://x.invalid/v1",
+                "4096",
+                "512",
+                Path::new("/fixture"),
+                Some("malformed")
+            )
+            .is_err()
+        );
+        assert_eq!(key_edit("v", Some("v"), true), KeyEdit::Ignore);
+        assert_eq!(key_edit("c", Some("c"), true), KeyEdit::Ignore);
+        assert_eq!(key_edit("z", Some("z"), true), KeyEdit::Ignore);
+        assert_eq!(key_edit("insert", Some("x"), false), KeyEdit::Ignore);
+        assert_eq!(key_edit("x", Some("abc"), false), KeyEdit::Ignore);
+        assert_eq!(key_edit("x", Some("中"), false), KeyEdit::Ignore);
+        assert_eq!(key_edit("x", Some("x"), false), KeyEdit::Insert);
+        assert_eq!(key_edit("escape", None, false), KeyEdit::Clear);
+        assert_eq!(key_edit("backspace", None, false), KeyEdit::Erase);
+        assert_eq!(key_edit("enter", None, false), KeyEdit::Ignore);
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    #[ignore = "actual native GPUI synthetic Xvfb fixture requires explicit local GUI clicks; never real vault"]
+    fn native_strict_gui_fixture() {
+        let fixture = std::sync::Arc::new(strict::GuiFixture::new());
+        let test = fixture.clone();
+        Application::new().with_assets(StudioAssets).run(move |cx| {
+            gpui_component::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            open_window(Backend::Fixture(fixture), cx).unwrap();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.spawn(async |cx| {
+                        Timer::after(Duration::from_millis(10)).await;
+                        let _ = cx.update(|cx| {
+                            if cx.windows().is_empty() {
+                                cx.quit();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+        assert!(
+            test.imported_once(),
+            "synthetic adapter import did not complete"
+        );
+    }
+}
