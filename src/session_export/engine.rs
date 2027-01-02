@@ -37,6 +37,9 @@ impl Stamp {
             updated: session.updated.clone(),
         })
     }
+    pub fn activity(&self) -> &str {
+        if self.updated.is_empty() {"时间未知"} else {&self.updated}
+    }
     pub fn matches(&self, session: &Session) -> bool {
         !session.deleted
             && self.id == session.id

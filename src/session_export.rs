@@ -12,12 +12,20 @@ const TITLE: &str = "OMP Studio · 导出对话";
 
 pub(crate) fn entry_button(cx: &C, index: usize, id: String, history: bool) -> Div {
     let control = format!("session-export-{}-{index}", if history {"history"} else {"chat"});
-    let action = click(cx, control.clone(), move |s, _, cx| {
-        ensure!(s.store.sessions.get(index).is_some_and(|r| r.id == id && !r.deleted),
-            "会话已改变或删除");
-        open(index, id.clone(), cx);
-        Ok(())
-    })
+    let action = row()
+        .id(SharedString::from(control.clone()))
+        .cursor_pointer()
+        .rounded(px(8.))
+        .hover(|d|d.bg(rgb(TINT)))
+        .on_click(cx.listener(move |s, _, _, cx| {
+            if s.store.sessions.get(index).is_some_and(|r| r.id == id && !r.deleted) {
+                open(index, id.clone(), cx);
+            } else {
+                s.report(Err(anyhow::anyhow!("会话已改变或删除")));
+            }
+            // Opening an export dialog is read-only, not a history edit.
+            cx.notify();
+        }))
     .p_2()
     .text_color(rgb(BLUE))
     .child(icon(I::File))
@@ -273,7 +281,7 @@ impl Render for Dialog {
             .child(row().child(badge(I::File)).child(title("导出对话 · Markdown")))
             .child(card().p_3().gap_1()
                 .child(title(&self.stamp.title))
-                .child(hint(format!("{} · {} · {} 条已记录消息",name(&self.stamp.project),if self.stamp.archived{"已归档"}else{"本地会话"},self.stamp.count)))
+                .child(hint(format!("{} · {} · {} 条已记录消息 · {}",name(&self.stamp.project),if self.stamp.archived{"已归档"}else{"本地会话"},self.stamp.count,self.stamp.activity())))
                 .child(hint("仅导出本地已记录的消息文字及图片数量，不附加图片数据、附件文件、未发送草稿、模型凭据或原生会话文件。记录文字本身可能包含敏感内容，请勿保存到不可信的共享或同步位置。")));
         if !self.error.is_empty() {
             content=content.child(text(&self.error).text_color(rgb(RED)).whitespace_normal());

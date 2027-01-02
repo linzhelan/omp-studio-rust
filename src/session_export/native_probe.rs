@@ -130,18 +130,23 @@ fn native_click(title: &str, id: &str) -> Result<()> {
     use std::process::Command;
     fn xdo(args: &[&str]) -> Result<String> {
         let out = Command::new("xdotool").args(args).output()?;
-        ensure!(out.status.success(), "xdotool native input failed");
+        ensure!(out.status.success(), "xdotool {} failed: {}",args.first().unwrap_or(&""),String::from_utf8_lossy(&out.stderr).trim());
         Ok(String::from_utf8(out.stdout)?)
     }
     let (x, y) = coordinates(id)?;
-    let pattern=format!("^{title}$");
-    let found=xdo(&["search","--onlyvisible","--name",&pattern])?;
-    let windows: Vec<_> = found.split_whitespace().collect();
-    ensure!(
-        windows.len() == 1,
-        "export native window missing or ambiguous"
-    );
-    let window = windows[0];
+    println!("Native export click on '{title}' control '{id}'");
+    let process=std::process::id().to_string();
+    let found=xdo(&["search","--onlyvisible","--pid",&process])?;
+    let mut windows=vec![];
+    let mut observed=vec![];
+    for candidate in found.split_whitespace() {
+        let candidate_title=xdo(&["getwindowname",candidate])?;
+        let candidate_title=candidate_title.trim_end_matches(['\r','\n']);
+        observed.push(candidate_title.to_owned());
+        if candidate_title==title {windows.push(candidate);}
+    }
+    ensure!(windows.len()==1,"export native window '{}' missing/ambiguous for '{}'; observed owned titles {:?}",title,id,observed);
+    let window=windows[0];
     ensure!(
         xdo(&["getwindowpid", window])?.trim().parse::<u32>()? == std::process::id(),
         "export X11 window not owned by test"
