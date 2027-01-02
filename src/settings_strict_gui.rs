@@ -690,7 +690,12 @@ fn open_window(backend: Backend, cx: &mut App) -> StrictResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(all(unix, target_os = "linux"))]
+    use super::{Backend, open_window};
+    use super::{KeyEdit, Route, Stage, key_edit, profile_id_valid, release_available, strict};
+    #[cfg(all(unix, target_os = "linux"))]
+    use crate::{Application, Duration, StudioAssets, Theme, ThemeMode, Timer};
+    use std::path::Path;
     #[test]
     fn release_gate_and_strict_profile_id() {
         assert!(!release_available());
