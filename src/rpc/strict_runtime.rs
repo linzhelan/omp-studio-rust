@@ -28,8 +28,10 @@ const MAX_OUTPUT: usize = 8192;
 const MAX_SECRET: usize = 8192;
 const MAX_IMPORT: usize = 16384;
 const TIMEOUT: Duration = Duration::from_secs(45);
-const BOOT_OK: &[u8] =
+const BOOT_OK_V1: &[u8] =
     b"Fresh empty encrypted-ready credential database initialized; no vault key was changed.";
+const BOOT_OK_V2: &[u8] =
+    b"Fresh dedicated encrypted-ready credential database and OS vault slot initialized; no stock vault key was changed.";
 const IMPORT_OK: &[u8] = b"Encrypted API key imported; no credential migration was performed.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +63,50 @@ impl Failure {
 }
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultProtocol {
+    ExistingStockV1,
+    DedicatedV2,
+}
+impl VaultProtocol {
+    fn capability_version(self) -> u8 {
+        match self {
+            Self::ExistingStockV1 => 1,
+            Self::DedicatedV2 => 2,
+        }
+    }
+    fn key_storage(self) -> &'static str {
+        match self {
+            Self::ExistingStockV1 => "existing_os_vault_verified",
+            Self::DedicatedV2 => "dedicated_os_vault_verified",
+        }
+    }
+    fn manifest_schema(self) -> u8 {
+        match self {
+            Self::ExistingStockV1 => 2,
+            Self::DedicatedV2 => 3,
+        }
+    }
+    fn boot_ok(self) -> &'static [u8] {
+        match self {
+            Self::ExistingStockV1 => BOOT_OK_V1,
+            Self::DedicatedV2 => BOOT_OK_V2,
+        }
+    }
+    fn bootstrap_args(self, id: &str) -> Vec<OsString> {
+        let mut args = vec![
+            "auth".into(),
+            "bootstrap".into(),
+            "--require-encryption".into(),
+            "--studio-strict-id".into(),
+            id.into(),
+        ];
+        if self == Self::DedicatedV2 {
+            args.push("--create-dedicated-vault".into());
+        }
+        args
+    }
+}
 #[derive(Clone, Copy)]
 struct ReleasePin {
     release: &'static str,
@@ -70,6 +116,7 @@ struct ReleasePin {
     sha256: [u8; 32],
     published_provenance_reviewed: bool,
     vault_lifecycle_reviewed: bool,
+    protocol: VaultProtocol,
 }
 // Deliberately reviewed experimental, UNSIGNED prerelease; only these exact
 // bytes are eligible. Build run 53229361748, adapter run 53230014323,
@@ -87,6 +134,7 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     ],
     published_provenance_reviewed: true,
     vault_lifecycle_reviewed: true,
+    protocol: VaultProtocol::ExistingStockV1,
 });
 // Keep secret entry/runtime launch unavailable until the integrated GUI
 // lifecycle and approvals have been independently tested and reviewed.
@@ -548,6 +596,12 @@ impl Selection {
     pub(crate) fn base_url(&self) -> &str {
         &self.endpoint
     }
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub(crate) fn model_id(&self) -> &str {
+        &self.model
+    }
     pub(crate) fn model_limits(&self) -> (u32, u32) {
         (self.context_window, self.max_tokens)
     }
@@ -881,10 +935,11 @@ impl Manager {
         let p = check_project(project, &self.studio)?;
         let route = RouteFiles::new(&selection)?.fingerprint;
         let id = fresh_id();
+        let schema = self.runtime.pin.protocol.manifest_schema();
         Ok(BootstrapReview {
             manager: self,
             manifest: Manifest {
-                schema: 2,
+                schema,
                 id,
                 release: String::new(),
                 source_commit: String::new(),
@@ -926,7 +981,7 @@ impl Manager {
             return Err(Failure::Profile);
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Failure::Profile)?;
-        if manifest.schema != 2
+        if manifest.schema != self.runtime.pin.protocol.manifest_schema()
             || manifest.id != id
             || manifest.release != self.runtime.pin.release
             || manifest.source_commit != self.runtime.pin.source_commit
@@ -960,6 +1015,9 @@ impl BootstrapReview {
     pub(crate) fn profile_id(&self) -> &str {
         &self.manifest.id
     }
+    pub(crate) fn creates_dedicated_vault(&self) -> bool {
+        self.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2
+    }
     pub(crate) fn model(&self) -> String {
         self.manifest.selection.wire()
     }
@@ -985,15 +1043,13 @@ impl BootstrapReview {
             manifest: self.manifest,
             _lock: lock,
         };
-        let args = vec![
-            "auth".into(),
-            "bootstrap".into(),
-            "--require-encryption".into(),
-            "--studio-strict-id".into(),
-            profile.manifest.id.clone().into(),
-        ];
+        let protocol = profile.manager.runtime.pin.protocol;
+        let args = protocol.bootstrap_args(&profile.manifest.id);
         let result = profile.one_shot(&args, false, None)?;
-        if !result.success || !result.stdout.is_empty() || strip_line(&result.stderr) != BOOT_OK {
+        if !result.success
+            || !result.stdout.is_empty()
+            || strip_line(&result.stderr) != protocol.boot_ok()
+        {
             return Err(Failure::Unconfirmed);
         }
         let route = RouteFiles::new(&profile.manifest.selection)?;
@@ -1045,7 +1101,11 @@ impl Profile {
         if !res.success || !res.stderr.is_empty() {
             return Err(Failure::Capability);
         }
-        verify_status(&res.stdout, &self.manifest.id)
+        verify_status(
+            &res.stdout,
+            &self.manifest.id,
+            self.manager.runtime.pin.protocol,
+        )
     }
     pub(crate) fn review_import(mut self) -> Result<ImportReview> {
         self.verify_status()?;
@@ -1201,7 +1261,7 @@ fn strip_line(bytes: &[u8]) -> &[u8] {
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(bytes)
 }
-fn verify_status(bytes: &[u8], id: &str) -> Result<()> {
+fn verify_status(bytes: &[u8], id: &str, protocol: VaultProtocol) -> Result<()> {
     let line = strip_line(bytes);
     if !bytes.ends_with(b"\n")
         || line.len() > MAX_OUTPUT
@@ -1212,10 +1272,10 @@ fn verify_status(bytes: &[u8], id: &str) -> Result<()> {
     }
     let s: Status = serde_json::from_slice(line).map_err(|_| Failure::Capability)?;
     if s.kind != "studio_strict_status"
-        || s.capability_version != 1
+        || s.capability_version != protocol.capability_version()
         || s.profile_id != id
         || s.status != "ready_for_encrypted_import"
-        || s.key_storage != "existing_os_vault_verified"
+        || s.key_storage != protocol.key_storage()
         || !s.capabilities.strict_import
         || s.capabilities.rpc_modes != ["readonly_text", "approved_file_read_write"]
     {

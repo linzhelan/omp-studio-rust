@@ -17,8 +17,22 @@ fn exact_status_marker_requires_identity_schema_and_os_vault() {
         "status":"ready_for_encrypted_import","keyStorage":"existing_os_vault_verified",
         "capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}});
     let encode = |v: &serde_json::Value| format!("{v}\n");
-    assert!(verify_status(encode(&good).as_bytes(), &id).is_ok());
-    assert!(verify_status(good.to_string().as_bytes(), &id).is_err());
+    assert!(
+        verify_status(
+            encode(&good).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_status(
+            good.to_string().as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
     for (key, value) in [
         ("profileId", serde_json::json!("other")),
         ("keyStorage", serde_json::json!("plain")),
@@ -31,11 +45,20 @@ fn exact_status_marker_requires_identity_schema_and_os_vault() {
     ] {
         let mut bad = good.clone();
         bad[key] = value;
-        assert!(verify_status(encode(&bad).as_bytes(), &id).is_err());
+        assert!(
+            verify_status(encode(&bad).as_bytes(), &id, VaultProtocol::ExistingStockV1).is_err()
+        );
     }
     let mut extra = good;
     extra["secret"] = serde_json::json!("not-a-marker");
-    assert!(verify_status(encode(&extra).as_bytes(), &id).is_err());
+    assert!(
+        verify_status(
+            encode(&extra).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
 }
 
 fn fixture_selection() -> Selection {
@@ -125,17 +148,24 @@ assert os.environ.get("OMP_PROFILE") is None
 assert all(key not in str(v) for v in [a, list(os.environ.values())])
 def emit(v): print(json.dumps(v), flush=True)
 if a[:2] == ["auth", "bootstrap"]:
-    assert len(a)==5 and a[2:4]==["--require-encryption","--studio-strict-id"]
+    assert len(a) in (5,6) and a[2:4]==["--require-encryption","--studio-strict-id"]
+    dedicated = a[5:] == ["--create-dedicated-vault"]
+    assert len(a)==5 or dedicated
     assert profile is None and len(a[4])==64 and not db.exists()
     db.write_text(a[4])
-    print("Fresh empty encrypted-ready credential database initialized; no vault key was changed.",file=sys.stderr)
+    if dedicated:(agent/"fixture-dedicated-v2").write_text("marker only")
+    print("Fresh dedicated encrypted-ready credential database and OS vault slot initialized; no stock vault key was changed." if dedicated else "Fresh empty encrypted-ready credential database initialized; no vault key was changed.",file=sys.stderr)
     sys.exit(0)
 assert profile is not None and db.read_text().startswith(profile)
+dedicated=(agent/"fixture-dedicated-v2").exists()
+version=2 if dedicated else 1
+storage="dedicated_os_vault_verified" if dedicated else "existing_os_vault_verified"
+if scenario=="stock-status":version,storage=1,"existing_os_vault_verified"
 if a == ["auth","studio-strict-status","--require-encryption"]:
     assert sys.stdin.read()==""
-    emit({"type":"studio_strict_status","capabilityVersion":1,"profileId":profile,
+    emit({"type":"studio_strict_status","capabilityVersion":version,"profileId":profile,
           "status":"unavailable_vault" if scenario=="vault-loss" else "ready_for_encrypted_import",
-          "keyStorage":"existing_os_vault_verified",
+          "keyStorage":storage,
           "capabilities":{"strictImport":True,"rpcModes":["readonly_text","approved_file_read_write"]}})
     sys.exit(0)
 if a == ["auth","import","--require-encryption","-"]:
@@ -157,11 +187,12 @@ assert len(provider["models"])==1 and provider["models"][0]["id"]=="test"
 sessions=agent/"sessions"
 sessions.mkdir(exist_ok=True)
 ready={"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,
-       "supportsBashExcludeFromContext":False,"studioStrict":{"capabilityVersion":1,"profileId":profile,
+       "supportsBashExcludeFromContext":False,"studioStrict":{"capabilityVersion":version,"profileId":profile,
        "mode":"approved_file_read_write","provider":"studio","modelId":"test","sessionId":session,
-       "activeTools":["read","write"],"keyStorage":"existing_os_vault_verified"}}
+       "activeTools":["read","write"],"keyStorage":storage}}
 if scenario=="stock-ready":ready.pop("studioStrict")
 if scenario=="wrong-ready":ready["studioStrict"]["profileId"]="b"*64
+if scenario=="v1-ready":ready["studioStrict"].update({"capabilityVersion":1,"keyStorage":"existing_os_vault_verified"})
 emit(ready)
 pending=None
 counter=0
@@ -225,6 +256,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
         sha256: Sha256::digest(FAKE.as_bytes()).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::ExistingStockV1,
     };
     let project = root.join("project");
     private_new(&project).unwrap();
@@ -752,6 +784,7 @@ fn install_verifies_before_creating_and_never_overwrites() {
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::ExistingStockV1,
     };
     assert_eq!(
         installed_with_pin(&studio, pin),
@@ -811,6 +844,7 @@ fn install_rejects_symlink_source_and_destination() {
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::ExistingStockV1,
     };
     assert!(install_with_pin(&studio, &source_link, pin).is_err());
     let base = studio.join(ROOT_NAME);
@@ -821,4 +855,90 @@ fn install_rejects_symlink_source_and_destination() {
     );
     assert!(install_with_pin(&studio, &input, pin).is_err());
     assert!(!root.join("runtime").exists());
+}
+
+#[test]
+fn versioned_vault_status_and_bootstrap_are_exact() {
+    let id = "a".repeat(64);
+    let protocol = VaultProtocol::DedicatedV2;
+    let argv = protocol.bootstrap_args(&id);
+    assert_eq!(argv.len(), 6);
+    assert_eq!(argv[5], "--create-dedicated-vault");
+    assert_ne!(protocol.boot_ok(), VaultProtocol::ExistingStockV1.boot_ok());
+    let good = serde_json::json!({"type":"studio_strict_status","capabilityVersion":2,"profileId":id,
+        "status":"ready_for_encrypted_import","keyStorage":"dedicated_os_vault_verified",
+        "capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}});
+    let encode = |v: &serde_json::Value| format!("{v}\n");
+    assert!(verify_status(encode(&good).as_bytes(), &id, protocol).is_ok());
+    assert!(
+        verify_status(
+            encode(&good).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
+    let mut crossed = good.clone();
+    crossed["keyStorage"] = serde_json::json!("existing_os_vault_verified");
+    assert!(verify_status(encode(&crossed).as_bytes(), &id, protocol).is_err());
+    crossed["capabilityVersion"] = serde_json::json!(1);
+    assert!(verify_status(encode(&crossed).as_bytes(), &id, protocol).is_err());
+}
+#[cfg(unix)]
+#[test]
+#[ignore = "explicit local Python3 synthetic process only; not OS vault proof"]
+fn dedicated_v2_protocol_refuses_v1_markers_and_manifest() {
+    let (_tmp, studio, project, v1pin) = fixture();
+    let pin = ReleasePin {
+        protocol: VaultProtocol::DedicatedV2,
+        ..v1pin
+    };
+    let review = Manager::at(&studio, pin)
+        .unwrap()
+        .plan_fresh(&project, fixture_selection())
+        .unwrap();
+    assert!(review.creates_dedicated_vault());
+    let profile = review.confirm_bootstrap().unwrap();
+    assert_eq!(profile.manifest.schema, 3);
+    let id = profile.manifest.id.clone();
+    let path = profile.layout.agent.clone();
+    drop(profile);
+    assert!(
+        Manager::at(&studio, v1pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection())
+            .is_err()
+    );
+    fs::write(path.join("fixture-scenario"), "stock-status").unwrap();
+    assert!(matches!(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection()),
+        Err(Failure::Capability)
+    ));
+    fs::remove_file(path.join("fixture-scenario")).unwrap();
+    let profile = import(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection())
+            .unwrap(),
+    );
+    fs::write(path.join("fixture-scenario"), "v1-ready").unwrap();
+    assert!(matches!(
+        profile.start_new_session(),
+        Err(Failure::Capability)
+    ));
+    fs::remove_file(path.join("fixture-scenario")).unwrap();
+    let profile = Manager::at(&studio, pin)
+        .unwrap()
+        .open_existing(&id, &project, &fixture_selection())
+        .unwrap();
+    let mut session = profile.start_new_session().unwrap();
+    session.prompt("write a synthetic fixture").unwrap();
+    let approval = next_approval(&mut session);
+    assert_eq!(approval.tool(), "write");
+    session.answer(approval, false).unwrap();
+    next_settle(&mut session);
+    assert!(!project.join("out.txt").exists());
+    session.close().unwrap();
 }

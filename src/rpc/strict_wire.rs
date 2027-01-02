@@ -74,14 +74,15 @@ fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
     }
     let cap: ReadyMarker =
         serde_json::from_value(frame["studioStrict"].clone()).map_err(|_| Failure::Capability)?;
-    if cap.capability_version != 1
+    let protocol = profile.manager.runtime.pin.protocol;
+    if cap.capability_version != protocol.capability_version()
         || cap.profile_id != profile.manifest.id
         || cap.mode != "approved_file_read_write"
         || cap.provider != profile.manifest.selection.provider
         || cap.model_id != profile.manifest.selection.model
         || cap.session_id != session
         || !tools_match(&cap.active_tools)
-        || cap.key_storage != "existing_os_vault_verified"
+        || cap.key_storage != protocol.key_storage()
     {
         return Err(Failure::Capability);
     }

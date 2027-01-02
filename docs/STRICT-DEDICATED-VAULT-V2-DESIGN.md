@@ -18,7 +18,7 @@ Native fresh bootstrap（marker env ABSENT, no stdin）：
 omp auth bootstrap --require-encryption --studio-strict-id <id> --create-dedicated-vault
 ```
 
-要求全新空 agent dir，exclusive durable reservation 同一 ID，明确检查两个时点 slot absent，runtime cryptographic random 32 bytes，写入唯一新 slot，读回验证，再使用该 key 初始化 sealed DB challenge；Bun.secrets.set 是 upsert 不是原子 CAS；唯一随机 ID + native/host exclusive file lock 对 cooperating processes 避免竞争，不声称阻挡恶意 same-user 进程。遇到存在值、vault unavailable/throw、可疑 marker/path、竞争、无法 readback、初始化不完整，拒绝并不暴露值。成功 stdout empty, stderr exact new marker 待 native implementation 固定。不能让用户在 bootstrap 结果不明的情况下录入 key。
+要求全新空 agent dir，exclusive durable reservation 同一 ID，明确检查两个时点 slot absent，runtime cryptographic random 32 bytes，写入唯一新 slot，读回验证，再使用该 key 初始化 sealed DB challenge；Bun.secrets.set 是 upsert 不是原子 CAS；唯一随机 ID + native/host exclusive file lock 对 cooperating processes 避免竞争，不声称阻挡恶意 same-user 进程。遇到存在值、vault unavailable/throw、可疑 marker/path、竞争、无法 readback、初始化不完整，拒绝并不暴露值。成功 stdout empty, stderr exact `Fresh dedicated encrypted-ready credential database and OS vault slot initialized; no stock vault key was changed.\n`。不能让用户在 bootstrap 结果不明的情况下录入 key。
 
 既有 v2 专用 profile status/import/RPC env 仅 profile ID marker（跟随同一 verified runtime；env_clear/strict sterilization unchanged）：
 `OMP_STUDIO_STRICT_PROFILE_ID=<id>`，`PI_CODING_AGENT_DIR=<canonical dedicated agent>`。
@@ -27,7 +27,7 @@ omp auth bootstrap --require-encryption --studio-strict-id <id> --create-dedicat
 ```json
 {"type":"studio_strict_status","capabilityVersion":2,"profileId":"<id>","status":"ready_for_encrypted_import","keyStorage":"dedicated_os_vault_verified","capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}}
 ```
-Native 检查 exact physical DB marker/challenge/schema/slot identity/live key；ready 不要求已录入模型 key。Rust v2 pin 必须精确接受 v2 status，不允许在 v2 失败后再试 v1 status/import。已有 import protocol `auth import --require-encryption -` bounded JSON stdin only，v2 成功 marker 待 native 固定（若和 v1 marker 同文字也必须先有 v2 status 和 pin）。每次 import/read/write/prompt/approve 都重新核验 scoped vault; `ready.studioStrict` 必须 capabilityVersion:2、keyStorage:dedicated_os_vault_verified、profileId、mode、provider/model/sessionId、activeTools 精确匹配 actual `get_state`。不开放 shell/MCP/extension/slash/ordinary runtime fallback。
+Native 检查 exact physical DB marker/challenge/schema/slot identity/live key；ready 不要求已录入模型 key。Rust v2 pin 必须精确接受 v2 status，不允许在 v2 失败后再试 v1 status/import。已有 import protocol `auth import --require-encryption -` bounded JSON stdin only，v2 成功 marker 与 v1 相同（必须先有 v2 status 和 pin）。每次 import/read/write/prompt/approve 都重新核验 scoped vault; `ready.studioStrict` 必须 capabilityVersion:2、keyStorage:dedicated_os_vault_verified、profileId、mode、provider/model/sessionId、activeTools 精确匹配 actual `get_state`。不开放 shell/MCP/extension/slash/ordinary runtime fallback。
 
 ## 3. 失败与不确定结果
 
@@ -42,3 +42,7 @@ Vault absent 且 OS 可用才允许新 bootstrap；错误／不可读／已有�
 5. Phase11 已发布实验 runtime 与 stock binary/profile 不覆盖、普通 workflow 无变化；Phase12 使用独立 tag、hash/size/source/promotion records。未来只有经审核的 v2 exact release metadata 可供 explicit install，实际 integrated GUI lifecycle 再决定 launch/key gate，unsigned experimental artifact 明确告知；无硬网络/OS 同用户 isolation 宣称。
 
 当前阶段仅协议设计；native agent 实现与 actual hosted evidence 尚未完成。
+
+## 宿主协议兼容源码（仍无 v2 pin）
+
+`VaultProtocol` private pin-bound enum 固定 v1 / v2 capabilityVersion、keyStorage、bootstrap args/exact success marker；v1 原来 manifest schema2，新 v2 schema3，reopen 必须同时核验 schema/release/source/hash/profile ID/project/selection/route。Native ready marker 依实际 verified pin 校验 exact version/storage，不允许自动 fallback。 `BootstrapReview::creates_dedicated_vault()` 供 future GUI 在用户确认前明确说明新专用槽，`Selection` getters 用于明确显示 provider/model。现有 production reviewed pin 仍 v1、GUI_ENABLE=false，**没有任何 v2 accepted artifact pin**。本地真实 adapter + FrameDecoder harness：7 常规 tests 和 3 explicit synthetic process tests 通过；后者新增 fake v2 fixture 验证 exact bootstrap flag、schema3、wrong-v1 status/ready/manifest 全拒绝、真实 fake native subprocess receive exact approval-deny + 没有写文件。Windows GNU all-targets typecheck、fmt passed。这些 synthetic tests 并不证明实际 OS vault 或 native v2 bundle。Native v2 positive and actual packaged host E2E still required.
