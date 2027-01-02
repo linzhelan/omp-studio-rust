@@ -5,7 +5,8 @@
 //! fixture uses a disposable hosted OS-vault slot, never user credentials.
 use super::*;
 use crate::rpc::strict_runtime::{
-    self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, Selection,
+    self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, ProfileChooser,
+    Selection,
 };
 use crate::strict_route_presets::StrictRoutePreset;
 
@@ -148,12 +149,26 @@ impl Backend {
         }
         Ok(())
     }
+    fn chooser_home(&self) -> Option<PathBuf> {
+        match self {
+            Self::Production { studio, .. } if release_available() => Some(studio.clone()),
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) if fixture.uses_dedicated_vault() => {
+                Some(fixture.studio().to_path_buf())
+            }
+            _ => None,
+        }
+    }
     fn report_stage(&self, _stage: &Stage, _preset_error: bool) {
         #[cfg(all(test, windows))]
         if let Self::WindowsFixture(fixture) = self {
             let (stage, key_len) = match _stage {
                 Stage::Form if _preset_error => ("config_preset_invalid", 0),
                 Stage::Form => ("config_form", 0),
+                Stage::ChooserLoading => ("config_chooser_loading", 0),
+                Stage::Chooser(_) => ("config_chooser_list", 0),
+                Stage::ChooserChoosing => ("config_chooser_choosing", 0),
+                Stage::ChooserFailed(_) => ("config_chooser_failed", 0),
                 Stage::Review(_) => ("config_review", 0),
                 Stage::Bootstrap(..) => ("config_bootstrap", 0),
                 Stage::Import(..) => ("config_import_review", 0),
@@ -259,6 +274,10 @@ fn profile_id_valid(id: &str) -> bool {
 /// credential DB is returned to the UI. Stage is intentionally not Debug/Clone.
 enum Stage {
     Form,
+    ChooserLoading,
+    Chooser(ProfileChooser),
+    ChooserChoosing,
+    ChooserFailed(Failure),
     Review(Route),
     Bootstrap(Route, BootstrapReview),
     Import(Route, ImportReview),
@@ -278,9 +297,36 @@ impl Stage {
             | Self::Busy(r, _)
             | Self::Complete(r) => Some(r),
             Self::Failed(r, _) | Self::Cancelled(r) => r.as_ref(),
-            Self::Form => None,
+            Self::Form | Self::ChooserLoading | Self::Chooser(_) | Self::ChooserChoosing | Self::ChooserFailed(_) => None,
         }
     }
+}
+// A chosen list row only yields public metadata. Reconfirm that it matches
+// the current explicitly open project, and rebuild the exact Selection before
+// rendering its route for a second, separate open-existing consent.
+fn bind_choice_route(
+    id: String,
+    stored_project: PathBuf,
+    selection: Selection,
+    current_project: &Path,
+) -> StrictResult<Route> {
+    if !profile_id_valid(&id) || !canonical_review_matches(current_project, &stored_project) {
+        return Err(Failure::Profile);
+    }
+    let (context, output) = selection.model_limits();
+    let route = Route::validate(
+        selection.provider(),
+        selection.model_id(),
+        selection.base_url(),
+        &context.to_string(),
+        &output.to_string(),
+        &stored_project,
+        Some(&id),
+    )?;
+    if route.selection != selection {
+        return Err(Failure::Profile);
+    }
+    Ok(route)
 }
 fn failed(route: Route, result: StrictResult<Stage>) -> Stage {
     result.unwrap_or_else(|e| Stage::Failed(Some(route), e))
@@ -378,6 +424,7 @@ struct Dialog {
     existing: bool,
     handoff: bool,
     id_copied: bool,
+    chooser_generation: u64,
     preset: StrictRoutePreset,
     preset_error: bool,
     provider: Field,
@@ -412,6 +459,7 @@ impl Dialog {
             existing: false,
             handoff: false,
             id_copied: false,
+            chooser_generation: 0,
             preset: StrictRoutePreset::Custom,
             preset_error: false,
             provider: input(
@@ -430,6 +478,70 @@ impl Dialog {
     }
     fn read(f: &Field, cx: &App) -> String {
         f.read(cx).value().to_string()
+    }
+    fn run_chooser(
+        &mut self,
+        stage: Stage,
+        work: impl FnOnce() -> StrictResult<Stage> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.chooser_generation = self.chooser_generation.wrapping_add(1);
+        let generation = self.chooser_generation;
+        self.stage = stage;
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or(Err(Failure::Unconfirmed))
+                .unwrap_or_else(Stage::ChooserFailed)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.chooser_generation == generation
+                    && matches!(s.stage, Stage::ChooserLoading | Stage::ChooserChoosing)
+                {
+                    s.stage = result;
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+    fn browse_profiles(&mut self, cx: &mut Context<Self>) {
+        if !self.existing || !self.backend.permitted()
+            || !matches!(self.stage, Stage::Form | Stage::Chooser(_) | Stage::ChooserFailed(_))
+        {
+            return;
+        }
+        let Some(studio) = self.backend.chooser_home() else { return; };
+        self.preset_error = false;
+        self.run_chooser(Stage::ChooserLoading, move || {
+            let list = ProfileChooser::enumerate_explicit(&studio)?;
+            Ok(Stage::Chooser(list))
+        }, cx);
+    }
+    fn choose_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.backend.permitted() || !matches!(self.stage, Stage::Chooser(_)) {
+            return;
+        }
+        let Stage::Chooser(snapshot) = std::mem::replace(&mut self.stage, Stage::ChooserChoosing) else { return; };
+        let project = self.backend.project().to_path_buf();
+        self.run_chooser(Stage::ChooserChoosing, move || {
+            let chosen = snapshot.choose(index)?;
+            let (id, stored, selection) = chosen.into_parts();
+            let route = bind_choice_route(id, stored, selection, &project)?;
+            Ok(Stage::Review(route))
+        }, cx);
+    }
+    fn return_manual(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.stage, Stage::ChooserLoading | Stage::Chooser(_) | Stage::ChooserChoosing | Stage::ChooserFailed(_)) {
+            return;
+        }
+        // No operation scans outside the fixed scope or touches the vault.
+        // An obsolete read-only worker result must not reopen its UI.
+        self.chooser_generation = self.chooser_generation.wrapping_add(1);
+        self.preset_error = false;
+        self.stage = Stage::Form;
+        cx.notify();
     }
     fn choose_preset(&mut self, preset: StrictRoutePreset, w: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.stage, Stage::Form) || self.preset == preset {
@@ -797,6 +909,37 @@ fn preset_control_id(preset: StrictRoutePreset) -> &'static str {
     }
 }
 
+fn choose_profile_button(cx: &Context<Dialog>, index: usize) -> Stateful<Div> {
+    let id = SharedString::from(format!("strict-profile-pick-{index}"));
+    let button = row();
+    #[cfg(all(test, windows))]
+    let button = {
+        let record_id = id.clone();
+        button.on_children_prepainted(move |bounds, w, _| {
+            if let Some(label) = bounds.first() {
+                let p = label.center();
+                strict::record_windows_gui_control(
+                    record_id.as_ref(),
+                    f32::from(p.x) * w.scale_factor(),
+                    f32::from(p.y) * w.scale_factor(),
+                );
+            }
+        })
+    };
+    button.id(id)
+        .cursor_pointer().rounded(px(8.)).border_1().border_color(rgb(LINE))
+        .bg(white()).text_color(rgb(BLUE)).px_3().py_2().text_size(px(13.))
+        .hover(|d| d.bg(rgb(TINT)))
+        .child("审核此配置")
+        .on_click(cx.listener(move |s, _, _, cx| s.choose_profile(index, cx)))
+}
+fn chooser_date(seconds: Option<u64>) -> String {
+    seconds.and_then(|n| i64::try_from(n).ok())
+        .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+        .map(|d| format!("文件系统创建日期（参考）{}", d.format("%Y-%m-%d")))
+        .unwrap_or_else(|| "创建日期未知".into())
+}
+
 fn action(
     cx: &Context<Dialog>,
     id: &'static str,
@@ -893,7 +1036,11 @@ impl Render for Dialog {
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-new","创建新专用配置",!self.existing,|s,_,cx|{s.existing=false;cx.notify();}))
                         .child(action(cx,"strict-existing","打开已有专用配置",self.existing,|s,_,cx|{s.existing=true;cx.notify();})))
-                    .when(self.existing,|d|d.child(hint("必须输入已知 64 位专用配置 ID，且重新审核相同项目、服务商、模型与地址；不使用普通 OMP 的数据库。")).child(Input::new(&self.profile_id).w_full()))
+                    .when(self.existing,|d|d
+                        .when(self.backend.chooser_home().is_some(), |d|d.child(action(cx,"strict-browse-profiles","浏览本地专用配置",true,|s,_,cx|s.browse_profiles(cx)))
+                            .child(hint("只读取受保护的公开清单；不读取密钥，不检查系统凭据，不启动运行时或联网。")))
+                        .child(hint("也可手动输入已知 64 位专用配置 ID，并审核相同项目、服务商、模型与地址。"))
+                        .child(Input::new(&self.profile_id).w_full()))
                     .child(hint("兼容接口预设（更换清空模型与限制，不查询、不登录）"))
                     .child(row().flex_wrap().gap_2().children(StrictRoutePreset::ALL.into_iter().map(|preset| {
                         action(cx, preset_control_id(preset), preset_button_label(preset), self.preset == preset, move |s,w,cx| s.choose_preset(preset,w,cx))
@@ -908,8 +1055,39 @@ impl Render for Dialog {
                         .child(col().flex_1().child(hint("最大输出 Token")).child(Input::new(&self.output).w_full())))
                     .child(hint("当前仅支持项目内读写文件、逐次审批。不提供未验证的只读模式。"));
             }
+            Stage::ChooserLoading | Stage::ChooserChoosing => {
+                content = content
+                    .child(pill(if matches!(self.stage, Stage::ChooserLoading) {"正在读取本地公开清单"} else {"正在重新核验选中的公开清单"}))
+                    .child(hint("仅后台读取受保护的有限本地元数据；不会核验凭据或启动程序。"))
+                    .child(action(cx,"strict-chooser-back","取消并返回手动输入",false,|s,_,cx|s.return_manual(cx)));
+            }
+            Stage::Chooser(list) => {
+                content = content
+                    .child(title("已有专用配置"))
+                    .child(hint("此列表只显示本地清单身份后缀和可用的参考日期。不是账号登录、凭据或模型连接证明；只有选中一行后才会显示公开路由供审核。"))
+                    .child(row().gap_2()
+                        .child(action(cx,"strict-chooser-refresh","重新读取本地清单",false,|s,_,cx|s.browse_profiles(cx)))
+                        .child(action(cx,"strict-chooser-back","返回手动输入",false,|s,_,cx|s.return_manual(cx))))
+                    .when(list.omitted_count() > 0, |d|d.child(hint(format!("已忽略 {} 项不符合受保护清单要求的记录。不会自动修复或迁移。",list.omitted_count()))))
+                    .when(list.rows().is_empty(), |d|d.child(hint("未找到通过本地清单检查的专用配置。可返回手动输入或创建新的独立配置。")));
+                for (index, item) in list.rows().iter().enumerate() {
+                    content = content.child(card().w_full().child(row().w_full().justify_between()
+                        .child(col().min_w_0().gap_1()
+                            .child(text(format!("配置 …{}", item.id_suffix())))
+                            .child(hint(chooser_date(item.created_unix_seconds())))
+                            .child(hint(item.status_text())))
+                        .child(choose_profile_button(cx, index).flex_shrink_0())));
+                }
+            }
+            Stage::ChooserFailed(failure) => {
+                content = content.child(text(failure.label()).text_color(rgb(RED)))
+                    .child(hint("本地清单可能不可用、已变化或属于不同项目。未读取凭据或启动运行时；不会自动修复、重新连接或迁移。"))
+                    .child(row().gap_2()
+                        .child(action(cx,"strict-chooser-refresh","重新读取本地清单",false,|s,_,cx|s.browse_profiles(cx)))
+                        .child(action(cx,"strict-chooser-back","返回手动输入",false,|s,_,cx|s.return_manual(cx))));
+            }
             Stage::Review(_) => {
-                content=content.child(hint("确认上述精确地址和模型，再检查独立固定运行时；此步尚不录入密钥，不调用模型，不修改已有凭据。"))
+                content=content.child(hint("核对上述公开路由没有误填 API Key 或密码。只有确认精确项目、地址和模型后才检查独立固定运行时；此步尚不录入密钥，不调用模型，不修改已有凭据。"))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-preflight","确认并核验专用配置",true,|s,_,cx|s.confirm_route(cx)))
                         .child(action(cx,"strict-edit","返回修改",false,|s,w,cx|s.edit_route(RouteEdit::Back,w,cx))));
@@ -1096,6 +1274,17 @@ mod tests {
         if let Some(normal) = canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
             assert!(canonical_review_matches(Path::new(normal), &canonical));
         }
+    }
+    #[test]
+    fn chooser_route_requires_current_exact_project_and_public_identity() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let canonical = project.path().canonicalize().unwrap();
+        let selection = strict::Selection::new("studio", "test", "https://fixture.example.invalid/v1", 4096, 512).unwrap();
+        let id = "a9".repeat(32);
+        assert!(super::bind_choice_route(id.clone(), canonical.clone(), selection.clone(), project.path()).is_ok());
+        assert!(super::bind_choice_route(id.clone(), canonical.clone(), selection.clone(), other.path()).is_err());
+        assert!(super::bind_choice_route("not-a-profile".into(), canonical, selection, project.path()).is_err());
     }
     #[test]
     fn explicit_route_and_masked_key_rules() {

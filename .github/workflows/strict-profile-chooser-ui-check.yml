@@ -1,0 +1,47 @@
+name: Explicit protected strict profile chooser UI source gates
+on:
+  push:
+    branches: [phase15-strict-profile-chooser-ui]
+    paths: ["src/settings_strict_gui.rs", "src/rpc/strict_profile_chooser.rs", ".github/workflows/strict-profile-chooser-ui-check.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: strict-profile-chooser-ui-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase15-strict-profile-chooser-ui'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Format isolated candidate and retain precise source diff
+        shell: pwsh
+        run: |
+          cargo +stable fmt --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --no-ext-diff --binary -- src > chooser-format.patch
+          cargo +stable fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: cargo +stable check --all-targets --locked
+      - run: cargo +stable test --locked strict_profile_chooser
+      - run: cargo +stable test --locked settings::strict_gui::tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strict-chooser-source-format-proof
+          path: chooser-format.patch
+          if-no-files-found: ignore
+          retention-days: 7
