@@ -98,3 +98,5 @@ cargo build --release --locked
 - [ ] 第六轮：Windows 实机；图片/复杂 prelude 的安全原生草稿恢复。
 
 第六轮新增真实 Windows ConPTY（中文输入输出、颜色、选区、尺寸及重启）验收、无 Git 普通目录快照实际 GUI、原生问题修改分支与大图附件实际 GUI/localhost 模型验证；独立版本 Runtime 已通过实际 Linux 官方二进制安装诊断，Windows 真实 fixture 门禁已加入；安全凭据仍处于实验，必须解决完整运行生命周期以后才开放 GUI 真密钥。
+
+第六版 0.1.4 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946565)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946512)。真实 Windows 旧版升级保留配置、2 种 compact 尺寸、独立官方 Runtime 安装诊断、全部五项门禁及两份完整下载文件校验已通过。第七轮继续安全官方登录交接、文件/工作树操作和后台提醒，不启用未通过完整凭据安全生命周期验收的方案。

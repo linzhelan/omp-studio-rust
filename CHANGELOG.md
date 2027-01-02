@@ -1,6 +1,6 @@
 # 更新记录
 
-## 0.1.4 · 第六版 Windows 预览（待发布门禁）
+## 0.1.4 · [第六版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991)
 
 - 纯文本历史问题支持真正原生修改 / 重答分支，创建时保留原会话并预填独立草稿，不自动请求模型。
 - 普通目录即使系统未安装 Git，也可在严格安全确认后使用任务快照、原生 Rust 行级 Diff、审查和带备份恢复；Git 项目仍使用 Git。
@@ -8,7 +8,7 @@
 - 真实 Windows ConPTY 启动光标应答修复，实际中文输入输出、ANSI、resize、选择和重启测试通过。
 - 可在发行 API 不可用时主动核验固定官方 19.9.2（Windows x64/Linux glibc x64），或查询正式发行，再安装已校验的官方独立 Runtime 至新版本目录，单独确认选用及隔离诊断、保留旧设置及 bundled Runtime，可回滚；打包固定官方 GitHub Runtime 资产大小和 SHA。
 - 严格凭据库实验验证成功但常规 OMP 全生命周期仍存在明文回退及子进程环境变量继承边界；不开放未经证实安全的图形密钥录入。准确告知环境变量风险。
-- 新一轮 Windows 构建包括从已验证 0.1.3 MSI 升级与真实独立 OMP 安装诊断门禁。
+- Windows 实际真实 0.1.3 → 0.1.4 MSI 升级保留合成配置、干净安装卸载、官方独立 OMP 安装/隔离版本诊断、96 DPI 下 920×685 和 980×700 两种原生窗口响应及正常关闭，全部通过；不代表物理多 DPI 测试。
 
 ## 0.1.3 · [第五版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-6291bbc1)
 
