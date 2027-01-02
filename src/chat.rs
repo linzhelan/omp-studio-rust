@@ -6,7 +6,7 @@ mod approval;
 mod attachments;
 pub(crate) mod completion;
 pub(crate) mod composer;
-mod references;
+pub(crate) mod references;
 pub mod transcript;
 use approval::{FieldKind, Form, FormOption};
 use attachments::{

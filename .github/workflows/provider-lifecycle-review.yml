@@ -2,7 +2,7 @@ name: Exact provider lifecycle review source gates
 on:
   push:
     branches: [phase16-provider-lifecycle-review]
-    paths: ["src/settings.rs", "src/settings_native.rs", "src/chat.rs", ".github/workflows/provider-lifecycle-review.yml"]
+    paths: ["src/settings.rs", "src/settings_native.rs", "src/provider_native_tests.rs", "src/chat.rs", ".github/workflows/provider-lifecycle-review.yml"]
 permissions:
   contents: read
 concurrency:
@@ -38,10 +38,23 @@ jobs:
       - run: cargo +stable check --all-targets --locked
       - run: cargo +stable test --locked settings::native::tests
       - run: cargo +stable test --locked provider_lifecycle_tests
+      - name: Actual native Studio provider review handlers on isolated file-only fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ("provider-native-"+[Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_PROVIDER_TEST_ROOT=$root
+          $env:OMP_STUDIO_HOME=Join-Path $root 'studio'
+          $env:PI_CODING_AGENT_DIR=Join-Path $root 'agent'
+          cargo +stable test --locked settings::provider_native_tests::actual_native_provider_review_and_dependency_guards -- --ignored --exact --nocapture --test-threads=1 | Tee-Object provider-native.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path provider-native.log -SimpleMatch 'ACTUAL NATIVE PROVIDER LIFECYCLE HANDLERS VERIFIED')) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: provider-lifecycle-source-format-proof
-          path: provider-format.patch
+          path: |
+            provider-format.patch
+            provider-native.log
           if-no-files-found: ignore
           retention-days: 7

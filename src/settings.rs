@@ -762,6 +762,17 @@ impl Studio {
         self.set("provider_output", "", w, cx);
         self.set("provider_env", "", w, cx);
     }
+    fn set_default_provider_model(&mut self, key: &str, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(self.save_enabled, "本地工作台设置为只读，不能保存");
+        ensure!(!self.settings_panel.provider_write_active(), "请等待当前服务商配置写入完成");
+        ensure!(self.settings_panel.inventory.as_ref().is_some_and(|i| i.project == self.project && i.runtime == self.store.runtime && i.models.iter().any(|m| m.key() == key)), "模型目录已改变，请刷新后重新选择");
+        self.store.model = key.to_owned();
+        self.set("model", key.to_owned(), w, cx);
+        self.info("已设置新会话默认模型；当前会话模型不变，连接能力仍需验证");
+        self.dirty = true;
+        self.save();
+        Ok(())
+    }
     fn provider_context(&self, selected: Option<&ProviderRow>) -> Result<ProviderContext> {
         ensure!(!self.settings_panel.busy, "请等待当前配置读取或写入完成");
         let inv = self.settings_panel.inventory.as_ref().context("请先刷新本地模型配置")?;
@@ -811,6 +822,11 @@ impl Studio {
             }
         }
         impact
+    }
+    fn require_durable_provider_dependencies(&mut self) -> Result<()> {
+        ensure!(!self.save(), "工作台默认模型或任务设置保存失败，未修改服务商");
+        ensure!(self.save_thread.is_none() && !self.dirty, "正在保存工作台默认模型或任务设置；保存后请再次确认");
+        Ok(())
     }
     fn provider_write(&mut self, id: String, message: &'static str, work: impl FnOnce(&Path, &Path) -> Result<()> + Send + 'static) -> Result<()> {
         ensure!(self.settings_panel.provider_write.is_none(), "请等待当前服务商保存或删除完成");
@@ -926,6 +942,9 @@ impl Studio {
         } else {
             ensure!(!impact.terminal_or_account, "请先结束 OMP 配置终端或账号操作");
         }
+        if pending.changes_route {
+            self.require_durable_provider_dependencies()?;
+        }
         let pending = self.settings_panel.provider_save_pending.take().unwrap();
         let guard = pending.context.guard();
         let id = pending.edit.id.clone();
@@ -953,6 +972,7 @@ impl Studio {
         ensure!(self.provider_impact(&row.id).blockers(true).is_empty(), "服务商仍被使用，请取消并重新审核");
         let id = row.id.clone();
         let guard = review.guard();
+        self.require_durable_provider_dependencies()?;
         self.settings_panel.confirm_provider = None;
         self.settings_panel.probe_result = None;
         self.settings_panel.probe_pending = None;
@@ -2596,16 +2616,7 @@ impl Studio {
                             cx,
                             format!("default-{key}"),
                             if current { "默认" } else { "设为默认" },
-                            move |s, w, cx| {
-                                ensure!(s.save_enabled, "本地工作台设置为只读，不能保存");
-                                ensure!(!s.settings_panel.provider_write_active(), "请等待当前服务商配置写入完成");
-                                s.store.model = set_key.clone();
-                                s.set("model", set_key.clone(), w, cx);
-                                s.info("已设置新会话默认模型；当前会话模型不变，连接能力仍需验证");
-                                s.dirty = true;
-                                s.save();
-                                Ok(())
-                            },
+                            move |s, w, cx| s.set_default_provider_model(&set_key, w, cx),
                         )),
                 );
                 if detail_open {
@@ -4742,7 +4753,7 @@ mod settings_layout_tests {
 
 #[cfg(test)]
 mod provider_lifecycle_tests {
-    use super::*;
+    use super::{Panel, ProviderImpact, provider_key_matches};
     #[test]
     fn exact_provider_prefix_and_dependency_policy() {
         assert!(provider_key_matches("my-local", "my-local/model"));
@@ -4769,3 +4780,7 @@ mod provider_lifecycle_tests {
         assert!(!panel.provider_write_active());
     }
 }
+
+#[cfg(test)]
+#[path = "provider_native_tests.rs"]
+mod provider_native_tests;
