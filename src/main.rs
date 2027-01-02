@@ -17,6 +17,7 @@ mod onboarding;
 mod popout;
 mod rpc;
 mod settings;
+mod strict_download;
 mod strict_route_presets;
 mod strict_session_ui;
 mod terminal_quote;

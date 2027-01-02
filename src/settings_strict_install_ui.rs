@@ -5,8 +5,12 @@ use super::*;
 use crate::rpc::strict_runtime::{
     self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeRelease,
 };
+use crate::strict_download::{self, VerifiedDownload};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
-#[derive(Clone)]
 enum Stage {
     Initial,
     Checking,
@@ -14,13 +18,24 @@ enum Stage {
     Picking,
     PickerUnavailable,
     Review(PathBuf),
+    Downloading {
+        cancel: Arc<AtomicBool>,
+        progress: Arc<AtomicU64>,
+    },
+    DownloadReady(VerifiedDownload),
+    DownloadError {
+        cancelled: bool,
+    },
     Installing,
     Complete(RuntimeInstallOutcome),
     Error(Failure),
 }
 impl Stage {
     fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Picking | Self::Installing)
+        matches!(
+            self,
+            Self::Checking | Self::Picking | Self::Downloading { .. } | Self::Installing
+        )
     }
     fn can_pick(&self) -> bool {
         matches!(self, Self::State(RuntimeInstallState::Missing))
@@ -40,6 +55,14 @@ struct InstallDialog {
     stage: Stage,
     #[cfg(all(test, windows))]
     fixture: Option<std::sync::Arc<strict::WindowsGuiFixture>>,
+}
+
+impl Drop for InstallDialog {
+    fn drop(&mut self) {
+        if let Stage::Downloading { cancel, .. } = &self.stage {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub(super) fn open_install(
@@ -129,6 +152,9 @@ impl InstallDialog {
                 Stage::Picking => "install_picking",
                 Stage::PickerUnavailable => "install_picker_failed",
                 Stage::Review(_) => "install_review",
+                Stage::Downloading { .. } => "install_downloading",
+                Stage::DownloadReady(_) => "install_download_ready",
+                Stage::DownloadError { .. } => "install_download_error",
                 Stage::Installing => "install_copying",
                 Stage::Error(_) => "install_failed",
             };
@@ -143,6 +169,7 @@ impl InstallDialog {
                 && r.sha256() == self.release.sha256()
                 && r.source_commit() == self.release.source_commit()
                 && r.release_url() == self.release.release_url()
+                && r.managed_destination_label() == self.release.managed_destination_label()
         })
     }
     fn check(&mut self, cx: &mut Context<Self>) {
@@ -221,6 +248,141 @@ impl InstallDialog {
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let outcome = Manager::install_verified(&studio, &source)?;
+                if Manager::installed_state(&studio) != RuntimeInstallState::Verified {
+                    return Err(Failure::Identity);
+                }
+                Ok(outcome)
+            }))
+            .unwrap_or(Err(Failure::Unconfirmed))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.stage = if s.same_release() {
+                    match result {
+                        Ok(o) => Stage::Complete(o),
+                        Err(e) => Stage::Error(e),
+                    }
+                } else {
+                    Stage::Error(Failure::Identity)
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn download(&mut self, cx: &mut Context<Self>) {
+        if !self.stage.can_pick() || !self.same_release() {
+            return;
+        }
+        // Explicit UI action only. The helper accepts the reviewed release,
+        // never user-supplied URLs, credentials or moving latest releases.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        self.stage = Stage::Downloading {
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        };
+        let studio = self.studio.clone();
+        let release = self.release;
+        let task_cancel = cancel.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                strict_download::download(&studio, release, &task_cancel, &progress)
+            }))
+            .ok()
+            .and_then(|r| r.ok());
+            if task_cancel.load(Ordering::Acquire) {
+                drop(result);
+                None
+            } else {
+                result
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let mut result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let cancelled = cancel.load(Ordering::Acquire);
+                if s.same_release() && !cancelled {
+                    if let Some(a) = result.take() {
+                        s.stage = Stage::DownloadReady(a);
+                    } else {
+                        s.stage = Stage::DownloadError { cancelled: false };
+                    }
+                } else if cancelled {
+                    s.stage = Stage::DownloadError { cancelled: true };
+                } else {
+                    s.stage = Stage::Error(Failure::Identity);
+                }
+                cx.notify();
+            });
+            if let Some(artifact) = result {
+                // Window closed or cancellation raced the final digest result.
+                // Drop the owned staging lease on the background executor.
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(artifact);
+                    })
+                    .detach();
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(250)).await;
+                let active = this
+                    .update(cx, |s, cx| {
+                        let running = matches!(s.stage, Stage::Downloading { .. });
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if let Stage::Downloading { cancel, .. } = &self.stage {
+            cancel.store(true, Ordering::Release);
+            cx.notify();
+        }
+    }
+    fn discard_download(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.stage, Stage::DownloadReady(_)) {
+            return;
+        }
+        if let Stage::DownloadReady(artifact) =
+            std::mem::replace(&mut self.stage, Stage::State(RuntimeInstallState::Missing))
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    drop(artifact);
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+    fn install_download(&mut self, cx: &mut Context<Self>) {
+        if !self.same_release() || !matches!(self.stage, Stage::DownloadReady(_)) {
+            return;
+        }
+        let Stage::DownloadReady(artifact) = std::mem::replace(&mut self.stage, Stage::Installing)
+        else {
+            return;
+        };
+        let studio = self.studio.clone();
+        let task = cx.background_executor().spawn(async move {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let outcome = artifact
+                    .install_after_confirmation()
+                    .map_err(|_| Failure::Unconfirmed)?;
                 if Manager::installed_state(&studio) != RuntimeInstallState::Verified {
                     return Err(Failure::Identity);
                 }
@@ -331,12 +493,13 @@ impl Render for InstallDialog {
             Stage::Checking=>content=content.child(pill("正在后台核验固定文件")),
             Stage::State(RuntimeInstallState::Missing)=>content=content
                 .child(text("尚未安装该专用运行时").text_color(rgb(DIM)))
-                .child(hint("在官方实验发行页下载指定文件，再选择已下载的 EXE。不会自动联网下载。系统安全警告不能被此摘要核验替代。"))
+                .child(hint(format!("可明确点击下载约 {:.0} MiB 的固定文件，只下载数据并校验；稍后仍须单独确认安装。不会自动联网或启动，不改动普通 OMP。也可从发行页手动下载。系统安全警告不能被摘要核验替代。",self.release.size() as f64/1048576.)))
                 .child(row().flex_wrap().gap_2()
+                    .child(action(cx,"strict-download","下载固定文件（联网）",true,|s,_,cx|s.download(cx)))
                     .child(action(cx,"strict-open-release","打开官方实验发行页",false,|s,_,cx|{
                         if s.same_release(){cx.open_url(s.release.release_url());}
                     }))
-                    .child(action(cx,"strict-select-local","选择已下载的 EXE",true,|s,w,cx|s.choose(w,cx)))),
+                    .child(action(cx,"strict-select-local","选择已下载的 EXE",false,|s,w,cx|s.choose(w,cx)))),
             Stage::State(RuntimeInstallState::Rejected)=>content=content
                 .child(text("现有路径或文件身份未通过核验，不能使用或覆盖。").text_color(rgb(RED)))
                 .child(hint("不会删除或替换不匹配的文件，不会改用普通运行时。请先核对专用安装目录；之后可重新检查。"))
@@ -354,6 +517,28 @@ impl Render for InstallDialog {
                 .child(row().flex_wrap().gap_2()
                     .child(action(cx,"strict-install-confirm","确认仅复制并校验",true,|s,_,cx|s.install(cx)))
                     .child(action(cx,"strict-install-cancel","取消",false,|s,_,cx|s.cancel_review(cx))))),
+            Stage::Downloading { cancel, progress } => {
+                let received = progress.load(Ordering::Acquire).min(self.release.size());
+                let stopping = cancel.load(Ordering::Acquire);
+                let heading = if stopping { "正在取消并清理临时文件" } else if received == self.release.size() { "已接收全部数据，正在最终摘要核验" } else { "正在下载固定文件" };
+                content = content.child(pill(heading))
+                    .child(hint(format!("{:.1} / {:.1} MiB · {:.0}%", received as f64/1048576.,self.release.size() as f64/1048576.,100.*received as f64/self.release.size() as f64)))
+                    .child(hint("仅后台下载原始数据，失败的传输可能安全续接或从头开始；不会启动或安装。取消可能需等待当前有界网络读取结束；强制退出时可能保留独立未执行临时文件。"))
+                    .when(!stopping, |d| d.child(action(cx,"strict-download-cancel","取消下载",false,|s,_,cx|s.cancel_download(cx))));
+            }
+            Stage::DownloadReady(artifact) => content = content.child(card()
+                .child(title("下载完整并通过固定 SHA-256 核验（尚未安装）"))
+                .child(hint(format!("{} · {} · {} 字节",artifact.tag(),artifact.file_name(),artifact.size())))
+                .child(hint(format!("SHA-256：{}",artifact.sha256())).whitespace_normal())
+                .child(hint(format!("独立目标：{}",self.release.managed_destination_label())).whitespace_normal())
+                .child(hint("只有单独确认才将已核验数据复制到专用目录并再次校验；不执行，不覆盖普通 OMP，不创建账号。"))
+                .child(row().flex_wrap().gap_2()
+                    .child(action(cx,"strict-download-install","确认安装已核验文件",true,|s,_,cx|s.install_download(cx)))
+                    .child(action(cx,"strict-download-discard","丢弃下载",false,|s,_,cx|s.discard_download(cx))))),
+            Stage::DownloadError { cancelled } => content = content
+                .child(text(if *cancelled { "下载已取消；未安装。" } else { "下载或校验未完成；未安装。" }).text_color(rgb(DIM)))
+                .child(hint("没有自动重试安装或改用其他源；如需再次尝试，先重新检查专用目录，也可使用原手动下载入口。"))
+                .child(action(cx,"strict-download-recheck","重新检查",true,|s,_,cx|s.check(cx))),
             Stage::Installing=>content=content.child(pill("正在后台复制并核验"))
                 .child(hint("已开始的复制不因关闭窗口撤销；不执行或启用运行时，不会自动重试。")),
             Stage::Complete(outcome)=>content=content.child(text(match outcome {
@@ -461,6 +646,10 @@ mod tests {
     }
 
     use super::{RuntimeInstallOutcome, RuntimeInstallState, Stage};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    };
     #[test]
     fn install_selection_only_for_missing_and_never_rejected_or_verified() {
         assert!(Stage::State(RuntimeInstallState::Missing).can_pick());
@@ -478,5 +667,12 @@ mod tests {
         assert!(Stage::Complete(RuntimeInstallOutcome::AlreadyVerified).verified());
         assert!(!Stage::State(RuntimeInstallState::Missing).verified());
         assert!(!Stage::Installing.verified());
+        let downloading = Stage::Downloading {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(AtomicU64::new(0)),
+        };
+        assert!(downloading.busy());
+        assert!(!downloading.can_pick());
+        assert!(!downloading.verified());
     }
 }

@@ -379,6 +379,83 @@ fn under_private_dir(path: &Path, root: &Path) -> bool {
         path.starts_with(root)
     }
 }
+// Dedicated downloader staging is outside the managed executable tree.
+// Only fresh, precisely named children of the canonical Studio directory
+// may use these helpers; no caller can change an existing ACL.
+pub(crate) fn canonical_download_home(studio: &Path) -> Result<PathBuf> {
+    canonical_dir(studio)
+}
+fn download_private_name(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or(Failure::Profile)?;
+    let canonical = canonical_dir(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Failure::Profile)?;
+    let suffix = name
+        .strip_prefix(".strict-download-")
+        .ok_or(Failure::Profile)?;
+    let id = uuid::Uuid::parse_str(suffix).map_err(|_| Failure::Profile)?;
+    if id.to_string() != suffix || child_path(&canonical.join(name))? != child_path(path)? {
+        return Err(Failure::Profile);
+    }
+    Ok(())
+}
+pub(crate) fn create_download_private_directory(path: &Path) -> Result<()> {
+    download_private_name(path)?;
+    #[cfg(windows)]
+    strict_acl::create_private_directory(path)?;
+    #[cfg(unix)]
+    private_new(path)?;
+    #[cfg(not(any(windows, unix)))]
+    return Err(Failure::Disabled);
+    verify_download_private_directory(path)
+}
+pub(crate) fn verify_download_private_directory(path: &Path) -> Result<()> {
+    download_private_name(path)?;
+    private_existing(path)?;
+    #[cfg(windows)]
+    strict_acl::verify_directory(path, true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = plain(path, true)?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o700 {
+            return Err(Failure::Profile);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    return Err(Failure::Disabled);
+    Ok(())
+}
+pub(crate) fn verify_download_private_file(path: &Path) -> Result<()> {
+    if path.file_name().and_then(|x| x.to_str()) != Some("runtime.download") {
+        return Err(Failure::Profile);
+    }
+    verify_download_private_directory(path.parent().ok_or(Failure::Profile)?)?;
+    let meta = plain(path, false)?;
+    if child_path(&path.canonicalize().map_err(|_| Failure::Profile)?)? != child_path(path)? {
+        return Err(Failure::Profile);
+    }
+    #[cfg(windows)]
+    strict_acl::verify_file(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(Failure::Profile);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    #[cfg(not(any(windows, unix)))]
+    return Err(Failure::Disabled);
+    Ok(())
+}
+
 fn overlaps(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
