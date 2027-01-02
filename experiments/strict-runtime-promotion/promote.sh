@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Execute only after independent reviewed adapter evidence is pinned, manual
-# dispatch, and all exact artifact checks pass. Never overwrite a release/tag.
+# Execute only after independent reviewed adapter evidence is pinned, explicit
+# branch authorization, and all exact artifact checks pass. Never overwrite a release/tag.
 set -euo pipefail
 repo=linzhelan/omp-studio-rust
 tag=experimental-omp-v19.9.2-strict-phase11
 tested=798ec2505c4da92381bef82c838e3a9551330c8e
 assets="$1"
-[[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == "$repo" && "$GITHUB_REF" == refs/heads/phase11-runtime-promotion && "$PROMOTION_CONFIRM" == PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME ]]
 here="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+bash "$here/authorize.sh"
 PROMOTION_EVIDENCE_OUT="$assets/promotion-evidence.json" bash "$here/verify_ci.sh"
 # The verified manifest and checked release assets, not a new rebuild, are
 # promoted. A new release is draft until *all* GitHub asset digests match.

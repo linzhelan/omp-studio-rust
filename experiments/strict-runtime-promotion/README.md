@@ -15,13 +15,30 @@ Adapter run: https://github.com/linzhelan/omp-studio-rust/actions/runs/532300143
 Original build run: https://github.com/linzhelan/omp-studio-rust/actions/runs/53229361748
 The preflight verifies actual immutable pin and proof ZIP positive marker.
 
-The workflow is manual-dispatch-only on refs/heads/phase11-runtime-promotion,
-requires exact confirmation string and fails closed if any immutable evidence differs. GitHub
-workflow_dispatch requires the workflow file be present on the default branch to
-be dispatchable. This independent branch is deliberately not merged; root can
-select the branch only after deliberate default-branch workflow enablement or
-equivalent explicitly approved invocation. No push/scheduled trigger.
- 
+The workflow accepts only the exact repository and
+refs/heads/phase11-runtime-promotion branch. Manual dispatch requires exact
+confirmation value PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME. GitHub requires a
+workflow on the default branch to support dispatch; no main change is needed
+for the alternative branch-only push authorization.
+
+**Alternative explicit push** (do not create until root authorizes release):
+create a single empty child commit on the prepared promotion branch with exact
+message `release: PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME`. Use the exact
+current tree unchanged; no source edits, merges, forced push, branch creation or
+multi-commit push. Check event after/head, before/parent, exact commit message,
+and parent/child tree identity independently inside both jobs and again before
+external release actions. A push with any other message or branch skips both
+jobs, including contents:write. This is a narrow explicit authorization, not an
+automatic release on ordinary pushes. The new workflow preparation commit itself
+has a deliberately different message, so it cannot authorize promotion.
+
+Before authorizing, wait until stable Studio 0.1.7 publishes and review the exact
+prepared promotion branch head. GitHub connector create_commit supports parent
+SHA and the same tree SHA: create the empty child with the exact authorization
+message, and use a nonforce update_ref with expected current head. No default
+branch workflow registration or manual dispatch needed. Do not authorize or
+attempt release from any other branch.
+
 Read-only preflight verifies exact successful original run 53229361748, expected
 5 green jobs including Windows and Linux actual positive; checks adapter run/job;
 retrieves the exact known artifact IDs via API, verifies metadata, archive size/digest,

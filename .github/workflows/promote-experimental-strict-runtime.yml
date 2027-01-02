@@ -1,5 +1,7 @@
-name: Manually promote verified experimental strict runtime
+name: Explicitly promote verified experimental strict runtime
 on:
+  push:
+    branches: [phase11-runtime-promotion]
   workflow_dispatch:
     inputs:
       confirm:
@@ -14,13 +16,19 @@ concurrency:
   cancel-in-progress: false
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase11-runtime-promotion' && inputs.confirm == 'PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME'
+    if: >-
+      github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase11-runtime-promotion' && ((github.event_name == 'workflow_dispatch' && inputs.confirm == 'PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME') || (github.event_name == 'push' && github.event.after == github.sha && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.head_commit.message == 'release: PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME'))
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Validate branch authorization and unchanged authorization commit tree
+        env:
+          PROMOTION_CONFIRM: ${{ inputs.confirm }}
+        run: bash experiments/strict-runtime-promotion/authorize.sh
       - name: Check integrity verifier with synthetic files
         run: |
           cd experiments/strict-runtime-promotion
@@ -35,7 +43,8 @@ jobs:
         run: bash experiments/strict-runtime-promotion/retrieve.sh "$RUNNER_TEMP/phase11-verified"
   publish-experimental:
     needs: verify
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase11-runtime-promotion' && inputs.confirm == 'PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME'
+    if: >-
+      github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/phase11-runtime-promotion' && ((github.event_name == 'workflow_dispatch' && inputs.confirm == 'PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME') || (github.event_name == 'push' && github.event.after == github.sha && github.event.created == false && github.event.deleted == false && github.event.forced == false && github.event.head_commit.message == 'release: PROMOTE_PHASE11_EXPERIMENTAL_STRICT_RUNTIME'))
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -46,6 +55,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Re-validate branch authorization and unchanged authorization commit tree
+        env:
+          PROMOTION_CONFIRM: ${{ inputs.confirm }}
+        run: bash experiments/strict-runtime-promotion/authorize.sh
       - name: Re-verify exact CI proof and artifact bytes (no artifact substitution)
         env:
           GH_TOKEN: ${{ github.token }}
