@@ -132,6 +132,10 @@ jobs:
           $env:CI = '1'
           Set-Location $upstream
           bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+          # Full native RPC lazily loads the official generated export viewer.
+          # Generate from exact pinned source, like official binary build.
+          bun run gen:export-viewer
+          bun run gen:stats
           Set-Location $inputs
           $env:npm_config_cache = "$inputs/cache/npm"
           npm pack --ignore-scripts --registry=https://registry.npmjs.org '@oh-my-pi/pi-natives-win32-x64@19.9.2'

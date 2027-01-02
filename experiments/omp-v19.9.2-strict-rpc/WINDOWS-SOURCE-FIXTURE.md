@@ -1,0 +1,3 @@
+# Windows source fixture preparation
+
+First run 53223790330: official cross-build, actual bundled Windows smoke, existing strict tests and unique real Credential Manager lifecycle probe succeeded. Native source RPC child refused startup because `viewer.generated.json` was missing from the fresh source checkout (official source build generator had not run). Previous Linux source checkout had generated assets from exact upstream build. Add the official pinned `bun run gen:export-viewer` and `bun run gen:stats` to Windows source fixture setup, not a code or security patch change. The combined patch hash remains `f914adb0761e8beab6aa49a18a1a132bf92b8ffbebe8dc85dc0e1edd2d9e333e`.
