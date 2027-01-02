@@ -84,3 +84,7 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 - [Linux Rust adapter + 已发布 ELF 实际验收](STRICT-LINUX-BUNDLED-ADAPTER-E2E.md)：[hosted CI 53232206614](https://github.com/linzhelan/omp-studio-rust/actions/runs/53232206614/job/164847667853)，1 项实际 Native（65.91 秒）及 8 项常规/合成测试通过。首次权限安全拒绝后仅修复 Unix 子进程私有 umask，未放宽验证；此 Linux 验收不开放生产 pin 或 GUI。
 
 在受保护图形化工作流实际通过发布门禁前，应用不开放正式密钥录入。真实商业账户和用户设备尚未测试。
+
+### 后续硬化边界（第十版发布时）
+
+已发 Phase11 独立实验仅限隔离合成 fixture；**不建议作为独立生产 Runtime 或用于真实 API Key**。静态审查发现上游支持模型级 API / base URL / transport 覆盖，原严格 profile 的 provider 级 route 检查未完整覆盖这些组合，部分非 OpenAI 原生 transport 可能绕过全局 fetch 校验。普通 Studio 图形入口从未启用，未证明现有用户发生泄漏，也不宣称已确认利用。新的专属 vault v2 实际 Windows/Linux native 与 Windows adapter 已在隔离测试通过，尚未发布；正在重新验证加固后的唯一路由、禁止替代 transport、拒绝异常配置与真实图形流程。不要手工覆盖 stock 二进制或迁移现有凭据。严格模式后续受限编程的 [设计与验收门禁](STRICT-CODING-CAPABILITIES.md) 是待实现事项。

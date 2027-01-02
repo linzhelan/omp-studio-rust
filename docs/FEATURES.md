@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第十版候选 0.1.8）
+## 当前验收总览（第十版 0.1.8）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -316,11 +316,20 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 独立真实严格 Windows Rust adapter E2E [CI 53230014323](https://github.com/linzhelan/omp-studio-rust/actions/runs/53230014323) 通过：实际经过验证的打包 PE 与系统凭据库、显式读写审批/拒绝、vault 撤回阻断、零其它外联尝试。GUI、发布 pin、真实用户凭据和能力范围还需单独实际验证，未默认开放。
 
 
-### 第十轮候选 0.1.8
+### 第十轮 0.1.8
 
 - [编辑器选区引用实机验收](EDITOR-QUOTE.md)：选中已保存或未保存的准确文字，显示本地预览、范围及来源；取消不改草稿，确认只追加当前已存在的目标会话草稿；不会自动发送、保存或创建会话。实机验证同/跨项目切换、无选择、未保存编辑、特殊字符及原有附件不变。
 - [按作用域管理 marketplace 插件实机验收](PLUGIN-SCOPED-GUI-SMOKE.md)：两处同名记录的项目/全局标识准确；取消不写入；启停只改变指定 registry 与锁文件，陈旧配置拒绝执行，不执行扩展。npm 等未支持来源仍保持只读。
 - 原生 Windows 桌面快捷键、终端焦点隔离、拖动分栏与缩放布局（hosted 单一 DPI）实际验证，见 [Windows 快捷键与布局记录](WINDOWS-SHORTCUTS.md)（物理 IME/多 DPI 尚未验证）。
 - 独立安全 Runtime 的实际 Windows 与 Linux Rust adapter 验收，见 [凭据研究](CREDENTIALS.md)。这不是当前常规模式的安全密钥 GUI；新用户专用 OS 凭据初始化与受限图形对话正在单独验证。
 
-0.1.8 最终候选 Linux 本地五项门禁全部通过：195 项常规测试，16 项默认忽略；随后 14 项实际官方 19.9.2 / 隔离 fixture 全部通过，包括明确写入测试完成标记的 marketplace 作用域变更和实际独立安装 Runtime 版本诊断。Linux release 实际原生 1280×850 窗口启动、设置点击与 WM_DELETE_WINDOW 正常退出，63,681,304 bytes，SHA256 `28596acae41a6252da0316cd9799d7d5c01702cf9f6549ea8fafaf4e66a1812c`；[首页](phase10-release-home.png)、[设置](phase10-release-settings.png)。Windows 主发布流程新增实际原生快捷键/布局与实际 scoped plugin adapter 作为回归门禁；安装与升级详情待 CI 完成后补充。
+0.1.8 最终候选 Linux 本地五项门禁全部通过：195 项常规测试，16 项默认忽略；随后 14 项实际官方 19.9.2 / 隔离 fixture 全部通过，包括明确写入测试完成标记的 marketplace 作用域变更和实际独立安装 Runtime 版本诊断。Linux release 实际原生 1280×850 窗口启动、设置点击与 WM_DELETE_WINDOW 正常退出，63,681,304 bytes，SHA256 `28596acae41a6252da0316cd9799d7d5c01702cf9f6549ea8fafaf4e66a1812c`；[首页](phase10-release-home.png)、[设置](phase10-release-settings.png)。Windows 主发布流程新增实际原生快捷键/布局与实际 scoped plugin adapter 作为回归门禁；实际发布验收如下。
+
+
+### 0.1.8 实际 Windows/Linux 发布验收（a2922aa5）
+
+- [Windows CI 53233611320](https://github.com/linzhelan/omp-studio-rust/actions/runs/53233611320)：desktop 164852230703、publish-preview 164854955778 全部成功，181 项常规测试、0 失败、17 默认忽略，另真实原生快捷键/布局 1 项（9.19s）、官方独立 Runtime 安装诊断 1 项（37.73s）及实编译 scoped plugin adapter 1 项（4.22s，明确完成标记）。
+- 真实每用户 MSI 安装、文件版本和快捷方式验证、原生窗口 PerMonitorV2 awareness=True（hosted 单显示器，并非物理多 DPI）、正常关闭、卸载。实际 0.1.7 → 0.1.8 MSI 升级，旧版不存在（1605），新版本安装正常、旧本地合成 profile 保留，卸载后 profile 保留。
+- [Linux CI 53233611331](https://github.com/linzhelan/omp-studio-rust/actions/runs/53233611331) job 164852230769 成功：195 项常规测试、0 失败、16 默认忽略，完整五项门禁；本地另完成 14 项实际官方 Runtime/合成 fixture。
+- [后续独立严格编程能力设计](STRICT-CODING-CAPABILITIES.md) 记录受限工具与审批边界、拟议的文件搜索、精确编辑与显式恢复；设计不等于功能已交付，标准 Runtime 与本版安全入口不变。
+- 正式 [预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-a2922aa5) 两份发行文件已实际完整流式下载，独立 SHA256 与发布清单一致：MSI 205250560 bytes，`3c630f8232826193c0525a1ae30ca4accea44b4cdd950ecfbe9792e39d247790`；ZIP 208938761 bytes，`25aa4a450f5633cbd92a851128a56c33657f98b08d794ab8e0906790ebbf0272`；清单 188 bytes，`7f09e78e7f38d8fff04bc412270f0e29b832ffe239f0b07531a4616c0e407f12`。

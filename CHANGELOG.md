@@ -1,11 +1,12 @@
 # 更新记录
 
-## 0.1.8 · 第十版预览候选
+## 0.1.8 · [第十版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-a2922aa5)
 
 - 文件编辑器可将准确选中的已保存或未保存代码，在明确预览确认后追加到已有会话的草稿。保留原稿与附件，不自动保存、发送或创建会话。
 - Skills/插件原生 marketplace 记录支持经准确全局/项目范围身份核验的显式启用或禁用，配置变化时拒绝陈旧操作。不执行插件或重启会话；未支持来源只读。
 - 实际 Windows 原生组合键、终端焦点隔离及拖动分栏和窗口尺寸回归验证。
 - 安全凭据独立实验的实际 Windows/Linux Rust adapter 通过，安全图形化与新用户专用凭据库仍单独验收；本版常规 Runtime 不变。
+- Windows / Linux 五项门禁通过，Windows 181、Linux 195 项常规测试；Windows 另外执行实际快捷键/布局、官方 Runtime 安装诊断和原生插件作用域回归。真实 0.1.7 → 0.1.8 MSI 升级保留配置；实际安装/卸载及完整发行下载校验通过。
 
 ## 0.1.7 · [第九版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f7ac88eb)
 
