@@ -366,6 +366,7 @@ struct Dialog {
     stage: Stage,
     existing: bool,
     handoff: bool,
+    id_copied: bool,
     preset: StrictRoutePreset,
     preset_error: bool,
     provider: Field,
@@ -399,6 +400,7 @@ impl Dialog {
             stage: Stage::Form,
             existing: false,
             handoff: false,
+            id_copied: false,
             preset: StrictRoutePreset::Custom,
             preset_error: false,
             provider: input(
@@ -704,6 +706,19 @@ impl Dialog {
         self.stage = Stage::Cancelled(route);
         cx.notify();
     }
+    fn copy_profile_id(&mut self, cx: &mut Context<Self>) {
+        // Only the validated public identifier on a successful receipt, not
+        // route fields or any masked-entry data, may reach the clipboard.
+        let Stage::Complete(route) = &self.stage else {
+            return;
+        };
+        let Some(id) = route.profile.as_deref().filter(|id| profile_id_valid(id)) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(id.to_owned()));
+        self.id_copied = true;
+        cx.notify();
+    }
     fn clear_exposed_route(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.stage, Stage::Failed(_, Failure::RouteContainsSecret)) {
             return;
@@ -718,6 +733,7 @@ impl Dialog {
         self.output = input(w, cx, "最大输出 Token", "");
         self.profile_id = input(w, cx, "64 位专用配置 ID", "");
         self.existing = false;
+        self.id_copied = false;
         self.preset = StrictRoutePreset::Custom;
         self.preset_error = false;
         self.stage = Stage::Form;
@@ -728,6 +744,7 @@ impl Dialog {
             return;
         }
         let route = self.stage.route().cloned();
+        self.id_copied = false;
         match mode {
             RouteEdit::Back => {}
             RouteEdit::Reopen => {
@@ -928,8 +945,9 @@ impl Render for Dialog {
             }
             Stage::Complete(_) => {
                 content=content.child(text(if self.backend.real_fixture() {"真实 Windows OMP 确认合成 API Key 严格加密导入成功"} else if self.backend.synthetic() {"合成导入成功（未访问真实 OS vault 或商业模型）"} else {"运行时确认专用 API Key 严格加密导入成功"}).text_color(rgb(GREEN)))
-                    .child(hint("这不是模型连接测试或永久安全证明。专用配置尚未接入普通会话；本原型不会自动启动模型。"))
+                    .child(hint("这不是模型连接测试或永久安全证明。专用配置尚未接入普通会话；本原型不会自动启动模型。请保留专用配置 ID，可复制到私人记录；它不是 API Key。"))
                     .child(row().flex_wrap().gap_2()
+                        .child(action(cx,"strict-copy-profile",if self.id_copied {"已复制配置 ID"} else {"复制配置 ID"},false,|s,_,cx|s.copy_profile_id(cx)))
                         .child(action(cx,"strict-reopen","重新审核并打开此专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Reopen,w,cx)))
                         .child(action(cx,"strict-other","选择另一个专用配置",false,|s,w,cx|s.edit_route(RouteEdit::Other,w,cx))))
                     .when(self.can_launch_session(),|d|d
