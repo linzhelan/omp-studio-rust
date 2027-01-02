@@ -17,3 +17,7 @@ cargo run --locked --example composer_ime_probe
 实验程序不是发布的应用入口，也不连接 OMP、账户、模型或项目。它打开两个真实 GPUI 窗口，使用与正式应用相同的键绑定与组合检查，为 InputState 通过 EntityInputHandler 合成 marked text `未提交🙂`（含 UTF-16 代理对）。验证 Enter、Ctrl+Enter、Shift+Enter、Tab 在组合中不发送、不补全、不清除或修改 marked 内容；用 GPUI 提交 `中文🙂` 后，测试普通换行、补全和发送次数。Windows 另外对当前测试进程独有的真实原生窗口 HWND 投递合成 WM_KEYDOWN / VK_RETURN，检查标记文本不被发送或修改；不向其他窗口投递。
 
 此实验是**输入框/Win32 合成输入边界测试**，不代表实物键盘、微软拼音、第三方中文 IME、真实候选窗、系统输入法版本或不同 Windows DPI 的真机验收。没有用户配置和凭据。
+
+Windows 独立 [CI #53224246059](https://github.com/linzhelan/omp-studio-rust/actions/runs/53224246059) 已完成成功：Windows 格式、编译、真实 GPUI example 构建及两窗口合成标记、真实进程 HWND 的 WM_KEYDOWN 输入边界测试全部通过。Linux 完整 all-target 检查此前通过；实际 Linux GUI 编译环境随后重新连接并被重建，不能声称本轮已完成 Linux 实机 GUI 交互。
+
+额外的实际 Studio 主窗口验收是独立的 opt-in Rust test（不会包含在发布程序）：在新建、显式隔离的 `OMP_STUDIO_IME_TEST_ROOT`，且 `OMP_STUDIO_HOME`、`PI_CODING_AGENT_DIR` 均匹配专属测试目录时，运行 `cargo test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture`。测试创建空项目、缺失的合成 Runtime 和两份不同草稿；直接调用正式 `Studio::submit`，再在正式输入框执行键动作，检查无消息、Agent 或标记文字改变；验证同一会话的独立窗口复用、关闭再打开及草稿隔离。该验收结果以单独 CI 记录为准。

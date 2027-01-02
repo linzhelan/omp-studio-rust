@@ -7,6 +7,7 @@ on:
       - "src/chat.rs"
       - "src/popout.rs"
       - "src/composer_keys.rs"
+      - "src/composer_native_tests.rs"
       - "examples/composer_ime_probe.rs"
       - ".github/workflows/windows-composer-probe.yml"
   workflow_dispatch:
@@ -46,3 +47,15 @@ jobs:
           Get-Content composer-probe.out
           Get-Content composer-probe.err
           if ($process.ExitCode -ne 0) { throw "Composer probe exited $($process.ExitCode)" }
+      - name: Actual isolated Studio submit and independent window lifecycle
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("omp-studio-composer-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_IME_TEST_ROOT = $root
+          $env:OMP_STUDIO_HOME = Join-Path $root studio
+          $env:PI_CODING_AGENT_DIR = Join-Path $root agent
+          $env:OMP_CODING_AGENT_DIR = $env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual isolated Studio probe failed' }

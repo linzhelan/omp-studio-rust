@@ -3,6 +3,8 @@
 mod background_notices;
 mod chat;
 mod composer_keys;
+#[cfg(test)]
+mod composer_native_tests;
 mod data;
 mod editor_find;
 mod entry_fork;
