@@ -22,6 +22,7 @@ pub(super) struct Stamp {
     pub archived: bool,
     pub count: usize,
     updated: String,
+    history_revision: u64,
 }
 impl Stamp {
     pub fn of(session: &Session) -> Result<Self> {
@@ -40,6 +41,7 @@ impl Stamp {
             archived: session.archived,
             count: session.messages.len(),
             updated: session.updated.clone(),
+            history_revision: session.messages.revision(),
         })
     }
     pub fn activity(&self) -> &str {
@@ -57,6 +59,7 @@ impl Stamp {
             && self.archived == session.archived
             && self.count == session.messages.len()
             && self.updated == session.updated
+            && self.history_revision == session.messages.revision()
     }
 }
 
@@ -397,7 +400,8 @@ mod tests {
                 images_omitted: 2,
                 time: "synthetic-time".into(),
                 ..Default::default()
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -476,6 +480,90 @@ mod tests {
         assert!(p.pull(&s).is_err());
         assert_eq!(p.count(), 0);
     }
+    #[test]
+    fn capture_rejects_same_timestamp_and_count_text_or_image_count_mutation() {
+        let mut session = fixture();
+        for _ in 0..300 {
+            session.messages.push(Message {
+                role: "OMP".into(),
+                text: "record".into(),
+                ..Default::default()
+            });
+        }
+        let count = session.messages.len();
+        let updated = session.updated.clone();
+        let stamp = Stamp::of(&session).unwrap();
+        let mut payload = Payload::new(stamp.clone()).unwrap();
+        assert!(!payload.pull(&session).unwrap());
+        assert!(payload.count() > 0);
+        // This is the original gap: an already-copied earlier record edits
+        // its text without a new message or a change to updated timestamp.
+        session.messages[0].text.push_str(" later change");
+        assert_eq!(session.messages.len(), count);
+        assert_eq!(session.updated, updated);
+        assert!(!stamp.matches(&session));
+        assert!(payload.pull(&session).is_err());
+
+        let stamp = Stamp::of(&session).unwrap();
+        let mut payload = Payload::new(stamp.clone()).unwrap();
+        assert!(!payload.pull(&session).unwrap());
+        // Image bytes are not copied, but the exported omission note must be
+        // part of the same coherent recorded history.
+        session.messages[0].images.clear();
+        session.messages[0].images_omitted += 1;
+        assert_eq!(session.messages.len(), count);
+        assert_eq!(session.updated, updated);
+        assert!(!stamp.matches(&session));
+        assert!(payload.pull(&session).is_err());
+    }
+
+    #[test]
+    fn actual_failed_media_prune_invalidates_only_changed_archived_history() {
+        use crate::{data::Store, media};
+        use std::time::{Duration, Instant};
+        let mut session = fixture();
+        session.messages[0].images.clear();
+        let bad = media::InlineImage::from_block(
+            &json!({"type":"image","mimeType":"image/png","data":"not-valid-base64!"}),
+            &mut media::Budget::default(),
+        )
+        .unwrap();
+        session.messages[0].images.push(bad.clone());
+        for _ in 0..300 {
+            session.messages.push(Message {
+                text: "record".into(),
+                ..Default::default()
+            });
+        }
+        let mut store = Store::default();
+        store.sessions.push(session);
+        store.sessions.push(fixture());
+        let sending = Stamp::of(&store.sessions[0]).unwrap();
+        let unaffected = Stamp::of(&store.sessions[1]).unwrap();
+        let mut payload = Payload::new(sending.clone()).unwrap();
+        assert!(!payload.pull(&store.sessions[0]).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !bad.failed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bad.failed(), "actual invalid-image decoder did not finish");
+        // Decoder status alone does not change the exportable count.
+        assert!(sending.matches(&store.sessions[0]));
+        assert!(store.prune_failed_media());
+        assert_eq!(store.sessions[0].messages.len(), sending.count);
+        assert_eq!(store.sessions[0].updated, sending.updated);
+        assert!(store.sessions[0].archived);
+        assert!(store.sessions[0].messages[0].images.is_empty());
+        assert_eq!(store.sessions[0].messages[0].images_omitted, 3);
+        assert!(!sending.matches(&store.sessions[0]));
+        assert!(payload.pull(&store.sessions[0]).is_err());
+        assert!(unaffected.matches(&store.sessions[1]));
+        let after_prune = Stamp::of(&store.sessions[0]).unwrap();
+        assert!(!store.prune_failed_media());
+        assert!(after_prune.matches(&store.sessions[0]));
+        assert!(unaffected.matches(&store.sessions[1]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn export_refuses_symlink_destination_without_touching_other_file() {

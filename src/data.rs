@@ -6,7 +6,9 @@ use std::{
     fs::{self, File, OpenOptions},
     hash::{Hash, Hasher},
     io::{Read, Write},
+    ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 use uuid::Uuid;
@@ -170,6 +172,86 @@ pub struct ForkOrigin {
     pub parent_reference: Option<String>,
 }
 
+// Process-local identity for the contents of a recorded conversation. It
+// changes on every mutable list access, not on a wall-clock timestamp. The
+// transparent wrapper serializes to the existing JSON message array: no new
+// persisted field, no migration, and no source/image hashing.
+static NEXT_HISTORY_REVISION: AtomicU64 = AtomicU64::new(1);
+fn next_history_revision() -> u64 {
+    NEXT_HISTORY_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct SessionHistory {
+    records: Vec<Message>,
+    #[serde(skip, default = "next_history_revision")]
+    revision: u64,
+}
+impl Default for SessionHistory {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            revision: next_history_revision(),
+        }
+    }
+}
+impl Clone for SessionHistory {
+    fn clone(&self) -> Self {
+        Self {
+            records: self.records.clone(),
+            revision: next_history_revision(),
+        }
+    }
+}
+impl From<Vec<Message>> for SessionHistory {
+    fn from(records: Vec<Message>) -> Self {
+        Self {
+            records,
+            revision: next_history_revision(),
+        }
+    }
+}
+impl SessionHistory {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+impl Deref for SessionHistory {
+    type Target = Vec<Message>;
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+impl DerefMut for SessionHistory {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Indexing, get_mut, push, truncate, and mutable iteration all
+        // pass this boundary. Even a no-op mutable borrow is conservative.
+        self.revision = next_history_revision();
+        &mut self.records
+    }
+}
+impl<'a> IntoIterator for &'a SessionHistory {
+    type Item = &'a Message;
+    type IntoIter = std::slice::Iter<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+impl<'a> IntoIterator for &'a mut SessionHistory {
+    type Item = &'a mut Message;
+    type IntoIter = std::slice::IterMut<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.deref_mut().iter_mut()
+    }
+}
+impl IntoIterator for SessionHistory {
+    type Item = Message;
+    type IntoIter = std::vec::IntoIter<Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
+}
+
 #[derive(Default, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct Session {
@@ -181,7 +263,7 @@ pub struct Session {
     pub favorite: bool,
     /// A tombstone keeps existing agent and detached-window indices stable.
     pub deleted: bool,
-    pub messages: Vec<Message>,
+    pub messages: SessionHistory,
     pub draft: String,
     pub popout_draft: String,
     pub archived: bool,
@@ -528,13 +610,25 @@ impl Store {
     }
     pub fn prune_failed_media(&mut self) -> bool {
         let mut changed = false;
-        for message in self.sessions.iter_mut().flat_map(|s| &mut s.messages) {
-            let old = message.images.len();
-            message.images.retain(|image| !image.failed());
-            let removed = old - message.images.len();
-            if removed > 0 {
-                message.images_omitted = message.images_omitted.saturating_add(removed);
-                changed = true;
+        for session in &mut self.sessions {
+            // The decoder completion alone doesn't change exported history.
+            // Only take a mutable history borrow when this session has
+            // something to remove. Other sessions retain their revisions.
+            if !session
+                .messages
+                .iter()
+                .any(|message| message.images.iter().any(|image| image.failed()))
+            {
+                continue;
+            }
+            for message in &mut session.messages {
+                let old = message.images.len();
+                message.images.retain(|image| !image.failed());
+                let removed = old - message.images.len();
+                if removed > 0 {
+                    message.images_omitted = message.images_omitted.saturating_add(removed);
+                    changed = true;
+                }
             }
         }
         changed
@@ -942,6 +1036,41 @@ mod tests {
         assert_eq!(usage.session_tokens, 0);
         assert_eq!(usage.period.cost_reports, 0);
         assert_eq!(usage.aggregate_cost_label(), "未报告");
+    }
+    #[test]
+    fn message_history_revision_is_local_and_legacy_array_unchanged() {
+        let mut session = Session::default();
+        session.add("你", "old text");
+        let initial = session.messages.revision();
+        let updated = session.updated.clone();
+        let encoded = serde_json::to_value(&session).unwrap();
+        assert!(encoded["messages"].is_array());
+        assert_eq!(encoded["messages"][0]["text"], "old text");
+        assert!(encoded.get("history_revision").is_none());
+        let restored: Session = serde_json::from_value(encoded.clone()).unwrap();
+        assert_ne!(restored.messages.revision(), initial);
+        assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
+        let cloned = session.clone();
+        assert_ne!(cloned.messages.revision(), initial);
+        assert_eq!(serde_json::to_value(&cloned).unwrap(), encoded);
+        session.messages[0].text = "new text".into();
+        assert_ne!(session.messages.revision(), initial);
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.updated, updated);
+        let edited = session.messages.revision();
+        for message in &mut session.messages {
+            message.images_omitted += 1;
+        }
+        assert_ne!(session.messages.revision(), edited);
+        let iterated = session.messages.revision();
+        session.messages = vec![Message {
+            text: "replacement".into(),
+            ..Default::default()
+        }]
+        .into();
+        assert_ne!(session.messages.revision(), iterated);
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.updated, updated);
     }
     #[test]
     fn history() {
