@@ -1,0 +1,9 @@
+# Controlled exact marker27 experimental prerelease
+
+This isolated promotion branch is explicitly authorized for one nonlatest prerelease, tag experimental-omp-v19.9.2-strict-phase17 at exact runtime source 36ccb299434ee461fa3a13d80471ec1be97802bd, not the packaging/host/production branch head. It must stop if the tag or release/draft exists, if source/artifacts are inaccessible, if any exact fingerprint fails, or if the tested host proof is not successful. Do not change main, production gates, existing release tags, marker26, stable/preview releases, signing or automatic update.
+
+The workflow downloads the two **original** native raw ZIPs from run 53272813521 by exact artifact IDs; verifies pinned metadata, exact executable/evidence and original notices/source recipe using the already verified read-only package script. Generated candidate archive, every asset, full promotion manifest and checksum bytes must match the previously audited candidate in docs/PHASE17-PACKAGE-*. Nothing is rebuilt or executed.
+
+Only then create a fresh private draft with explicit prerelease=true and make_latest=false. Upload the exact nine candidate files (no duplicate combined binary archive), verify each completed asset metadata, exact size/digest and complete authenticated byte stream before publishing. Verify exact target tag after publication and unchanged latest selection. On failure, delete only the owned draft/release and exact newly created tag if safe, never an unrelated tag/release. A hard runner cancellation can leave a nonpublic draft; do not reuse it without review. No partially verified public release.
+
+Release notes explicitly mark unsigned, unofficial experiment, not latest, no standalone recommendation/real credentials until released host integration, no production gate, source/notice and SHA provenance. The original audited manifest is unchanged as a record of prepublication bytes.
