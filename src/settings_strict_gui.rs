@@ -6,6 +6,7 @@ use super::*;
 use crate::rpc::strict_runtime::{
     self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, Selection,
 };
+use crate::strict_route_presets::StrictRoutePreset;
 
 const GUI_RELEASE_APPROVED: bool = false;
 type StrictResult<T> = std::result::Result<T, Failure>;
@@ -365,6 +366,8 @@ struct Dialog {
     stage: Stage,
     existing: bool,
     handoff: bool,
+    preset: StrictRoutePreset,
+    preset_error: bool,
     provider: Field,
     model: Field,
     endpoint: Field,
@@ -396,6 +399,8 @@ impl Dialog {
             stage: Stage::Form,
             existing: false,
             handoff: false,
+            preset: StrictRoutePreset::Custom,
+            preset_error: false,
             provider: input(
                 w,
                 cx,
@@ -413,15 +418,38 @@ impl Dialog {
     fn read(f: &Field, cx: &App) -> String {
         f.read(cx).value().to_string()
     }
+    fn choose_preset(&mut self, preset: StrictRoutePreset, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.stage, Stage::Form) || self.preset == preset {
+            return;
+        }
+        self.preset = preset;
+        self.preset_error = false;
+        // Explicitly replace non-secret fields. No key field, model request,
+        // discovery, or runtime operation runs when a preset is selected.
+        self.provider = input(w, cx, "自定义服务商 ID", preset.provider_id());
+        self.model = input(w, cx, "模型 ID", "");
+        self.endpoint = input(w, cx, "https://example.com/v1", preset.base_url());
+        self.context = input(w, cx, "上下文 Token", "");
+        self.output = input(w, cx, "最大输出 Token", "");
+        cx.notify();
+    }
     fn review(&mut self, cx: &mut Context<Self>) {
         if !self.backend.permitted() || !matches!(self.stage, Stage::Form) {
             return;
         }
         let id = Self::read(&self.profile_id, cx);
+        let provider = Self::read(&self.provider, cx);
+        let endpoint = Self::read(&self.endpoint, cx);
+        if self.preset.validate_route(&provider, &endpoint).is_err() {
+            self.preset_error = true;
+            cx.notify();
+            return;
+        }
+        self.preset_error = false;
         let route = Route::validate(
-            &Self::read(&self.provider, cx),
+            &provider,
             &Self::read(&self.model, cx),
-            &Self::read(&self.endpoint, cx),
+            &endpoint,
             &Self::read(&self.context, cx),
             &Self::read(&self.output, cx),
             self.backend.project(),
@@ -690,6 +718,8 @@ impl Dialog {
         self.output = input(w, cx, "最大输出 Token", "");
         self.profile_id = input(w, cx, "64 位专用配置 ID", "");
         self.existing = false;
+        self.preset = StrictRoutePreset::Custom;
+        self.preset_error = false;
         self.stage = Stage::Form;
         cx.notify();
     }
@@ -713,6 +743,27 @@ impl Dialog {
         }
         self.stage = Stage::Form;
         cx.notify();
+    }
+}
+
+fn preset_button_label(preset: StrictRoutePreset) -> &'static str {
+    match preset {
+        StrictRoutePreset::OpenAi => "OpenAI",
+        StrictRoutePreset::DeepSeek => "DeepSeek",
+        StrictRoutePreset::OpenRouter => "OpenRouter",
+        StrictRoutePreset::GeminiCompatible => "Gemini 兼容",
+        StrictRoutePreset::Ollama => "Ollama 本机",
+        StrictRoutePreset::Custom => "自定义",
+    }
+}
+fn preset_control_id(preset: StrictRoutePreset) -> &'static str {
+    match preset {
+        StrictRoutePreset::OpenAi => "strict-preset-openai",
+        StrictRoutePreset::DeepSeek => "strict-preset-deepseek",
+        StrictRoutePreset::OpenRouter => "strict-preset-openrouter",
+        StrictRoutePreset::GeminiCompatible => "strict-preset-gemini",
+        StrictRoutePreset::Ollama => "strict-preset-ollama",
+        StrictRoutePreset::Custom => "strict-preset-custom",
     }
 }
 
@@ -812,14 +863,19 @@ impl Render for Dialog {
                         .child(action(cx,"strict-new","创建新专用配置",!self.existing,|s,_,cx|{s.existing=false;cx.notify();}))
                         .child(action(cx,"strict-existing","打开已有专用配置",self.existing,|s,_,cx|{s.existing=true;cx.notify();})))
                     .when(self.existing,|d|d.child(hint("必须输入已知 64 位专用配置 ID，且重新审核相同项目、服务商、模型与地址；不使用普通 OMP 的数据库。")).child(Input::new(&self.profile_id)))
+                    .child(hint("兼容接口预设（更换清空模型与限制，不查询、不登录）"))
+                    .child(row().flex_wrap().gap_2().children(StrictRoutePreset::ALL.into_iter().map(|preset| {
+                        action(cx, preset_control_id(preset), preset_button_label(preset), self.preset == preset, move |s,w,cx| s.choose_preset(preset,w,cx))
+                    })))
+                    .child(hint(format!("{}：{}", self.preset.label(), self.preset.description())))
+                    .when(self.preset_error, |d| d.child(text("服务商 ID 或 Base URL 不符合当前预设。请核对；自定义地址请选择自定义。Ollama 仅允许数字环回 /v1。").text_color(rgb(RED))))
                     .child(hint("服务商 ID（非密钥）")).child(Input::new(&self.provider))
                     .child(hint("模型 ID")).child(Input::new(&self.model))
                     .child(hint("Base URL（无用户名、密码、查询参数或密钥）")).child(Input::new(&self.endpoint))
                     .child(row().gap_3()
                         .child(col().flex_1().child(hint("上下文 Token")).child(Input::new(&self.context)))
                         .child(col().flex_1().child(hint("最大输出 Token")).child(Input::new(&self.output))))
-                    .child(hint("当前仅支持项目内读写文件、逐次审批。不提供未验证的只读模式。"))
-                    .child(action(cx,"strict-review","审核配置",true,|s,_,cx|s.review(cx)));
+                    .child(hint("当前仅支持项目内读写文件、逐次审批。不提供未验证的只读模式。"));
             }
             Stage::Review(_) => {
                 content=content.child(hint("确认上述精确地址和模型，再检查独立固定运行时；此步尚不录入密钥，不调用模型，不修改已有凭据。"))
@@ -913,6 +969,15 @@ impl Render for Dialog {
                 .overflow_y_scroll()
                 .child(content),
         )
+        .when(matches!(self.stage, Stage::Form), |d| {
+            d.child(action(
+                cx,
+                "strict-review",
+                "审核配置",
+                true,
+                |s, _, cx| s.review(cx),
+            ))
+        })
     }
 }
 #[cfg(all(test, windows))]
