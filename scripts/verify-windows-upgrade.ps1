@@ -41,7 +41,17 @@ $hash = $null
 function Invoke-Msi([string]$Verb, [string]$Package, [string]$LogName, [int[]]$Allowed = @(0)) {
     $log = Join-Path $temp $LogName
     $arguments = @($Verb, ('"' + $Package + '"'), '/qn', '/norestart', '/L*v', ('"' + $log + '"'))
-    $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
+    Write-Host "MSI_SMOKE: starting $Verb ($LogName)."
+    $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -PassThru
+    # Wait only for the actual synthetic msiexec launcher, not an unbounded
+    # descendant process tree. This script only runs on disposable hosted CI.
+    if (-not $p.WaitForExit(180000)) {
+        Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        throw "Windows Installer $Verb exceeded three-minute smoke deadline ($LogName)."
+    }
+    $p.Refresh()
+    Write-Host "MSI_SMOKE: $Verb ended with code $($p.ExitCode)."
     if ($Allowed -notcontains $p.ExitCode) {
         Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
         throw "Windows Installer $Verb failed: $($p.ExitCode)"

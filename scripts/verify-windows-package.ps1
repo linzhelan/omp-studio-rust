@@ -29,7 +29,17 @@ function Assert-Payload([string]$Directory) {
 function Invoke-Msi([string]$Verb, [string]$LogName) {
     $log = Join-Path $temp $LogName
     $arguments = @($Verb, ('"' + $msi + '"'), '/qn', '/norestart', '/L*v', ('"' + $log + '"'))
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
+    Write-Host "MSI_SMOKE: starting $Verb ($LogName)."
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -PassThru
+    # Wait only for the actual synthetic msiexec launcher, not an unbounded
+    # descendant process tree. This script only runs on disposable hosted CI.
+    if (-not $process.WaitForExit(180000)) {
+        Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        throw "Windows Installer $Verb exceeded three-minute smoke deadline ($LogName)."
+    }
+    $process.Refresh()
+    Write-Host "MSI_SMOKE: $Verb ended with code $($process.ExitCode)."
     if ($process.ExitCode -ne 0) {
         Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Host
         throw "Windows Installer $Verb failed: $($process.ExitCode)"
@@ -37,12 +47,14 @@ function Invoke-Msi([string]$Verb, [string]$LogName) {
 }
 try {
     $expanded = Join-Path $temp 'portable'
+    Write-Host 'MSI_SMOKE: expanding verified portable archive.'
     Expand-Archive -LiteralPath $zip -DestinationPath $expanded
     $actual = @(Get-ChildItem -LiteralPath $expanded -File -Recurse)
     if ($actual.Count -ne $files.Count) { throw 'Unexpected ZIP payload count' }
     Assert-Payload $expanded
     Write-Host 'Portable ZIP: all six files match the built and verified payload.'
 
+    Write-Host 'MSI_SMOKE: starting installed package verification.'
     Invoke-Msi '/i' 'install.log'
     $installed = $true
     Assert-Payload $install
@@ -68,6 +80,7 @@ try {
     $env:OMP_STUDIO_HOME = $profile
     $gui = $null
     try {
+        Write-Host 'WINDOW_SMOKE: launching actual installed GPUI application.'
         $gui = Start-Process -FilePath (Join-Path $install 'omp-studio.exe') -WorkingDirectory $temp -PassThru
         $windowObserved = $false
         for ($attempt = 0; $attempt -lt 60; $attempt++) {
@@ -104,7 +117,7 @@ try {
             $gui.Refresh()
             if (-not $gui.HasExited) {
                 Stop-Process -Id $gui.Id -Force
-                $gui.WaitForExit()
+                if (-not $gui.WaitForExit(10000)) { throw "Synthetic GUI process did not exit after forced cleanup." }
             }
         }
         $env:OMP_STUDIO_HOME = $oldHome

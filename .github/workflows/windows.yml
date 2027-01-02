@@ -67,6 +67,7 @@ jobs:
       - name: Build Windows installer
         run: ./scripts/installer.ps1
       - name: Verify ZIP contents and MSI install/uninstall
+        timeout-minutes: 8
         shell: pwsh
         run: ./scripts/verify-windows-package.ps1
       - uses: actions/upload-artifact@v4
@@ -76,6 +77,7 @@ jobs:
           path: windows-ui-smoke/
           if-no-files-found: ignore
       - name: Verify real upgrade from pinned previous preview
+        timeout-minutes: 8
         if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
         shell: pwsh
         run: ./scripts/verify-windows-upgrade.ps1

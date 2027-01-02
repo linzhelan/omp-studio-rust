@@ -38,39 +38,52 @@ public static class StudioWindowSmoke {
             Write-Host "WINDOW_LAYOUT: $($size.name) skipped: host work area too small ($($work.Width)x$($work.Height))."
             continue
         }
-        # SWP_NOZORDER; keep the actual application window within the test monitor.
-        if (-not [StudioWindowSmoke]::SetWindowPos($hwnd, [IntPtr]::Zero, $work.X, $work.Y, $width, $height, 4)) {
-            throw "Could not resize $($size.name)"
+        Write-Host "WINDOW_LAYOUT: requesting $($size.name) at ${width}x${height}px."
+        # SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER. Do not block
+        # the CI control thread if the native application's window thread stalls.
+        if (-not [StudioWindowSmoke]::SetWindowPos($hwnd, [IntPtr]::Zero, $work.X, $work.Y, $width, $height, 0x4014)) {
+            throw "Could not request resize $($size.name)"
         }
-        [void][StudioWindowSmoke]::SetForegroundWindow($hwnd)
-        Start-Sleep -Milliseconds 1300
-        $Process.Refresh()
-        if ($Process.HasExited -or -not $Process.Responding) { throw "App not responding at $($size.name)" }
         $rect = New-Object StudioWindowSmoke+Rect
-        if (-not [StudioWindowSmoke]::GetWindowRect($hwnd, [ref]$rect)) { throw 'Could not read window bounds' }
-        $actualWidth = $rect.Right - $rect.Left
-        $actualHeight = $rect.Bottom - $rect.Top
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 300
+            $Process.Refresh()
+            if ($Process.HasExited) { throw "App exited during $($size.name) resize" }
+            if (-not [StudioWindowSmoke]::GetWindowRect($hwnd, [ref]$rect)) { throw 'Could not read window bounds' }
+            $actualWidth = $rect.Right - $rect.Left
+            $actualHeight = $rect.Bottom - $rect.Top
+        } while (([Math]::Abs($actualWidth-$width) -gt 8 -or [Math]::Abs($actualHeight-$height) -gt 8) -and [DateTime]::UtcNow -lt $deadline)
+        if (-not $Process.Responding) { throw "App not responding at $($size.name)" }
         if ([Math]::Abs($actualWidth-$width) -gt 8 -or [Math]::Abs($actualHeight-$height) -gt 8) {
             throw "Unexpected $($size.name) window bounds: $actualWidth x $actualHeight (wanted $width x $height)"
         }
         $layoutResults += [PSCustomObject]@{ Layout=$size.name; Dpi=$dpi; WidthPx=$actualWidth; HeightPx=$actualHeight; Responding=$true }
         Write-Host "WINDOW_LAYOUT: $($size.name) native window responded at ${actualWidth}x${actualHeight}px."
-        # Never record the desktop, other windows, or a non-foreground window.
-        # Screenshot is evidence only, not an automated visual assertion.
+        # Screenshot is optional real evidence. Run it in a separate bounded
+        # helper so a hosted desktop capture stall cannot hang MSI verification.
         if ([StudioWindowSmoke]::GetForegroundWindow() -eq $hwnd -and
             $rect.Left -ge $work.Left -and $rect.Top -ge $work.Top -and
             $rect.Right -le $work.Right -and $rect.Bottom -le $work.Bottom) {
-            $bitmap = [System.Drawing.Bitmap]::new($actualWidth, $actualHeight)
-            $graphics = [Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
-                $bitmap.Save((Join-Path $OutputDir ($size.name + '.png')), [Drawing.Imaging.ImageFormat]::Png)
-            } catch {
-                Write-Warning "WINDOW_LAYOUT: screenshot not available: $($_.Exception.Message)"
-            } finally {
-                $graphics.Dispose()
-                $bitmap.Dispose()
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $destination = Join-Path $OutputDir ($size.name + '.png')
+            foreach ($arg in @('-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'windows-ui-capture.ps1'),'-HandleValue',$hwnd.ToInt64().ToString(),'-Destination',$destination)) {
+                $info.ArgumentList.Add($arg)
             }
+            $capture = [Diagnostics.Process]::Start($info)
+            if (-not $capture.WaitForExit(12000)) {
+                $capture.Kill($true)
+                if (-not $capture.WaitForExit(3000)) { throw 'Synthetic capture helper did not stop.' }
+                Remove-Item -LiteralPath $destination -ErrorAction SilentlyContinue
+                Write-Warning 'WINDOW_LAYOUT: bounded screenshot helper timed out; no screenshot retained.'
+            } elseif ($capture.ExitCode -ne 0) {
+                Remove-Item -LiteralPath $destination -ErrorAction SilentlyContinue
+                Write-Warning "WINDOW_LAYOUT: screenshot not verified (exit $($capture.ExitCode))."
+            }
+            $capture.Dispose()
         } else { Write-Host 'WINDOW_LAYOUT: screenshot skipped; foreground ownership or bounds not confirmed.' }
     }
     ConvertTo-Json -InputObject @($layoutResults) | Set-Content -Encoding utf8NoBOM (Join-Path $OutputDir 'layout-results.json')
