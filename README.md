@@ -176,3 +176,17 @@ python3 scripts/rpc-smoke.py /path/to/omp
 ![Windows 原生工作台实际 0.1.6](docs/windows-016-home.png)
 
 [实际 Windows 性能复测](docs/WINDOWS-PERFORMANCE.md)：精确校验的正式下载版在独立 hosted VM 首个可见窗口 184 ms、约 52 MiB 空闲工作集（不含模型请求；不等于最终帧渲染或用户设备性能）。
+
+### 第九轮 0.1.7 候选实际原生体验
+
+- [首页首次使用提示与真实截图](docs/FIRST-RUN.md)
+- [MCP 单服务诊断实际原生界面](docs/MCP-DIAGNOSTIC-GUI-SMOKE.md)
+- [真实终端选区引用到当前 AI 草稿](docs/TERMINAL-QUOTE.md)
+
+![实际新手提示](docs/screenshots/phase9-first-run-local-fresh.png)
+
+![实际终端选区预览](docs/terminal-quote-smoke/07-preview.png)
+
+![实际 MCP 项目作用域诊断](docs/screenshots/mcp-history/10-project-success.png)
+
+以上真实 GPUI 测试不涉及商业模型账号、真实密钥或收费请求；当前已经正式发布的下载仍为上方 0.1.6。

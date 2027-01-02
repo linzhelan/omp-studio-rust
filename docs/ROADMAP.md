@@ -127,3 +127,10 @@ cargo build --release --locked
 - [x] Windows 0.1.5 已发布实际二进制的 [hosted 空闲与首个可见窗口基线](WINDOWS-PERFORMANCE.md)；启动完整渲染、复杂模型和用户设备仍待独立评估。
 
 第八版 0.1.6 已正式发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9)；[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833345)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833529) 完整门禁和真实安装升级通过。第九轮继续首启提示、MCP 精确诊断、终端选区引用与安全凭据体系。
+
+- [x] 第九轮：真实新手提示、持久关闭/恢复、直接设置和本地项目入口，未测试模型准确提示。
+- [x] 第九轮：逐服务配置身份与有界 MCP 诊断历史，实际原生本地工具/失败/取消与变更失效。
+- [x] 第九轮：真实终端所选输出本地预览、确认只追加草稿，切屏身份保护、无自动发送。
+- [ ] 第九版 0.1.7 完整最终 Windows/Linux 构建与发布验收；独立严格凭据已在真实 Windows/Linux 打包运行时验证指定模型与受控工具，Rust adapter 和安全 GUI 仍需实际验证。
+
+- [x] 第九版最终源 191 项常规测试、13 项真实独立 Runtime/合成 fixture 通过；完整发行验收仍待 Windows/Linux 构建。

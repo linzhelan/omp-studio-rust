@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第八版 0.1.6）
+## 当前验收总览（第九轮 0.1.7 候选）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -13,11 +13,11 @@
 | P0 项目/会话 | 项目分组/收藏/归档/独立草稿/并行运行/原生分支/恢复布局；真实父子会话与原日志保留、后台审批/结束提醒（第七轮实际双会话 GUI）、同会话独立窗口唯一性及草稿保持（第八轮实际原生测试） | 应用内通知不等于系统通知，应用关闭后无运行任务 |
 | P0/P1 修改审查与快照 | 普通目录无 Git 的真实审批写入、审查/恢复备份；Git 项目已有修改保护、行级左右 Diff、精确新侧行导航（第八轮真实 GUI）、拒绝不明路径/冲突 | 二进制、超限文本、隐私/排除路径不纳入；外部编辑归因不能保证；Windows 用户真实文件系统边界继续验收 |
 | P1 文件与 Git | 真目录树/全局搜索/多标签编辑/行号/查找替换/校验外部改动、真实 Git 状态/分支/暂存/提交历史/AI 提交说明；第七轮新增结构化工作树与文件操作 | 第七轮实际 Linux 工作树 GUI 与右键操作验收通过；外部编辑器实机待验，Linux 外部默认编辑不盲目运行；无需完整 IDE/LSP |
-| P1 终端 | portable-pty/vt100，多标签/复制选择/动态尺寸/ANSI，真实 Windows ConPTY 中文/色彩/尺寸/退出/重启 | Windows 用户实际 IME/PowerShell 5.1 环境、所有终端应用兼容未覆盖 |
+| P1 终端 | portable-pty/vt100，多标签/复制选择/动态尺寸/ANSI，真实 Windows ConPTY 中文/色彩/尺寸/退出/重启、终端选区经确认保留为 AI 草稿（第九轮） | Windows 用户实际 IME/PowerShell 5.1 环境、所有终端应用兼容未覆盖 |
 | P1 Agent Hub | 原生子 Agent 运行状态、实时输出、父子关联与支持范围内的暂停/恢复/补充/停止，官方 localhost 验证 | 不伪造原生未支持的独立任务接口 |
-| P1 MCP 与 Skills | 真配置管理、独立 MCP 测试、当前已运行会话工具/prompt、真实 EOF 重连、全局/项目 Skills 安装/启停/编辑/调用/备份、真实插件清单和覆盖状态（第八轮），实际 GUI 与 RPC | MCP 逐服务在线/进程/日志不可从当前 RPC 可靠获取；未测试用户未指定远端服务，插件市场暂缓 |
-| P2 软件体验 | Windows 原生浅色三栏、持久布局、13 类设置、真实用量、快捷键、实际 Windows 安装/卸载/上一版升级、真实固定 Runtime、官方发行校验和更新检测；第七轮保存验证及安全退出交接 | 无物理 Windows 多 DPI/IME 数据；不自动执行未确认的安装器；未宣称硬件 GPU 的低 CPU 或内存 |
-| P2 性能 | 实测 100003 历史的分页/搜索，异步 IO，低空闲 CPU；第七轮聚焦成本证实 Linux 软件 Vulkan 约 2Hz 正常 caret 全场呈现，无重复动画循环证据 | Windows 0.1.5 hosted 实际 idle/first visible HWND 已测；完整渲染、硬件 GPU 和用户设备待测；不通过关闭输入动画伪造跑分 |
+| P1 MCP 与 Skills | 真配置管理、独立 MCP 测试、当前已运行会话工具/prompt、真实 EOF 重连、全局/项目 Skills 安装/启停/编辑/调用/备份、真实插件清单和覆盖状态（第八轮），实际 GUI 与 RPC、逐服务有界诊断记录（第九轮） | MCP 逐服务在线/进程/日志不可从当前 RPC 可靠获取；未测试用户未指定远端服务，插件市场暂缓 |
+| P2 软件体验 | Windows 原生浅色三栏、持久布局、13 类设置、真实用量、快捷键、实际 Windows 安装/卸载/上一版升级、真实固定 Runtime、官方发行校验和更新检测；第七轮保存验证及安全退出交接、第九轮可选新手提示 | 无物理 Windows 多 DPI/IME 数据；不自动执行未确认的安装器；未宣称硬件 GPU 的低 CPU 或内存 |
+| P2 性能 | 实测 100003 历史的分页/搜索，异步 IO，低空闲 CPU；第七轮聚焦成本证实 Linux 软件 Vulkan 约 2Hz 正常 caret 全场呈现，无重复动画循环证据 | Windows 0.1.5 与 0.1.6 hosted 实际 idle/first visible HWND 已测；完整渲染、硬件 GPU 和用户设备待测；不通过关闭输入动画伪造跑分 |
 
 原版非核心 Web/远程/语音/屏幕共享等按用户范围暂不扩展。后文保留每一轮的详细代码、实机截图、命令和发布链接。
 
@@ -295,3 +295,12 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 真正 per-user MSI 安装、六个 payload 文件及快捷方式/版本核验、原生窗口实际启动。Hosted 96 DPI（仅一个设置）PerMonitorV2 awareness=True，920×685、980×700 两尺寸原生响应，通过正常关闭和卸载；更大尺寸因 1024×720 工作区跳过，不代表用户设备多 DPI。真实 0.1.5 → 0.1.6 升级，旧 MSI 被替换（1605），合成本地配置在升级与卸载后保留。
 - [Linux CI 53227833529](https://github.com/linzhelan/omp-studio-rust/actions/runs/53227833529)，desktop 164833573836，五项门禁成功；179 passed / 0 failed / 14 ignored，release build 成功（1m31s）。本地最终 release 构建期间云执行器重置，未将未知本地 release 结果当成成功；真实 Linux GPUI 各功能截图与上述真实 Windows 安装版和 Linux CI 分别验收。
 - 正式 [预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9) 的两份官方文件实际全量流式下载并独立 SHA256 计算，与发布清单一致：MSI 205168640 bytes，`eb3b7746751c99962de29cc4564f4e667f86e81627c6297b2a811eb2821f37ce`；ZIP 208850426 bytes，`111744d298c439f2ede5af9624edd37ba88ce796a7633d65ec1fdab4341e2060`；清单 188 bytes，`b2c7e23334eb46740d4aafaf784f2ecc20e8d768bcf3306d858055cefc55accc`。
+
+## 第九轮 0.1.7 集成成果
+
+- [新手提示](FIRST-RUN.md)：真实 Linux GPUI 首次空配置、直达 Runtime/模型、未测试不冒充连接、明确项目选择、关闭/恢复及重启、建立首个会话后隐藏、920×685；未启动模型、原生配置字节不变。Hosted Rust 测试和编译通过，宿主自动化点击过程有 OCR/timing 缺口，不将之称为整项通过。
+- [逐服务 MCP 诊断历史](MCP-DIAGNOSTIC-HISTORY.md)：实际官方 Runtime 同名全局/项目服务分别返回工具、失败阶段和实际 slow cancellation、旧定义拒绝，GUI 真实查询/取消/失效及跨作用域结果保留；不表示当前所有会话服务器一直在线。
+- [终端选区到草稿](TERMINAL-QUOTE.md)：实际 GPUI 本地 sh 输出中 @ 和 U+202E，空选区、显式预览/取消、切换 tab / session / project 作废，确认只追加到对应独立草稿；10 个持久化检查始终 0 条已发送消息。未把输出自动送给模型。
+- [独立严格 Runtime](https://github.com/linzhelan/omp-studio-rust/commit/d76d4f97852bc8235ade911dd1e08ac7236bf938)：实际 Windows/Linux 包装器经系统凭据库真实验收只向选定配置的本地模型发六个预期 POST、无其它代理尝试；批准受限文件读写及故障拒绝。仍需 Rust adapter 实际端到端和显式受控 GUI，当前发布不启用严格密钥录入。
+
+最终 0.1.7 源码格式、全目标检查、Clippy 和 191 项常规测试（0 failed、15 ignored）通过；13 项实际集成测试全部单独通过：旧原生分支/对话/Git AI/MCP 会话/Agent Hub/真实 journal 恢复/模型目录/插件选择性解析/合成崩溃/官方 Runtime 安装与新增逐服务 MCP native diagnostic fixture（8.28 秒）。后者真实两个同名 scope、失败阶段、实际启动后取消、变更定义拒绝未启动、无未选中服务调用。Runtime 安装/诊断 42.20 秒。全部隔离 profile、本地合成模型/服务，无生产模型调用；最终 release 构建及 Windows MSI 验收仍进行中。
