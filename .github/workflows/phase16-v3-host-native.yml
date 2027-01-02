@@ -1,0 +1,96 @@
+name: Actual Phase16 Rust host GUI exact edit on unsigned native CI artifact
+on:
+  push:
+    branches: [phase16-v3-host-gui-edit]
+    paths: ["src/**", "scripts/strict-gui-v3-edit-hosted.ts", "scripts/strict-gui-v3-edit-windows-click.ps1", ".github/workflows/phase16-v3-host-native.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: phase16-host-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase16-v3-host-gui-edit'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact unsigned verified Phase16 artifact provenance, never release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo=$env:GITHUB_REPOSITORY
+          $c=gh api "repos/$repo/git/commits/02dba12f3f2f0b68cd6117656a1aaf54a62c3f14" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $c.tree.sha -ne '8fe66a883fd138186e8450c5e094fe59c379a370') { throw 'Exact source tree mismatch' }
+          $r=gh api "repos/$repo/actions/runs/53268130507" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.status -ne 'completed' -or $r.conclusion -ne 'success' -or $r.head_sha -ne '02dba12f3f2f0b68cd6117656a1aaf54a62c3f14' -or $r.head_branch -ne 'phase16-strict-literal-edit') { throw 'Exact native source run not green' }
+          foreach ($j in @(@{id='164962219258';name='cross-build'},@{id='164962219453';name='linux-build'},@{id='164962631612';name='windows-native'},@{id='164962780014';name='linux-positive'},@{id='164963240777';name='windows-positive'})) {
+            $job=gh api "repos/$repo/actions/jobs/$($j.id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or "$($job.run_id)" -ne '53268130507' -or $job.name -ne $j.name -or $job.conclusion -ne 'success' -or $job.status -ne 'completed') { throw "Exact native proof failed: $($j.name)" }
+          }
+          $artifact=gh api "repos/$repo/actions/artifacts/18453721486" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.expired -or $artifact.name -ne 'experimental-phase16-strict-edit-omp-windows-x64-no-release' -or $artifact.digest -ne 'sha256:30ca6948452f0406e817b8db79e2ab0bb4c95e6f40aaaaf127858831b0709f68' -or "$($artifact.workflow_run.id)" -ne '53268130507' -or $artifact.workflow_run.head_sha -ne '02dba12f3f2f0b68cd6117656a1aaf54a62c3f14') { throw 'Exact unsigned Windows artifact provenance mismatch' }
+          $zip=Join-Path $env:RUNNER_TEMP 'phase16-verified-candidate.zip'
+          curl.exe --disable --fail --location --proto '=https' --proto-redir '=https' --max-time 600 --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o $zip "https://api.github.com/repos/$repo/actions/artifacts/18453721486/zip"
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '30ca6948452f0406e817b8db79e2ab0bb4c95e6f40aaaaf127858831b0709f68') { throw 'Candidate ZIP fingerprint mismatch' }
+          $root=Join-Path $env:RUNNER_TEMP 'phase16-fixture'
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $files=@(Get-ChildItem -LiteralPath $root -File)
+          if ($files.Count -ne 2) { throw 'Unexpected candidate files' }
+          $exe=Join-Path $root 'omp-windows-x64.exe'
+          if ((Get-Item -LiteralPath $exe).Length -ne 394760704 -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'f0be8d515d5592e42daf08dccb9af05631ab8110ead3360ca3875ebd3864cc36') { throw 'Exact candidate PE fingerprint mismatch' }
+          Remove-Item -LiteralPath $zip
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Compile actual Studio fixture and gates, production disabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo +stable test --locked --no-run --message-format=json > bundled-gui-build.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidates=@(Get-Content bundled-gui-build.jsonl | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'omp-studio' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { $_.executable } | Select-Object -Unique)
+          if ($candidates.Count -ne 1) { throw 'Actual Studio test target not uniquely identified' }
+          "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
+          & "$($candidates[0])" exact_edit --nocapture | Tee-Object v3-host-contract.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-host-contract.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
+          & "$($candidates[0])" edit_mode_tests --nocapture | Tee-Object v3-mode-gates.log
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-mode-gates.log -SimpleMatch '1 passed; 0 failed')) { exit 1 }
+      - name: Native GPUI exact v3 candidate fixture with synthetic local model and vault
+        shell: pwsh
+        env:
+          STUDIO_DISPOSABLE_HOSTED_PROBE: "1"
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'phase16-fixture'
+          bun --no-env-file scripts/strict-gui-v3-edit-hosted.ts (Join-Path $root 'omp-windows-x64.exe') (Join-Path $root 'windows-bundle-evidence.json') "$env:STUDIO_TEST_BINARY" v3-edit-ui | Tee-Object v3-host-native.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path v3-host-native.log -SimpleMatch 'BUNDLED V3 EXACT EDIT GUI VERIFIED')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase16-actual-v3-edit-host-gui-proof
+          path: |
+            v3-host-contract.log
+            v3-mode-gates.log
+            v3-host-native.log
+            strict-gui-proof/
+          if-no-files-found: ignore
+          retention-days: 7
