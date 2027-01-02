@@ -484,6 +484,16 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
 #[test]
 #[ignore = "requires guarded hosted-only bundled artifact/vault fixture"]
 fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_windows_adapter(false)
+}
+#[cfg(windows)]
+#[test]
+#[ignore = "requires separately reviewed hosted-only v2 bundled artifact and isolated vault fixture"]
+fn actual_bundled_windows_dedicated_v2_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_windows_adapter(true)
+}
+#[cfg(windows)]
+fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
     use std::net::{SocketAddr, TcpStream};
     assert!(disposable_hosted(), "fresh hosted Windows runner required");
     assert!(
@@ -521,30 +531,81 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
-    let pin = reviewed_pin().expect("reviewed Windows release");
-    assert_eq!(pin.sha256, digest);
-    assert_eq!(pin.size, size);
-    let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
-        .canonicalize()
+    let pin = if dedicated_v2 {
+        let source_commit =
+            std::env::var("OMP_STRICT_FIXTURE_COMMIT").expect("exact v2 fixture source identity");
+        assert!(source_commit.len() == 40 && source_commit.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Test-only provenance passed by checked wrapper; never selectable by the
+        // production Manager or exposed as an approved release pin.
+        let pin = ReleasePin {
+            release: "hosted-experimental-dedicated-v2-only",
+            source_commit: Box::leak(source_commit.into_boxed_str()),
+            file_name: "omp-dedicated-v2-fixture.exe",
+            size,
+            sha256: digest,
+            published_provenance_reviewed: false,
+            vault_lifecycle_reviewed: false,
+            protocol: VaultProtocol::DedicatedV2,
+        };
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            install_with_pin(&studio, &selected, pin).unwrap(),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            installed_with_pin(&studio, pin),
+            RuntimeInstallState::Verified
+        );
+        println!("actual v2 fixture PE exact bytes installed, not production pin");
+        pin
+    } else {
+        let pin = reviewed_pin().expect("reviewed Windows release");
+        assert_eq!(pin.sha256, digest);
+        assert_eq!(pin.size, size);
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Missing
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Verified
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
+            RuntimeInstallOutcome::AlreadyVerified
+        );
+        println!("actual reviewed Windows release verified installed without stock replacement");
+        pin
+    };
+    // Only localhost test fixture signals; no master or model key travels
+    // through these control requests. They report ownership/absence booleans.
+    fn signal(port: u16, path: &str, payload: &str) {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
         .unwrap();
-    assert!(selected.starts_with(&temp));
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Missing
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
-        RuntimeInstallOutcome::Installed
-    );
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Verified
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
-        RuntimeInstallOutcome::AlreadyVerified
-    );
-    println!("actual reviewed Windows release verified installed without stock replacement");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
+    }
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(
@@ -559,9 +620,17 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
             .expect("explicit loopback route"),
         )
         .expect("dedicated profile review");
+    assert_eq!(review.creates_dedicated_vault(), dedicated_v2);
+    if dedicated_v2 {
+        signal(port, "/fixture/expect-profile", review.profile_id());
+    }
     let profile = review
         .confirm_bootstrap()
         .expect("bundled encrypted bootstrap and exact status");
+    if dedicated_v2 {
+        signal(port, "/fixture/verify-master", "");
+        println!("actual v2 dedicated master created natively without stock provisioning");
+    }
     println!("actual strict adapter bootstrap/status verified");
     let mut entry = profile
         .review_import()
