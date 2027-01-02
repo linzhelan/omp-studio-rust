@@ -304,6 +304,8 @@ struct PendingApproval {
     approve: String,
 }
 pub(crate) enum Event {
+    /// Exact positive response for the currently issued prompt, not settlement.
+    PromptAccepted,
     Approval(Approval),
     // Actual native message frames; never route raw diagnostics into logs.
     Message(V),
@@ -320,6 +322,7 @@ pub(crate) struct StrictSession {
     session_id: String,
     next: u64,
     busy: Option<String>,
+    prompt_accepted: bool,
     abort_request: Option<String>,
     pending_settle: bool,
     failed: bool,
@@ -327,6 +330,7 @@ pub(crate) struct StrictSession {
     approvals: HashMap<String, PendingApproval>,
     used_ids: HashSet<String>,
     authorized: HashSet<String>,
+    decided: HashSet<String>,
     // Last field: owns verified executable and dedicated profile lock for
     // this child's lifetime. No stock Runtime/Session is ever mutated.
     _profile: Profile,
@@ -394,6 +398,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
         session_id,
         next: 0,
         busy: None,
+        prompt_accepted: false,
         abort_request: None,
         pending_settle: false,
         failed: false,
@@ -401,6 +406,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
         approvals: HashMap::new(),
         used_ids: HashSet::new(),
         authorized: HashSet::new(),
+        decided: HashSet::new(),
         _profile: profile,
     };
     let deadline = Instant::now() + TIMEOUT;
@@ -431,9 +437,11 @@ impl StrictSession {
     }
     fn stop(&mut self) {
         self.failed = true;
+        self.prompt_accepted = false;
         self.approvals.clear();
         self.calls.clear();
         self.authorized.clear();
+        self.decided.clear();
         self.stdin.take();
         if self.process.child.try_wait().ok().flatten().is_none() {
             self.process.job.stop();
@@ -530,12 +538,14 @@ impl StrictSession {
         let id = self.id()?;
         self.write(json!({"type":"prompt","id":id,"message":text}))?;
         self.busy = Some(id);
+        self.prompt_accepted = false;
         Ok(())
     }
     pub(crate) fn abort(&mut self) -> Result<()> {
         self.approvals.clear();
         self.calls.clear();
         self.authorized.clear();
+        self.decided.clear();
         let id = self.id()?;
         self.write(json!({"type":"abort","id":id}))?;
         self.abort_request = Some(id);
@@ -564,6 +574,10 @@ impl StrictSession {
             self.stop();
             return Err(Failure::Profile);
         }
+        if self.decided.len() >= MAX_CALLS || !self.decided.insert(review.call_id.clone()) {
+            self.stop();
+            return Err(Failure::Protocol);
+        }
         let frame = if approve {
             json!({"type":"extension_ui_response","id":review.id,"value":pending.approve})
         } else {
@@ -587,7 +601,11 @@ impl StrictSession {
                     .is_some_and(|id| v["id"].as_str() == Some(id.as_str()))
                     && v["command"] == "prompt"
                 {
-                    return Ok(None);
+                    if self.prompt_accepted {
+                        return Err(Failure::Protocol);
+                    }
+                    self.prompt_accepted = true;
+                    return Ok(Some(Event::PromptAccepted));
                 }
                 if self
                     .abort_request
@@ -621,6 +639,7 @@ impl StrictSession {
                     return Err(Failure::Protocol);
                 }
                 let authorized = self.authorized.remove(id);
+                self.decided.remove(id);
                 if !v["isError"].is_boolean() || (!authorized && v["isError"] == false) {
                     return Err(Failure::Protocol);
                 }
@@ -650,6 +669,7 @@ impl StrictSession {
                     || choices[1] != "Deny"
                     || !(choices[0] == "Approve Once" || choices[0] == "Approve")
                     || v["initialIndex"] != 1
+                    || self.decided.contains(&call_id)
                     || self.approvals.values().any(|a| a.call_id == call_id)
                     || !self.used_ids.insert(id.clone())
                 {
@@ -671,6 +691,7 @@ impl StrictSession {
                     .busy
                     .as_ref()
                     .is_none_or(|id| v["id"].as_str() != Some(id.as_str()))
+                    || !self.prompt_accepted
                     || !self.approvals.is_empty()
                     || !self.calls.is_empty()
                 {
@@ -678,6 +699,7 @@ impl StrictSession {
                 }
                 if v["status"] == "aborted" {
                     self.busy = None;
+                    self.prompt_accepted = false;
                     self.pending_settle = false;
                     return Ok(Some(Event::Aborted));
                 }
@@ -686,6 +708,7 @@ impl StrictSession {
                 }
                 if v["sessionSettled"] == true {
                     self.busy = None;
+                    self.prompt_accepted = false;
                     Ok(Some(Event::Settled))
                 } else {
                     self.pending_settle = true;
@@ -695,6 +718,7 @@ impl StrictSession {
             Some("session_settled") => {
                 if self.pending_settle && self.calls.is_empty() && self.approvals.is_empty() {
                     self.busy = None;
+                    self.prompt_accepted = false;
                     self.pending_settle = false;
                     Ok(Some(Event::Settled))
                 } else {
