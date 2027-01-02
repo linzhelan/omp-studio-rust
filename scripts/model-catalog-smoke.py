@@ -28,8 +28,13 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
     def do_GET(self):
-        if not self.path.split("?")[0].endswith("/models"):
-            self.server.invalid += 1
+        path=self.path.split("?")[0]
+        if not path.endswith("/models"):
+            # Pinned OMP probes common local-server identity endpoints during
+            # discovery. Fixture has only /v1/models and /chat/completions;
+            # return known-safe 404s without any account/auth data.
+            if path not in ("/", "/.well-known/serviceinfo", "/live", "/v1/cluster/auth", "/v1/system/info", "/version"):
+                self.server.invalid += 1
             self.send_error(404)
             return
         self.server.gets += 1

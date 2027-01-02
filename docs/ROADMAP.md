@@ -103,3 +103,6 @@ cargo build --release --locked
 
 - [x] 第七轮：官方登录按提供商 ID 明确确认，独立系统终端避免 Studio PTY 秘密回显，精确 Runtime 绑定、多账号状态与存储 alias、手动刷新；Linux synthetic 测试和 Windows FFI cross-target check 通过。
 - [ ] 第七轮：真实 Windows 独立 Console synthetic test 的 CI 验收、GPUI 点击回归；官方无明文回退凭据接口/安全 GUI 密钥提示及真实账号 OAuth 仍需授权验证。
+
+- [x] 第八轮：官方原生模型目录参数和价目详情、明确本地配置来源及目录部分失败；逐手动模型安全编辑/删除和默认/活动模型保护。实际官方 OMP localhost discovery 与精确模型连接测试通过。
+- [ ] 第八轮：完整 GPUI 目录详情、逐模型编辑删除实际点击与 Windows 验收；真实商业提供商的模型可用性、能力及费用须按用户授权环境验证。

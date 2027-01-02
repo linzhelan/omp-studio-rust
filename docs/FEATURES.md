@@ -253,3 +253,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - 第七轮 Linux 真实 GPUI 合成账号验收通过：模型页到账号入口、指定提供商确认、在无支持系统终端时手动复制 exact login <provider> 而不启动 Studio PTY、确认后主动刷新及别名/类型/API Key 标签遮蔽。没有生产 OAuth 或实际凭据；[真实截图](CREDENTIALS.md#第七轮实际桌面账号验证linux纯本地-synthetic-runtime)。
 
 第七轮真实 Linux GPUI 工作树验收：[截图与证据](WORKTREES-GUI-SMOKE.md)。隔离 Git 2.56.1 六个初始实际注册工作树，显示主/当前标记、HEAD/分支/路径；dirty / ignored / locked / 关联 Studio 会话真实拒绝；二次确认移除独立干净未使用的工作树，真实路径及登记消失、分支保留、原项目及旧分支、未发送草稿字节保持；另实际创建新工作树。文件 GUI [五张实测截图](FILE-MENU-GUI-SMOKE.md) 验证两处右键菜单、四次复制路径、引用/附件留在当前未发送草稿、未保存保护，未调用外部程序。后台提醒 [真实双会话](BACKGROUND-NOTICES.md) 实测 offscreen 审批铃铛、返回原生授权、再次切换后实际完成铃铛和已读清除，应用内提醒非系统通知。
+
+- 第八轮 P0 模型目录与手动模型管理：官方真实目录上下文/输出/推理档位/声明媒体/基础价目状态，区分本地配置与目录，未知不当作免费、失败诊断只显示存在；逐模型编辑与删除、原生可选参数不再伪造 Token 预算、并发指纹保护、保留 provider/auth/其它输入。实际已校验 OMP localhost discovery+exact model test、7项相关单测通过；完整 GPUI/Windows 待集成测试。详见 [MODEL-CATALOG.md](MODEL-CATALOG.md)。

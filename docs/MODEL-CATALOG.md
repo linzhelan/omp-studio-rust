@@ -18,4 +18,8 @@ Studio 的离线模型页仅读取当前 OMP 的 `models.yml` / `models.yaml`，
 
 新增单元测试：目录真实字段、未知不免费、矛盾 selector/重复/非聊天条目拒绝、配置/目录合并、逐模型读写和并发保护。新增可复现、默认忽略的 `settings::native::tests::official_omp_discovery_catalog_and_probe_loopback`，与 `scripts/model-catalog-smoke.py` 搭配使用经校验的官方 OMP 二进制：隔离 profile、确定性 localhost 模型列表和聊天端点、关闭外部代理，无真实商业请求和凭据。
 
-当前提交是电脑环境掉线/重置后保全的开发变更；单元测试、官方本地模型实测、完整 GPUI 和 Windows 验收尚未执行，必须在后续恢复环境完成并更新记录。
+## 已验证（恢复后的真实本地 OMP）
+
+- 恢复 Rust 1.101.0 后，在独立小型 harness 编译实际 Studio `settings_native`、`settings_model_catalog`、`settings_probe` 及原有 Skills/local/auth 模块（不共享主集成 target）。目录真实字段、重复/矛盾 selector 拒绝、矛盾免费价降级、目录与本地配置合并、旧配置保留、精确单模型编辑及删除、旧模型指纹失效拒绝、保留其它输入类型（audio）、已有模型连接测试识别的相关单元测试共 7 项通过。
+- 实际官方 v19.9.2 运行时 SHA-256 `736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f`。在凭据空白的隔离 HOME/profile、外部 HTTP 代理指向关闭的本地端口、确定性 localhost 模型端点中，离线 inventory 只有手动 `my-fixture/manual-only`。明确在线读取官方 `models --json --no-extensions` 发现 `my-fixture/discovered-only`；真实目录返回 contextWindow=8192、maxTokens=1234、未知价格，工作台解析保持真实字段。随后实际原生连接测试选择同一精确模型，独立无工具请求返回指定 OK。忽略测试 `official_omp_discovery_catalog_and_probe_loopback` 实际通过，3.66 秒，fixture 记录两个 /models GET、一次正确模型 POST、零未预期请求。官方还对几个已知 localhost 服务说明/健康检查路径进行探测，fixture 安全返回 404，无任何真实账号、API Key 或商业模型。
+- Rustfmt 已应用，Python fixture 语法检查通过。当前完整 GPUI 集成编译、真实点击及 Windows 实机仍待主集成验证，不把本地适配器测试声称为整个桌面验收。

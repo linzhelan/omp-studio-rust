@@ -177,7 +177,7 @@ pub struct Panel {
     editing_provider: Option<String>,
     editing_model: Option<native::ConfigModel>,
     confirm_provider: Option<String>,
-    confirm_model: Option<(String,native::ConfigModel)>,
+    confirm_model: Option<(String, native::ConfigModel)>,
     mcp_transport: Transport,
     editing_mcp: Option<(Scope, String)>,
     confirm_mcp: Option<(Scope, String)>,
@@ -435,9 +435,9 @@ impl Studio {
             return;
         }
         self.settings_panel.catalog_confirm = false;
-        self.settings_panel.confirm_model=None;
-        self.settings_panel.probe_pending=None;
-        self.settings_panel.probe_result=None;
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.probe_pending = None;
+        self.settings_panel.probe_result = None;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
         if !self.project.is_dir() && self.settings_panel.scope != Scope::User {
@@ -649,8 +649,8 @@ impl Studio {
         self.set("provider_url", row.url.clone(), w, cx);
         self.set("provider_env", "", w, cx);
         let model = index.and_then(|i| row.models.get(i));
-        self.settings_panel.editing_model=model.cloned();
-        self.settings_panel.confirm_model=None;
+        self.settings_panel.editing_model = model.cloned();
+        self.settings_panel.confirm_model = None;
         self.settings_panel.reasoning = model.is_some_and(|m| m.reasoning);
         self.settings_panel.images = model.is_some_and(|m| m.images);
         self.set(
@@ -685,7 +685,10 @@ impl Studio {
         );
     }
     fn apply_provider(&mut self, cx: &C) -> Result<()> {
-        ensure!(self.settings_panel.active_probe.is_none(),"等待模型连接测试结束后再修改配置");
+        ensure!(
+            self.settings_panel.active_probe.is_none(),
+            "等待模型连接测试结束后再修改配置"
+        );
         let edit = ProviderEdit {
             id: self.val("provider_id", cx).trim().into(),
             url: self.val("provider_url", cx).trim().into(),
@@ -701,36 +704,65 @@ impl Studio {
             reasoning: self.settings_panel.reasoning,
             images: self.settings_panel.images,
             editing: self.settings_panel.editing_provider.clone(),
-            expected_model:self.settings_panel.editing_model.clone(),
+            expected_model: self.settings_panel.editing_model.clone(),
         };
-        self.settings_panel.probe_result=None;
-        self.settings_panel.probe_pending=None;
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
         self.settings_work(
             "服务商配置已保存；新会话使用最新 OMP 配置。编辑已保存模型时请重新选择该行以获取最新版本",
             move |agent, _| native::save_provider(agent, edit),
         )
     }
-    fn remove_configured_model(&mut self)->Result<()> {
-        ensure!(self.save_enabled&&self.settings_panel.active_probe.is_none(),"等待模型测试结束；历史必须可保存");
-        let (provider,selected)=self.settings_panel.confirm_model.clone().context("请先确认删除的手动模型")?;
-        let key=format!("{provider}/{}",selected.id);
-        ensure!(self.store.model!=key,"该模型仍是 Studio 默认模型，请先选择新的默认模型");
-        ensure!(!self.agents.iter().any(|(index,a)|a.state.current==key
-            || (!a.state.ready&&a.state.current.is_empty())
-            || self.store.sessions.get(*index).is_some_and(|s|s.model==key)),
-            "该模型仍被运行中的 OMP 会话使用，或连接目标尚未明确；请先结束/断开会话");
-        ensure!(!self.store.sessions.iter().any(|s|!s.deleted&&s.model==key&&s.scheduled.is_some()),
-            "该模型仍有定时任务，请先取消或完成");
-        self.settings_panel.confirm_model=None;
-        self.settings_panel.probe_result=None;
-        self.settings_panel.probe_pending=None;
-        if self.settings_panel.editing_provider.as_deref()==Some(provider.as_str())
-            &&self.settings_panel.editing_model.as_ref().is_some_and(|m|m.id==selected.id) {
-            self.settings_panel.editing_provider=None;
-            self.settings_panel.editing_model=None;
+    fn remove_configured_model(&mut self) -> Result<()> {
+        ensure!(
+            self.save_enabled && self.settings_panel.active_probe.is_none(),
+            "等待模型测试结束；历史必须可保存"
+        );
+        let (provider, selected) = self
+            .settings_panel
+            .confirm_model
+            .clone()
+            .context("请先确认删除的手动模型")?;
+        let key = format!("{provider}/{}", selected.id);
+        ensure!(
+            self.store.model != key,
+            "该模型仍是 Studio 默认模型，请先选择新的默认模型"
+        );
+        ensure!(
+            !self.agents.iter().any(|(index, a)| a.state.current == key
+                || (!a.state.ready && a.state.current.is_empty())
+                || self
+                    .store
+                    .sessions
+                    .get(*index)
+                    .is_some_and(|s| s.model == key)),
+            "该模型仍被运行中的 OMP 会话使用，或连接目标尚未明确；请先结束/断开会话"
+        );
+        ensure!(
+            !self
+                .store
+                .sessions
+                .iter()
+                .any(|s| !s.deleted && s.model == key && s.scheduled.is_some()),
+            "该模型仍有定时任务，请先取消或完成"
+        );
+        self.settings_panel.confirm_model = None;
+        self.settings_panel.probe_result = None;
+        self.settings_panel.probe_pending = None;
+        if self.settings_panel.editing_provider.as_deref() == Some(provider.as_str())
+            && self
+                .settings_panel
+                .editing_model
+                .as_ref()
+                .is_some_and(|m| m.id == selected.id)
+        {
+            self.settings_panel.editing_provider = None;
+            self.settings_panel.editing_model = None;
         }
-        self.settings_work("已仅删除手动模型定义；服务商、凭据和其它配置保留（原生发现或覆盖仍可能列出该模型）",
-            move|agent,_|native::delete_model(agent,&provider,&selected))
+        self.settings_work(
+            "已仅删除手动模型定义；服务商、凭据和其它配置保留（原生发现或覆盖仍可能列出该模型）",
+            move |agent, _| native::delete_model(agent, &provider, &selected),
+        )
     }
 
     fn edit_mcp(&mut self, row: &McpRow, w: &mut Window, cx: &mut C) {
@@ -1312,8 +1344,11 @@ impl Studio {
             self.settings_panel.active_probe.is_none(),
             "请等待当前测试完成"
         );
-        ensure!(self.settings_panel.auth_login_wait.is_none()&&!self.settings_panel.auth_login_unresolved,
-            "请完成并确认独立账号登录窗口结束，再发送模型测试");
+        ensure!(
+            self.settings_panel.auth_login_wait.is_none()
+                && !self.settings_panel.auth_login_unresolved,
+            "请完成并确认独立账号登录窗口结束，再发送模型测试"
+        );
         let target = self
             .settings_panel
             .probe_pending
@@ -1331,11 +1366,14 @@ impl Studio {
             "模型目录已改变，请刷新后重试"
         );
         let agent = inv.agent.clone();
-        let stamp=inv.models_stamp.clone().context("无法核验模型配置版本，请刷新本地配置")?;
+        let stamp = inv
+            .models_stamp
+            .clone()
+            .context("无法核验模型配置版本，请刷新本地配置")?;
         let project = self.project.clone();
         let expected_runtime = self.store.runtime.clone();
-        let binary=rpc::resolve_binary(&expected_runtime)?;
-        let runtime=binary.to_str().context("Runtime 路径无法读取")?.to_owned();
+        let binary = rpc::resolve_binary(&expected_runtime)?;
+        let runtime = binary.to_str().context("Runtime 路径无法读取")?.to_owned();
         let key = target.key();
         let display_key = key.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1351,17 +1389,22 @@ impl Studio {
                         native::agent_dir(&project)? == agent,
                         "OMP 配置目录已改变，请刷新"
                     );
-                    ensure!(native::model_stamp(&agent)?==stamp,
-                        "模型配置已改变；未发送测试请求，请刷新并重新确认");
-                    let result=probe::test_model(
+                    ensure!(
+                        native::model_stamp(&agent)? == stamp,
+                        "模型配置已改变；未发送测试请求，请刷新并重新确认"
+                    );
+                    let result = probe::test_model(
                         &runtime,
                         &target.provider,
                         &target.id,
                         &target.key(),
                         &cancel,
                     );
-                    ensure!(native::agent_dir(&project)?==agent && native::model_stamp(&agent)?==stamp,
-                        "测试期间模型配置已改变；旧配置的结果不能证明当前连接");
+                    ensure!(
+                        native::agent_dir(&project)? == agent
+                            && native::model_stamp(&agent)? == stamp,
+                        "测试期间模型配置已改变；旧配置的结果不能证明当前连接"
+                    );
                     result
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("测试进程异常终止")));
@@ -1374,7 +1417,9 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|p| p.cancel.load(Ordering::Acquire));
                 s.settings_panel.active_probe = None;
-                if s.store.runtime != expected_runtime || rpc::resolve_binary(&s.store.runtime).ok().as_ref()!=Some(&binary) {
+                if s.store.runtime != expected_runtime
+                    || rpc::resolve_binary(&s.store.runtime).ok().as_ref() != Some(&binary)
+                {
                     return;
                 }
                 let (message, success) = if cancelled {
@@ -2198,8 +2243,8 @@ impl Studio {
                 let k = key.clone();
                 let set_key = key.clone();
                 let test_target = (**m).clone();
-                let detail_key=key.clone();
-                let detail_open=state.model_detail.as_deref()==Some(key.as_str());
+                let detail_key = key.clone();
+                let detail_open = state.model_detail.as_deref() == Some(key.as_str());
                 catalog = catalog.child(
                     settings_row()
                         .border_b_1()
@@ -2218,19 +2263,28 @@ impl Studio {
                                     })
                                     .truncate(),
                                 )
-                                .child(
-                                    hint(format!(
-                                        "{} · {}",
-                                        key,
-                                        m.limits_label()
-                                    ))
-                                    .truncate(),
-                                ).child(hint(m.source_label(inv.online_catalog))),
+                                .child(hint(format!("{} · {}", key, m.limits_label())).truncate())
+                                .child(hint(m.source_label(inv.online_catalog))),
                         )
-                        .child(action(cx,format!("model-detail-{key}"),if detail_open{"收起详情"}else{"详情"},move|s,_,_|{
-                            if s.settings_panel.model_detail.as_deref()==Some(detail_key.as_str()){s.settings_panel.model_detail=None;}else{s.settings_panel.model_detail=Some(detail_key.clone());}
-                            Ok(())
-                        }))
+                        .child(action(
+                            cx,
+                            format!("model-detail-{key}"),
+                            if detail_open {
+                                "收起详情"
+                            } else {
+                                "详情"
+                            },
+                            move |s, _, _| {
+                                if s.settings_panel.model_detail.as_deref()
+                                    == Some(detail_key.as_str())
+                                {
+                                    s.settings_panel.model_detail = None;
+                                } else {
+                                    s.settings_panel.model_detail = Some(detail_key.clone());
+                                }
+                                Ok(())
+                            },
+                        ))
                         .child(action(
                             cx,
                             format!("fav-{key}"),
@@ -2278,11 +2332,19 @@ impl Studio {
                         )),
                 );
                 if detail_open {
-                    let mut detail=card().p_2().gap_1()
-                        .child(text(format!("{} · {}",key,m.source_label(inv.online_catalog))))
+                    let mut detail = card()
+                        .p_2()
+                        .gap_1()
+                        .child(text(format!(
+                            "{} · {}",
+                            key,
+                            m.source_label(inv.online_catalog)
+                        )))
                         .child(hint(m.limits_label()));
-                    for line in m.detail_lines() {detail=detail.child(hint(line).whitespace_normal());}
-                    catalog=catalog.child(detail);
+                    for line in m.detail_lines() {
+                        detail = detail.child(hint(line).whitespace_normal());
+                    }
+                    catalog = catalog.child(detail);
                 }
             }
             if models.is_empty() {
@@ -2432,9 +2494,12 @@ impl Studio {
                 );
                 for (index, m) in p.models.iter().enumerate() {
                     let p_copy = p.clone();
-                    let delete_provider=p.id.clone();
-                    let delete_model=m.clone();
-                    let confirming=state.confirm_model.as_ref().is_some_and(|(id,row)|id==&p.id&&row.id==m.id);
+                    let delete_provider = p.id.clone();
+                    let delete_model = m.clone();
+                    let confirming = state
+                        .confirm_model
+                        .as_ref()
+                        .is_some_and(|(id, row)| id == &p.id && row.id == m.id);
                     providers = providers.child(
                         settings_row()
                             .pl_4()
@@ -2449,11 +2514,17 @@ impl Studio {
                                     Ok(())
                                 },
                             ))
-                            .child(action(cx,format!("delete-model-{}/{}",p.id,m.id),"删除模型",move|s,_,_|{
-                                s.settings_panel.confirm_provider=None;
-                                s.settings_panel.confirm_model=Some((delete_provider.clone(),delete_model.clone()));
-                                Ok(())
-                            })),
+                            .child(action(
+                                cx,
+                                format!("delete-model-{}/{}", p.id, m.id),
+                                "删除模型",
+                                move |s, _, _| {
+                                    s.settings_panel.confirm_provider = None;
+                                    s.settings_panel.confirm_model =
+                                        Some((delete_provider.clone(), delete_model.clone()));
+                                    Ok(())
+                                },
+                            )),
                     );
                     if confirming {
                         providers=providers.child(card().child(title(format!("只删除手动模型 {}/{}？",p.id,m.id)))
