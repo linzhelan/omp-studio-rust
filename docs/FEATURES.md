@@ -304,3 +304,5 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [独立严格 Runtime](https://github.com/linzhelan/omp-studio-rust/commit/d76d4f97852bc8235ade911dd1e08ac7236bf938)：实际 Windows/Linux 包装器经系统凭据库真实验收只向选定配置的本地模型发六个预期 POST、无其它代理尝试；批准受限文件读写及故障拒绝。仍需 Rust adapter 实际端到端和显式受控 GUI，当前发布不启用严格密钥录入。
 
 最终 0.1.7 源码格式、全目标检查、Clippy 和 191 项常规测试（0 failed、15 ignored）通过；13 项实际集成测试全部单独通过：旧原生分支/对话/Git AI/MCP 会话/Agent Hub/真实 journal 恢复/模型目录/插件选择性解析/合成崩溃/官方 Runtime 安装与新增逐服务 MCP native diagnostic fixture（8.28 秒）。后者真实两个同名 scope、失败阶段、实际启动后取消、变更定义拒绝未启动、无未选中服务调用。Runtime 安装/诊断 42.20 秒。全部隔离 profile、本地合成模型/服务，无生产模型调用；最终 release 构建及 Windows MSI 验收仍进行中。
+
+最终同一 0.1.7 Rust 源码 Linux `cargo build --release --locked` 本地成功（9m22s，二进制 63,586,952 bytes，SHA256 `a8fa3b4112ccb4edd3119b291b71bd9e5d24446f988c6b931cfd2dc44740ed57`）。新隔离合成 profile，1280×850 原生 GPUI 首次工作台及设置真实启动、官方 Runtime 检测绿状态、首屏新手提示、正常 WM_DELETE_WINDOW 退出 0；无模型或真实账号请求。[真实最终 Linux Release 原生首页](phase9-release-home.png)。
