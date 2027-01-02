@@ -1,7 +1,7 @@
 name: Windows
 on:
   push:
-    branches: [main]
+    branches: [main, phase16-release-010-verification]
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
     inputs:
@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: ignore
       - name: Verify real upgrade from pinned previous preview
         timeout-minutes: 8
-        if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))
+        if: github.ref == 'refs/heads/phase16-release-010-verification' || (github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:'))))
         shell: pwsh
         run: ./scripts/verify-windows-upgrade.ps1
       - name: Generate download checksums

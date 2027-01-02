@@ -1,7 +1,7 @@
 name: Linux
 on:
   push:
-    branches: [main]
+    branches: [main, phase16-release-010-verification]
     paths-ignore: ["**.md", "docs/**"]
   pull_request:
     branches: [main]
