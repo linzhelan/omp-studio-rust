@@ -370,3 +370,10 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - Windows per-user MSI 实际安装/卸载和 ZIP payload，实际 0.1.9→0.1.10 MSI 替换而非并存安装、合成配置保留，升级版卸载后仍保留。单一 hosted 设备测试，不宣称物理多 DPI/实际用户 IME。
 - 非测试打包程序 Runtime / 账号绿色可选入口、明确点击后实际初始原生对话框；未点击下载、录入密钥或连接模型。 [实际设置截图](screenshots/windows-0110-production-strict-settings.png)、[初始对话框](screenshots/windows-0110-production-strict-entry.png)、[结果 JSON](screenshots/windows-0110-production-strict-result.json)。实际程序 SHA256 E0319F8451F4D9AA24A608D02CF16742E70A8E3132172813441AB9D840D36FA5，证据 artifact18455341077 ZIP588269 bytes SHA256 920e7206580d39227eaeb3fa99d95dc16016db5aa7e35560005e916915165d49；零代理请求、普通及专属凭据槽0、出站阻止、无专用下载或配置自动创建、合成项目未变、正常退出；绿色入口由截图实际确认，英语 OCR 不支持中文验证。完整真实配置选择/重开由此前独立原生 fixture 证明。
 - [0.1.10 正式预览与下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-617b0d47)：两份官方公开文件实际完整流式读取并独立校验，MSI205623296 bytes SHA25664fd2c43ac733f5449fe2d69b3c8c14bdeb98200cbcdb50acb9a93654a36a25e；ZIP209329819 bytes SHA256226898160753f5e58f243d33d22faf1087f9cde24097260b673824fc162f179c；SHA256SUMS188 bytes SHA25690c38505ce402f48960ba02cd85d25601efde11b623dd01b77c3534514476cec。严格 v3 编辑仍是独立实验，普通单文件重新应用和 MCP 新审核不在本次正式下载内。
+
+### 下一版功能（开发分支，未发行）
+
+- 普通快照安全单文件重新应用：[双平台实际鼠标及磁盘验证](SNAPSHOT-REAPPLY.md)。
+- MCP配置范围和服务完整定义审核，过时变更拒绝，不执行服务：[双平台真实验证](MCP-REVIEW.md)。
+- Skills完整目录启用审核，不执行技能和不覆盖目标：[双平台真实验证](SKILL-ACTIVATION.md)。
+- 对话/历史本地 Markdown 新文件导出（无覆盖、会话版本保护、不含草稿和图片数据）：[双平台真实验证](SESSION-MARKDOWN-EXPORT.md)。这些改动尚不属于0.1.10已发行版本。
