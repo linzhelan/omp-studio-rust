@@ -4,7 +4,7 @@
 #![allow(dead_code)] // optional preview remains separate from ordinary sessions.
 use crate::composer_keys::{self, ComposerNewline, SendPrompt};
 use crate::rpc::strict_runtime::{
-    self as strict, Approval, Event, Failure, Manager, Selection, StrictSession,
+    self as strict, Approval, EditPreview, Event, Failure, Manager, Selection, StrictSession,
 };
 use anyhow::anyhow;
 use gpui::{prelude::*, *};
@@ -55,6 +55,7 @@ struct Route {
     project: PathBuf,
     profile: String,
     selection: Selection,
+    exact_edit: bool,
 }
 impl Route {
     fn valid(&self) -> bool {
@@ -83,6 +84,7 @@ pub(crate) fn open(
         project,
         profile,
         selection,
+        exact_edit: false,
     };
     let reviewed = route.clone();
     open_inner(
@@ -106,6 +108,7 @@ pub(crate) fn open_test(
     project: PathBuf,
     profile: String,
     selection: Selection,
+    exact_edit: bool,
     factory: impl FnOnce() -> StrictResult<StrictSession> + Send + 'static,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
@@ -115,6 +118,7 @@ pub(crate) fn open_test(
             project,
             profile,
             selection,
+            exact_edit,
         },
         true,
         Box::new(factory),
@@ -128,7 +132,7 @@ fn open_inner(
     factory: Factory,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<Dialog>)> {
-    if !route.valid() || (!synthetic && !available()) {
+    if !route.valid() || (!synthetic && (!available() || route.exact_edit)) {
         return Err(anyhow!(Failure::Profile.label()));
     }
     let bounds = Bounds::centered(None, size(px(860.), px(740.)), cx);
@@ -203,6 +207,8 @@ enum UiEvent {
     Review(ReviewView),
     Answered,
     ToolFinished,
+    EditFinished(EditPreview),
+    EditRefused,
     EmptyOutput,
     Settled,
     Closed,
@@ -218,6 +224,8 @@ struct ReviewView {
     content: Option<String>,
     bytes: usize,
     allow: bool,
+    edit_expected_sha: Option<String>,
+    edit_preview: Option<EditPreview>,
 }
 struct Pending {
     view: ReviewView,
@@ -264,6 +272,13 @@ fn view_of(serial: u64, approval: &Approval) -> ReviewView {
             }
         }
     }
+    let edit_expected_sha = approval.edit_expected_sha().map(str::to_owned);
+    let edit_preview = approval.edit_preview().cloned();
+    if approval.tool() == "strict_edit" {
+        content = approval.edit_review().filter(|s| s.len() <= MAX_REVIEW_DISPLAY);
+        bytes = content.as_ref().map_or(0, String::len);
+        allow = content.is_some() && edit_expected_sha.is_some() && edit_preview.is_some();
+    }
     ReviewView {
         serial,
         tool: approval.tool().to_owned(),
@@ -271,6 +286,8 @@ fn view_of(serial: u64, approval: &Approval) -> ReviewView {
         content,
         bytes,
         allow,
+        edit_expected_sha,
+        edit_preview,
     }
 }
 fn display_text(raw: &str) -> String {
@@ -333,9 +350,10 @@ fn run_worker(
     commands: Receiver<Command>,
     events: SyncSender<UiEvent>,
     cancel: Arc<AtomicBool>,
+    exact_edit: bool,
 ) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        worker(factory, commands, &events, &cancel)
+        worker(factory, commands, &events, &cancel, exact_edit)
     }))
     .unwrap_or(Err(Failure::Unconfirmed));
     if let Err(e) = result {
@@ -349,6 +367,7 @@ fn worker(
     commands: Receiver<Command>,
     tx: &SyncSender<UiEvent>,
     cancel: &AtomicBool,
+    exact_edit: bool,
 ) -> StrictResult<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -356,6 +375,9 @@ fn worker(
     #[cfg(all(test, windows))]
     strict::record_windows_gui_session_phase("factory_start", None);
     let mut session = factory()?;
+    if session.exact_edit_enabled() != exact_edit {
+        return Err(Failure::Capability);
+    }
     #[cfg(all(test, windows))]
     strict::record_windows_gui_session_phase("factory_ready", None);
     if cancel.load(Ordering::Acquire)
@@ -438,6 +460,18 @@ fn worker(
             }
             Event::Message(v) if stopping.is_none() => message_event(v),
             Event::Message(_) => None,
+            Event::EditFinished(p) => {
+                if pending.is_some() || !exact_edit {
+                    return Err(Failure::Protocol);
+                }
+                Some(UiEvent::EditFinished(p))
+            }
+            Event::EditRefused => {
+                if pending.is_some() || !exact_edit {
+                    return Err(Failure::Protocol);
+                }
+                Some(UiEvent::EditRefused)
+            }
             Event::ToolFinished => {
                 if pending.is_some() {
                     return Err(Failure::Protocol);
@@ -593,9 +627,10 @@ impl Dialog {
         let (events, receiver) = sync_channel(128);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let exact_edit = self.route.exact_edit;
         let launched = thread::Builder::new()
             .name("strict-session-worker".into())
-            .spawn(move || run_worker(factory, commands, events, worker_cancel));
+            .spawn(move || run_worker(factory, commands, events, worker_cancel, exact_edit));
         if launched.is_err() {
             self.fail(Failure::Launch);
             cx.notify();
@@ -656,7 +691,7 @@ impl Dialog {
             && self
                 .review
                 .as_ref()
-                .is_some_and(|r| r.serial == serial && r.allow && r.tool == "write")
+                .is_some_and(|r| r.serial == serial && r.allow && matches!(r.tool.as_str(), "write" | "strict_edit"))
             && self.answered_serial != Some(serial)
         {
             self.reviewed_serial = if self.reviewed_serial == Some(serial) {
@@ -674,7 +709,7 @@ impl Dialog {
         let Some(r) = self.review.as_ref().filter(|r| r.serial == serial) else {
             return;
         };
-        if approve && (!r.allow || (r.tool == "write" && self.reviewed_serial != Some(serial))) {
+        if approve && (!r.allow || (matches!(r.tool.as_str(), "write" | "strict_edit") && self.reviewed_serial != Some(serial))) {
             return;
         }
         if self.command(Command::Answer { serial, approve }) {
@@ -793,6 +828,12 @@ impl Dialog {
                     self.reviewed_serial = None;
                     self.answered_serial = None;
                     self.add("工具", "一次性决定已递交；尚未确认写入结果。".into());
+                }
+                UiEvent::EditFinished(p) => {
+                    self.add("精确编辑 · 已核验运行时结果", format!("{}\n修改前 SHA-256：{}（{} 字节）\n修改后 SHA-256：{}（{} 字节）", escape_text(&p.path, true), p.before_sha256, p.before_bytes, p.after_sha256, p.after_bytes));
+                }
+                UiEvent::EditRefused => {
+                    self.add("精确编辑 · 未确认修改", "运行时拒绝或未执行此次精确编辑；不会重试。".into());
                 }
                 UiEvent::ToolFinished => {
                     self.add(
@@ -919,13 +960,16 @@ impl Dialog {
         let serial = r.serial;
         let pending = self.answered_serial == Some(serial);
         let write = r.tool == "write";
+        let edit = r.tool == "strict_edit";
         let enabled = self.phase == Phase::Busy && !pending;
-        let allow = r.allow && (!write || self.reviewed_serial == Some(serial)) && enabled;
+        let allow = r.allow && (!(write || edit) || self.reviewed_serial == Some(serial)) && enabled;
         let mut panel = card()
             .border_color(rgb(0xf59e0b))
             .child(
                 row()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if write {
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if edit {
+                        "精确文字编辑审批 · v3 实验"
+                    } else if write {
                         "文件写入审批"
                     } else {
                         "文件读取审批"
@@ -941,7 +985,23 @@ impl Dialog {
                     .whitespace_normal()
                     .child(format!("项目内相对路径：{}", r.path)),
             );
-        if write {
+        if edit {
+            if let Some(sha) = &r.edit_expected_sha {
+                panel = panel.child(hint(format!("修改前 SHA-256：{sha}")));
+            }
+            if let Some(p) = &r.edit_preview {
+                panel = panel.child(hint(format!("预测修改后 SHA-256：{}（{} → {} 字节）", p.after_sha256, p.before_bytes, p.after_bytes)));
+            } else {
+                panel = panel.child(hint("没有匹配的最新已审批读取凭据，或文本非唯一/格式不符；只可拒绝。"));
+            }
+            if let Some(body) = &r.content {
+                panel = panel.child(hint("完整不可变 JSON：old_text 与 new_text；Unicode、不可见字符和空格以 JSON 转义显示。滚动查看全部，不会截断后批准。"))
+                    .child(div().id(("strict-edit-full-json",serial)).max_h(px(190.)).overflow_y_scroll().overflow_x_scroll().p_2().border_1().border_color(rgb(LINE)).bg(rgb(0xf6f8fb)).font_family(if cfg!(windows){"Consolas"}else{"DejaVu Sans Mono"}).text_size(px(12.)).whitespace_normal().child(body.clone()))
+                    .when(r.allow, |d| d.child(button(cx,"strict-reviewed",if self.reviewed_serial==Some(serial){"✓ 已核对完整编辑（点击取消）"}else{"确认已核对完整 JSON 和 SHA-256"},false,enabled,move|s,_,cx|s.acknowledge(serial,cx))));
+            } else {
+                panel = panel.child(hint("不能完整显示审批内容；只可拒绝。"));
+            }
+        } else if write {
             panel = panel.child(hint(format!(
                 "完整拟写入内容：{} UTF-8 字节；不是与原文件的差异比较。",
                 r.bytes
@@ -992,7 +1052,7 @@ impl Render for Dialog {
                 .child(hint(format!("项目：{}",route.project.display())))
                 .child(hint(format!("目标：{}/{} · {}",route.selection.provider(),route.selection.model_id(),route.selection.base_url())))
                 .child(hint(format!("配置 ID：{} · 上下文 {} / 输出 {} Token",route.profile,context,output)))
-                .child(hint("仅项目内 read/write、逐次审批；无命令、MCP、Skills、附件、 OAuth 或普通 OMP 回退。不是操作系统沙箱。")))
+                .child(hint(if route.exact_edit { "独立 v3 测试：仅项目内 read/write/strict_edit，逐次审批；无命令、MCP、Skills、附件或回退。不是操作系统沙箱。" } else { "仅项目内 read/write、逐次审批；无命令、MCP、Skills、附件、 OAuth 或普通 OMP 回退。不是操作系统沙箱。" })))
             .when(self.synthetic,|d|d.child(hint("合成测试会话 · 不使用真实账号或外部模型")))
             .when(self.phase == Phase::Starting, |d| d.child(hint("后台正在逐次核验固定运行时文件、专用配置、加密凭据库和连接状态；较大运行时可能需要一段时间。此时不会发送模型请求，可取消连接。")))
             .when_some(self.session.clone(),|d,id|d.child(hint(format!("当前原生会话 ID：{id}（此窗口不提供重启历史恢复）"))));
@@ -1000,7 +1060,8 @@ impl Render for Dialog {
             return body.child(card().child(div().font_weight(FontWeight::SEMIBOLD).child("确认启动此配置的独立会话"))
                 .child(hint("启动将核验相同专用配置、项目、模型地址及已存在加密 vault。输入任务和批准的文件内容可能发送至上述模型地址；不要输入密码或 API Key。不会改用普通会话。"))
                 .child(hint("批准写入可能覆盖项目现有文件；此原型未提供快照回滚。请勿同时在其他会话或编辑器修改同一文件。"))
-                .child(button(cx,"strict-start","启动严格对话",true,true,|s,w,cx|s.start(w,cx))));
+                .when(route.exact_edit, |d|d.child(hint("仅测试候选 v3；必须逐次核验完整 old_text/new_text 与读取所得 SHA，不会启用正式运行时。")))
+                .child(button(cx,"strict-start",if route.exact_edit {"确认启动独立 v3 编辑试验"}else{"启动严格对话"},true,true,|s,w,cx|s.start(w,cx))));
         }
         let mut history = col().gap_3();
         if self.omitted > 0 {
@@ -1176,6 +1237,7 @@ mod tests {
             project: PathBuf::from("/fixture/project"),
             profile: "a".repeat(64),
             selection,
+            exact_edit: false,
         };
         if cfg!(unix) {
             assert!(route.valid());
@@ -1280,6 +1342,7 @@ mod native_fixture_tests {
             project: project.clone(),
             profile: id.clone(),
             selection: selection.clone(),
+            exact_edit: false,
         };
         let check = Arc::new(AtomicBool::new(false));
         let finished = check.clone();
@@ -1785,6 +1848,80 @@ pub(crate) async fn verify_hosted_session_window(
     println!(
         "actual hosted native strict linked read, denied write, exact acknowledged write verified"
     );
+    if handle.update(cx, |_, _, cx| dialog.read(cx).route.exact_edit)? {
+        const BEFORE: &str = "\u{feff}phase16 old\r\nsecond\r\n";
+        const AFTER: &str = "\u{feff}phase16 new\r\nsecond\r\n";
+        use sha2::{Digest, Sha256};
+        let before_sha = format!("{:x}", Sha256::digest(BEFORE.as_bytes()));
+        let after_sha = format!("{:x}", Sha256::digest(AFTER.as_bytes()));
+        ensure!(std::fs::read(project.join("edit.txt"))? == BEFORE.as_bytes());
+        // Read once per edit attempt. The verified receipt is consumed even
+        // by a deny, and never re-used after an explicit edit decision.
+        for (task, permit, approve) in [
+            ("ADAPTER_EDIT_DENY", true, false),
+            ("ADAPTER_EDIT_STALE", false, false),
+            ("ADAPTER_EDIT_APPROVE", true, true),
+        ] {
+            prompt(handle, &dialog, cx, "ADAPTER_EDIT_READ").await?;
+            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Busy && d.review.is_some()).await?;
+            handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+                let d=dialog.read(cx);
+                let r=d.review.as_ref().context("missing approved v3 read")?;
+                ensure!(r.tool=="read" && r.path=="edit.txt" && r.allow);
+                Ok(())
+            })??;
+            native_click("strict-approval-jump").await?;
+            native_click("strict-approve").await?;
+            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Ready && d.review.is_none()).await?;
+            prompt(handle, &dialog, cx, task).await?;
+            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Busy && d.review.is_some()).await?;
+            handle.update(cx, |_, _, cx| {
+                dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+                    let r=d.review.as_ref().context("missing exact edit review")?;
+                    ensure!(r.tool=="strict_edit" && r.path=="edit.txt" && r.allow==permit);
+                    let raw=r.content.as_ref().context("missing full immutable edit JSON")?;
+                    let body: Value=serde_json::from_str(raw)?;
+                    ensure!(body["old_text"]=="phase16 old" && body["new_text"]=="phase16 new");
+                    ensure!(body["expected_sha256"]==r.edit_expected_sha.as_deref().unwrap_or(""));
+                    if permit {
+                        let p=r.edit_preview.as_ref().context("missing exact before/after SHA")?;
+                        ensure!(p.before_sha256==before_sha && p.after_sha256==after_sha && p.before_bytes==BEFORE.len() && p.after_bytes==AFTER.len());
+                    } else {
+                        ensure!(r.edit_preview.is_none(), "stale SHA enabled preview");
+                    }
+                    let serial=r.serial;
+                    d.answer(serial, true, cx);
+                    ensure!(d.answered_serial.is_none(), "unreviewed edit approval accepted");
+                    Ok(())
+                })
+            })??;
+            native_click("strict-approval-jump").await?;
+            if approve {
+                strict::record_windows_gui_session_phase("capture_v3_edit_review", None);
+                Timer::after(Duration::from_secs(2)).await;
+                native_click("strict-reviewed").await?;
+                wait_for(handle, &dialog, cx, |d| d.review.is_some() && d.reviewed_serial==d.review.as_ref().map(|r|r.serial)).await?;
+                native_click("strict-approval-jump").await?;
+                native_click("strict-approve").await?;
+            } else {
+                native_click("strict-deny").await?;
+            }
+            wait_for(handle, &dialog, cx, |d| d.phase==Phase::Ready && d.review.is_none()).await?;
+            if approve {
+                ensure!(std::fs::read(project.join("edit.txt"))? == AFTER.as_bytes());
+                handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+                    let d=dialog.read(cx);
+                    ensure!(d.rows.iter().any(|r| r.title=="精确编辑 · 已核验运行时结果" && r.text.contains(&before_sha) && r.text.contains(&after_sha)), "verified exact-result SHA absent");
+                    Ok(())
+                })??;
+                strict::record_windows_gui_session_phase("capture_v3_edit_result", None);
+                Timer::after(Duration::from_secs(2)).await;
+            } else {
+                ensure!(std::fs::read(project.join("edit.txt"))? == BEFORE.as_bytes(), "denied/stale edit changed bytes");
+            }
+        }
+        println!("actual hosted v3 full escaped JSON, exact approved before/after SHA, deny/stale/no replay and native edit result verified");
+    }
     prompt(handle, &dialog, cx, "ADAPTER_LOSS").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.phase == Phase::Busy && d.review.is_some()

@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[path = "strict_wire.rs"]
 mod wire;
 #[allow(unused_imports)]
-pub(crate) use wire::{Approval, Event, StrictSession};
+pub(crate) use wire::{Approval, EditPreview, Event, StrictSession};
 
 const PROFILE_ENV: &str = "OMP_STUDIO_STRICT_PROFILE_ID";
 const ROOT_NAME: &str = "strict-managed-v1";
@@ -163,6 +163,20 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 });
+// Exact unsigned ephemeral Phase16 artifact, never a production/release pin.
+#[cfg(all(test, windows))]
+const V3_WINDOWS_FIXTURE_PIN: ReleasePin = ReleasePin {
+    release: "fixture-only-phase16-exact-edit",
+    source_commit: "02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
+    file_name: "omp-fixture-v3-windows-x64.exe",
+    asset_name: "omp-windows-x64.exe",
+    release_url: "",
+    size: 394760704,
+    sha256: [0xf0, 0xbe, 0x8d, 0x51, 0x5d, 0x55, 0x92, 0xe4, 0x2d, 0xaf, 0x08, 0xdc, 0xcb, 0x9a, 0xf0, 0x56, 0x31, 0xab, 0x81, 0x10, 0xea, 0xd3, 0x36, 0x0c, 0xa3, 0x87, 0x5e, 0xbd, 0x38, 0x64, 0xcc, 0x36],
+    published_provenance_reviewed: false,
+    vault_lifecycle_reviewed: false,
+    protocol: VaultProtocol::DedicatedV2,
+};
 // Exact Phase14 Windows x64 release plus integrated native GUI review:
 // source 5c2b8ed935bc564287666bbb5542d62778d5fc06, actual hosted
 // run 53239803159. This is a compile-time release decision, not a user,
@@ -2082,17 +2096,24 @@ pub(crate) struct WindowsGuiFixture {
     imported: std::sync::atomic::AtomicBool,
     denied: std::sync::atomic::AtomicBool,
     session_flow: bool,
+    edit_flow: bool,
     session_verified: std::sync::atomic::AtomicBool,
 }
 #[cfg(all(test, windows))]
 impl WindowsGuiFixture {
     pub(crate) fn new() -> Self {
-        Self::new_inner(false)
+        Self::new_inner(false, false)
     }
     pub(crate) fn new_for_session() -> Self {
-        Self::new_inner(true)
+        Self::new_inner(true, false)
     }
-    fn new_inner(session_flow: bool) -> Self {
+    pub(crate) fn new_for_edit_session() -> Self {
+        let fixture = Self::new_inner(true, true);
+        assert_eq!(install_with_pin(&fixture.studio, &fixture.selected, fixture.pin).unwrap(), RuntimeInstallOutcome::Installed);
+        assert_eq!(installed_with_pin(&fixture.studio, fixture.pin), RuntimeInstallState::Verified);
+        fixture
+    }
+    fn new_inner(session_flow: bool, edit_flow: bool) -> Self {
         assert!(
             disposable_hosted(),
             "disposable hosted Windows runner required"
@@ -2117,7 +2138,11 @@ impl WindowsGuiFixture {
             .canonicalize()
             .unwrap();
         assert!(selected.starts_with(&temp));
-        let pin = reviewed_pin().expect("exact reviewed experimental release");
+        let pin = if edit_flow {
+            V3_WINDOWS_FIXTURE_PIN
+        } else {
+            reviewed_pin().expect("exact reviewed experimental release")
+        };
         let release = RuntimeRelease(pin);
         assert_eq!(
             std::env::var("OMP_STRICT_FIXTURE_SHA").unwrap(),
@@ -2140,7 +2165,7 @@ impl WindowsGuiFixture {
             .unwrap();
         assert!(port != 0 && proxy_port != 0 && port != proxy_port);
         assert_eq!(
-            Manager::installed_state(&studio),
+            installed_with_pin(&studio, pin),
             RuntimeInstallState::Missing
         );
         // Synthetic stock sentinel proves the dedicated installation never
@@ -2166,6 +2191,7 @@ impl WindowsGuiFixture {
             imported: std::sync::atomic::AtomicBool::new(false),
             denied: std::sync::atomic::AtomicBool::new(false),
             session_flow,
+            edit_flow,
             session_verified: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -2216,7 +2242,12 @@ impl WindowsGuiFixture {
         );
         profile.install_bundled_fixture_proxy(self.port, self.proxy_port)?;
         println!("hosted strict session isolated fixture proxy verified");
-        let session = profile.start_new_session()?;
+        let session = if self.edit_flow {
+            profile.verify_status()?;
+            wire::launch_edit_fixture(profile)?
+        } else {
+            profile.start_new_session()?
+        };
         println!(
             "hosted strict session ready at {}ms",
             start.elapsed().as_millis()
@@ -2294,6 +2325,9 @@ impl WindowsGuiFixture {
     pub(crate) fn session_flow(&self) -> bool {
         self.session_flow
     }
+    pub(crate) fn edit_flow(&self) -> bool {
+        self.edit_flow
+    }
     pub(crate) fn uses_dedicated_vault(&self) -> bool {
         self.pin.protocol == VaultProtocol::DedicatedV2
     }
@@ -2324,7 +2358,8 @@ impl WindowsGuiFixture {
             && self
                 .session_verified
                 .load(std::sync::atomic::Ordering::Acquire)
-            && Manager::installed_state(&self.studio) == RuntimeInstallState::Verified
+            && installed_with_pin(&self.studio, self.pin) == RuntimeInstallState::Verified
+            && (!self.edit_flow || fs::read_to_string(self.project.join("edit.txt")).ok().as_deref() == Some("\u{feff}phase16 new\r\nsecond\r\n"))
             && fs::read(self.studio.join("omp.exe")).ok().as_deref()
                 == Some(b"synthetic ordinary runtime untouched")
             && !self.project.join("lost.txt").exists()

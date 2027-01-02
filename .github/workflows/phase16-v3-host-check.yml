@@ -1,0 +1,71 @@
+name: Phase16 isolated Rust host and GUI source gates (no release)
+on:
+  push:
+    branches: [phase16-v3-host-gui-edit]
+    paths: ["src/**", ".github/workflows/phase16-v3-host-check.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: phase16-host-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    if: github.ref == 'refs/heads/phase16-v3-host-gui-edit'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native GPUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake \
+            libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
+            libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            iproute2 util-linux
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Format and capture exact candidate formatting diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --all
+          git diff --no-ext-diff --binary -- src > v3-format.patch
+          cargo +stable fmt --check
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Clippy
+        run: cargo +stable clippy --all-targets --locked
+      - name: Run tests
+        run: cargo +stable test --locked
+      - name: Build release
+        run: cargo +stable build --release --locked
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase16-v3-format-${{ runner.os }}
+          path: |
+            v3-format.patch
+            src/rpc/strict_wire.rs
+            src/rpc/strict_edit_contract.rs
+            src/rpc/strict_runtime.rs
+            src/settings_strict_gui.rs
+            src/strict_session_ui.rs
+          if-no-files-found: error
+          retention-days: 7

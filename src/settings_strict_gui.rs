@@ -153,7 +153,7 @@ impl Backend {
         match self {
             Self::Production { studio, .. } if release_available() => Some(studio.clone()),
             #[cfg(all(test, windows))]
-            Self::WindowsFixture(fixture) if fixture.uses_dedicated_vault() => {
+            Self::WindowsFixture(fixture) if fixture.uses_dedicated_vault() && !fixture.edit_flow() => {
                 Some(fixture.studio().to_path_buf())
             }
             _ => None,
@@ -785,6 +785,7 @@ impl Dialog {
                     route.project.clone(),
                     id,
                     route.selection.clone(),
+                    fixture.edit_flow(),
                     move || {
                         factory.start_session(&factory_id, &reviewed.project, &reviewed.selection)
                     },
@@ -1318,6 +1319,26 @@ mod tests {
     #[cfg(all(unix, target_os = "linux"))]
     use crate::{Application, Duration, StudioAssets, Theme, ThemeMode, Timer};
     use std::path::Path;
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual unsigned Phase16 candidate and disposable hosted synthetic vault only"]
+    fn native_windows_v3_edit_fixture() {
+        use crate::{Application, StudioAssets, Theme, ThemeMode};
+        use gpui::prelude::*;
+        let fixture = std::sync::Arc::new(strict::WindowsGuiFixture::new_for_edit_session());
+        let verify = fixture.clone();
+        Application::new().with_assets(StudioAssets).run(move |cx| {
+            gpui_component::init(cx);
+            crate::composer_keys::bind(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            super::open_windows_fixture(fixture, cx).unwrap();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() { cx.quit(); }
+            }).detach();
+            cx.activate(true);
+        });
+        assert!(verify.import_and_session_verified(), "actual v3 edit fixture proof missing");
+    }
     #[test]
     fn release_gate_and_strict_profile_id() {
         assert!(!release_available());
