@@ -1,0 +1,108 @@
+{
+  "bunSourceSha": "9749a871ac9f4fec0bc51eea60116890314e5e37",
+  "bunVersion": "1.5.0",
+  "lockSha256": "abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf",
+  "patchMarkers": 26,
+  "patchSha256": "bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12",
+  "pinnedNoticeSha256": {
+    "bun/LICENSE.md": "16f24303cf09bbea532339982d76693e126fc8baa86238279419fa86926eb1ff",
+    "omp/LICENSE": "16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63",
+    "omp/packages/ai/LICENSE": "b7289c59e0125613f0e0d43877e760a1b9a5ace0fb3cc7cbf237b07655166bab",
+    "omp/packages/coding-agent/LICENSE": "16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63",
+    "omp/packages/coding-agent/THIRD-PARTY-NOTICES.txt": "4273f92b841e470a7c515666390ec7a773c06e9a0121f7957c4a90a26cd551a0",
+    "omp/packages/natives/LICENSE": "90179611795093ae17d4a6bc6e06da450a8e54bbeb147a065b4127e1e4b407a7",
+    "omp/packages/natives/THIRD-PARTY-NOTICES.txt": "1e74760fa93b350af411c17bb76d42309140de765a594a6b6f6cab0f8dd27f5d"
+  },
+  "policy": "Original previously tested bytes only; no rebuild, code signing, public release, production pin or install.",
+  "requiredSuccessfulJobs": {
+    "cross-build": 164962219258,
+    "linux-build": 164962219453,
+    "linux-positive": 164962780014,
+    "windows-native": 164962631612,
+    "windows-positive": 164963240777
+  },
+  "schema": 1,
+  "sourceCommit": "02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
+  "sourceRecipeAndNotices": {
+    "bytes": 216429,
+    "sha256": "9cd618781ab425dde98559590bee5d6e4b901942caba27b496387ce703e6e639"
+  },
+  "sourceRun": 53268130507,
+  "sourceTree": "8fe66a883fd138186e8450c5e094fe59c379a370",
+  "status": "verified_unsigned_candidate_not_published",
+  "targets": {
+    "linux": {
+      "archive": {
+        "bytes": 394301066,
+        "sha256": "961e465e8aef0a998fe944916b72f0adcb18abf9e415f296ec7d1f6170bcbe67"
+      },
+      "artifactId": 18453511700,
+      "artifactName": "experimental-phase16-strict-edit-omp-linux-x64-no-release",
+      "evidence": "linux-bundle-evidence.json",
+      "evidenceFingerprint": {
+        "bytes": 862,
+        "sha256": "ffe09ffeef2d814890207802c92593689d56e9ad16d2040fb1b360073ed75316"
+      },
+      "executable": "omp-linux-x64",
+      "executableFingerprint": {
+        "bytes": 394299920,
+        "sha256": "7d3cdedd5bab793678f7541c4e36e23fe2b4cc5f617c2985e9386151275a5aa3"
+      },
+      "verifiedBuildEvidence": {
+        "architecture": "ELF x86-64",
+        "bunVersion": "1.5.0",
+        "compilerTemplateSha256": "323303f7f3d43ff465f76d452a6a3a4a95c1493f76a4441b3f819f9a4e197f63",
+        "embeddedNativeFrameBytes": 59496824,
+        "embeddedNativeFrameSha256": "48c28e5b0203a2535f536d026fb87b1ee6fef9a7129b3c3a600093d753231b10",
+        "exeBytes": 394299920,
+        "exeSha256": "7d3cdedd5bab793678f7541c4e36e23fe2b4cc5f617c2985e9386151275a5aa3",
+        "lockSha256": "abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf",
+        "nativeSha256": "2469106605dde988deb7b93e44cc992ca6d15d6850bceae9d112850a10dcbc5b",
+        "patchMarkers": 26,
+        "patchSha256": "bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12",
+        "target": "linux-x64",
+        "upstreamSha": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+        "workflowCommit": "02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
+        "workflowRun": "53268130507"
+      }
+    },
+    "windows": {
+      "archive": {
+        "bytes": 394761907,
+        "sha256": "30ca6948452f0406e817b8db79e2ab0bb4c95e6f40aaaaf127858831b0709f68"
+      },
+      "artifactId": 18453721486,
+      "artifactName": "experimental-phase16-strict-edit-omp-windows-x64-no-release",
+      "evidence": "windows-bundle-evidence.json",
+      "evidenceFingerprint": {
+        "bytes": 903,
+        "sha256": "99eddbbf3b545f32f02ecdc66ffcb911440fe0e31d9fad08f6f320a5c9c0c806"
+      },
+      "executable": "omp-windows-x64.exe",
+      "executableFingerprint": {
+        "bytes": 394760704,
+        "sha256": "f0be8d515d5592e42daf08dccb9af05631ab8110ead3360ca3875ebd3864cc36"
+      },
+      "verifiedBuildEvidence": {
+        "architecture": "PE32+ x86-64",
+        "bunVersion": "1.5.0",
+        "compilerTemplateSha256": "19c7f6a954e07af88d7bd7dbdbef6fc8f77a361a2dbd0d11d96f45cb45d0734e",
+        "embeddedNativeFrameBytes": 58517784,
+        "embeddedNativeFrameSha256": "1f65e1ac28142304004f638e7a6b2681e1bea521427514653a1d82fe9fa1ed4f",
+        "exeBytes": 394760704,
+        "exeSha256": "f0be8d515d5592e42daf08dccb9af05631ab8110ead3360ca3875ebd3864cc36",
+        "lockSha256": "abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf",
+        "nativeSha256": "08514656ad0887a7f3726446534e8eedbe5fd3fe4db7b03a73a294176555636f",
+        "patchMarkers": 26,
+        "patchSha256": "bdc7c5e90d59da8866481b0fbe64fb0efeaf84e053cb93ff6bbc0f6fe6dc9e12",
+        "payload": ".bun",
+        "sections": 17,
+        "target": "win32-x64",
+        "upstreamSha": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+        "workflowCommit": "02dba12f3f2f0b68cd6117656a1aaf54a62c3f14",
+        "workflowRun": "53268130507"
+      }
+    }
+  },
+  "upstreamSha": "7b1cdd452dae9650787ed1a42058ea1ee646d643"
+}
