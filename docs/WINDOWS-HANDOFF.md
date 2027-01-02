@@ -20,3 +20,8 @@
 ## 验收
 
 测试采用临时隔离目录、合成无可执行内容的 MSI 样本和真实原子保存。验证精确文件定位入口拒绝替换路径、错误内容、取消、非 Studio 资产；验证保存结果包含准确的新草稿，错误目标不写入/不被覆盖。Windows CI 另外显式运行仅选中惰性样本的 Shell API 测试，不安装程序；API 成功不等同于用户设备上 Explorer 视觉验收。实际 CI 结果请以工作流记录为准。
+
+### 第七轮实际结果（2027-01-02）
+
+- Final source commit `b3fb036edc95f64fc26801cc8e1c04bfc74c0145`: Linux `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo test --locked --offline guarded_handoff` 均通过（2 项测试，0 失败）。本地使用既有原生 Linux 链接库；没有运行安装包。
+- [Windows 实际 CI #53220778550](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220778550) 成功。Windows 格式门禁、全部目标检查、2 项真实文件/原子数据保存测试均通过，包含选中文件期间确实拒绝写入及删除共享的断言。额外独立 Windows Shell 测试使用完全惰性的合成 MSI 文件，实际调用原生选中 API 并成功返回；文件内容未变。没有启动安装器、访问实际账号或用户设备。该 API 实测不代表完整 Windows GPUI 点击流程、Explorer 画面、UAC 安装选项或用户设备已经验收。真实 MSI 的安装升级仍由项目既有独立 Windows 安装验收负责。
