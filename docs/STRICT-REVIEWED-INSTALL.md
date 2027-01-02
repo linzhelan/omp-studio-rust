@@ -14,3 +14,9 @@
 本地独立 harness（真实 adapter、FrameDecoder 与 synthetic fixture，不编译整套 GUI）6 正常 tests、2 explicit synthetic process tests 全通过；Windows GNU all-targets typecheck、fmt check 通过。Windows actual installation/cross-tested runtime 新的 branch-only workflow 将从已发布 release 下载确切资产、核验 remote digest、promotion run + 本地字节和 manifest 后，以真实 Rust `install_verified` 入口验证安装/幂等再执行既有真实 Windows vault/SSE/file approvals/loss 路径。尚需实际新 CI 结果，不把 cross-typecheck 当成 Windows 安装 proof。
 
 以前 [adapter design](STRICT-MANAGED-ADAPTER.md) 与 [bundled proof](STRICT-BUNDLED-ADAPTER-E2E.md) 的尚无批准发布说明是对应旧阶段的历史记录；本阶段仍未开放密钥/运行门禁。
+
+## 实际已发布 Windows PE 安装 + 宿主端到端验收通过
+
+[托管 run 53231601540 / Windows job 164845747668](https://github.com/linzhelan/omp-studio-rust/actions/runs/53231601540/job/164845747668) 已实际绿色，tested source `67a7ad3e3d953749b1adc3c060c88b484c736f8f`。GitHub release metadata/fingerprint 与 green promotion 核验通过后精确下载 **已发布** Windows PE （不是新构建），完整 Studio Rust test target 编译。5 常规 tests 通过，1 ignored dedicated hosted test 单独实际运行通过（184.65 秒）。`Manager::install_verified` 真实调用、已安装状态与再次安装幂等核验，未覆盖普通 runtime。日志确认 actual strict adapter bootstrap/status、encrypted import、ready/profile/session/tools、SSE、read/write 单次 explicit approval/deny、vault loss pending write 和后续 inference 拒绝。Runner disposable synthetic vault，未访问真实用户 key/模型，未持久化 synthetic key，zero blocked external proxy。Artifact 18439150469 (ZIP SHA-256 `4983c406024e97a9bb886d620dbe891d290fbde86415ec8da6ea4afb2ae53d6e`, 临时 CI 日志)。
+
+本次验证完成已审阅发布字节与实际 Windows 安装/宿主链路。**GUI_ENABLE 仍 false**，不能把 test-only hosted slot 初始化当成 fresh-user production vault bootstrap；Phase11 生产路径仍需要已存在且已验证 OS vault，不能创建/覆盖普通槽。未来 Phase12 独立专用槽 bootstrap 需新 runtime proof。
