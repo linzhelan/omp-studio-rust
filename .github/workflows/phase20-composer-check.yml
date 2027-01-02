@@ -1,4 +1,4 @@
-name: Composer targeted Windows/Linux check (no release)
+name: Compact composer design Windows/Linux cargo gates (no release)
 on:
   push:
     branches: [phase20-composer-check]
@@ -31,6 +31,48 @@ jobs:
         run: cargo +stable fmt --check
       - name: Check all targets
         run: cargo +stable check --all-targets --locked
+      - name: Clippy
+        run: cargo +stable clippy --all-targets --locked
+      - name: Run unit and integration tests
+        run: cargo +stable test --locked
+      - name: Actual isolated Windows native Compact composer design handlers
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ("composer-design-native-"+[Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_COMPOSER_DESIGN_TEST_ROOT=$root
+          $env:OMP_STUDIO_HOME=Join-Path $root 'studio'
+          $env:PI_CODING_AGENT_DIR=Join-Path $root 'agent'
+          $env:OMP_CODING_AGENT_DIR=$env:PI_CODING_AGENT_DIR
+          $capture=Join-Path $env:RUNNER_TEMP 'composer-design-screenshots'
+          New-Item -ItemType Directory -Path $capture | Out-Null
+          $env:OMP_STUDIO_COMPOSER_CAPTURE_DIR=$capture
+          cargo +stable test --locked composer_design_native_tests::actual_native_compact_composer_design -- --ignored --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual isolated Windows IME / independent draft / references regression
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP ("composer-ime-"+[Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_IME_TEST_ROOT=$root
+          $env:OMP_STUDIO_HOME=Join-Path $root 'studio'
+          $env:PI_CODING_AGENT_DIR=Join-Path $root 'agent'
+          $env:OMP_CODING_AGENT_DIR=$env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Real native composer screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: composer-native-windows-screenshots
+          path: ${{ runner.temp }}/composer-design-screenshots
+          if-no-files-found: warn
+      - name: Build release
+        run: cargo +stable build --release --locked
   linux:
     if: github.ref == 'refs/heads/phase20-composer-check'
     runs-on: ubuntu-24.04
@@ -47,7 +89,7 @@ jobs:
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev \
             libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-            iproute2 util-linux xvfb xauth mesa-vulkan-drivers
+            iproute2 util-linux xvfb xauth mesa-vulkan-drivers xdotool
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: actions/cache/restore@v4
         with:
@@ -62,3 +104,45 @@ jobs:
         run: cargo +stable fmt --check
       - name: Check all targets
         run: cargo +stable check --all-targets --locked
+      - name: Clippy
+        run: cargo +stable clippy --all-targets --locked
+      - name: Run unit and integration tests
+        run: cargo +stable test --locked
+      - name: Actual isolated Linux native Compact composer design handlers
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/composer-design-native-XXXXXXXX")"
+          export OMP_STUDIO_COMPOSER_DESIGN_TEST_ROOT="$root"
+          export OMP_STUDIO_HOME="$root/studio"
+          export PI_CODING_AGENT_DIR="$root/agent"
+          export OMP_CODING_AGENT_DIR="$root/agent"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          fi
+          test -f "$VK_ICD_FILENAMES"
+          xvfb-run -a -s '-screen 0 1440x1000x24' cargo +stable test --locked composer_design_native_tests::actual_native_compact_composer_design -- --ignored --exact --nocapture --test-threads=1
+      - name: Actual isolated Linux IME / independent draft / references regression
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/composer-ime-XXXXXXXX")"
+          export OMP_STUDIO_IME_TEST_ROOT="$root"
+          export OMP_STUDIO_HOME="$root/studio"
+          export PI_CODING_AGENT_DIR="$root/agent"
+          export OMP_CODING_AGENT_DIR="$root/agent"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          fi
+          test -f "$VK_ICD_FILENAMES"
+          xvfb-run -a -s '-screen 0 1440x1000x24' cargo +stable test --locked native_studio_submit_marked_input_probe -- --ignored --nocapture
+      - name: Build release
+        run: cargo +stable build --release --locked

@@ -63,7 +63,7 @@ fn open_window(i: usize, studio: Entity<Studio>, cx: &mut App) -> Result<()> {
         });
     }
     let owner = studio.clone();
-    let bounds = Bounds::centered(None, size(px(640.), px(740.)), cx);
+    let bounds = Bounds::centered(None, size(px(640.), px(680.)), cx);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -153,6 +153,19 @@ pub(crate) fn probe_input(root: AnyView, cx: &App) -> Result<Field> {
         .downcast::<Popout>()
         .map_err(|_| anyhow::anyhow!("popout view mismatch"))?;
     Ok(panel.read(cx).input.clone())
+}
+#[cfg(test)]
+pub(crate) fn probe_menu(root: AnyView, cx: &App) -> Result<Option<composer_chrome::Menu>> {
+    let root = root
+        .downcast::<Root>()
+        .map_err(|_| anyhow::anyhow!("popout root mismatch"))?;
+    let panel = root
+        .read(cx)
+        .view()
+        .clone()
+        .downcast::<Popout>()
+        .map_err(|_| anyhow::anyhow!("popout view mismatch"))?;
+    Ok(panel.read(cx).menu)
 }
 impl Popout {
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
@@ -662,12 +675,12 @@ impl Popout {
         use composer_chrome as chrome;
         chrome::menu_card().child(title("添加与更多").text_size(px(13.)))
             .child(row().flex_wrap()
-                .child(Self::chrome_action(cx,chrome::option("pop-composer-reference","追加 @ 引用",false,cx),
-                    |p,w,cx|p.append_composer_trigger("@",w,cx)))
+                .child(chrome::measured("pop-reference", Self::chrome_action(cx,chrome::option("pop-composer-reference","追加 @ 引用",false,cx),
+                    |p,w,cx|p.append_composer_trigger("@",w,cx))))
                 .child(Self::chrome_action(cx,chrome::option("pop-composer-slash","/ 指令",false,cx),
                     |p,w,cx|p.append_composer_trigger("/",w,cx)))
-                .child(Self::chrome_action(cx,chrome::option("pop-composer-attachments","主窗口添加附件",false,cx),
-                    |p,_,cx|p.open_main_attachment_menu(cx))))
+                .child(chrome::measured("pop-handoff", Self::chrome_action(cx,chrome::option("pop-composer-attachments","主窗口添加附件",false,cx),
+                    |p,_,cx|p.open_main_attachment_menu(cx)))))
             .child(hint("独立窗口草稿与主窗口分别保存；附件在主窗口处理。Enter 发送 · Shift+Enter 换行 · Tab 补全。"))
     }
     fn permission_menu(&self, readonly: bool, follow: bool, cx: &Context<Self>) -> Div {
@@ -676,8 +689,8 @@ impl Popout {
         chrome::menu_card().child(title("会话权限").text_size(px(13.)))
             .child(hint(chrome::permission_tip(readonly,follow)))
             .child(row().flex_wrap()
-                .child(Self::chrome_action(cx,chrome::option("pop-permission-mode",if readonly{"启用项目工具"}else{"切换仅对话"},false,cx),
-                    move|p,_,cx|p.studio.update(cx,|s,cx|{let r=s.toggle_composer_readonly(i);cx.notify();r})))
+                .child(chrome::measured("pop-permission-mode", Self::chrome_action(cx,chrome::option("pop-permission-mode",if readonly{"启用项目工具"}else{"切换仅对话"},false,cx),
+                    move|p,_,cx|p.studio.update(cx,|s,cx|{let r=s.toggle_composer_readonly(i);cx.notify();r}))))
                 .when(!readonly,|d|d.child(Self::chrome_action(cx,chrome::option("pop-approval-mode",
                     if follow{"切换每次询问"}else{"切换遵循 OMP 审批"},false,cx),
                     move|p,_,cx|p.studio.update(cx,|s,cx|{let r=s.toggle_composer_approval(i);cx.notify();r})))))
@@ -781,16 +794,19 @@ impl Popout {
             let active = thinking == level;
             let label = chrome::thinking_name(&level);
             let target = level.clone();
-            levels = levels.child(Self::chrome_action(
-                cx,
-                chrome::option(format!("pop-thinking-{level}"), label, active, cx),
-                move |p, _, cx| {
-                    p.studio.update(cx, |s, cx| {
-                        let r = s.choose_composer_thinking(i, &target);
-                        cx.notify();
-                        r
-                    })
-                },
+            levels = levels.child(chrome::measured(
+                format!("pop-thinking-{level}"),
+                Self::chrome_action(
+                    cx,
+                    chrome::option(format!("pop-thinking-{level}"), label, active, cx),
+                    move |p, _, cx| {
+                        p.studio.update(cx, |s, cx| {
+                            let r = s.choose_composer_thinking(i, &target);
+                            cx.notify();
+                            r
+                        })
+                    },
+                ),
             ));
         }
         d.child(levels)
@@ -1201,47 +1217,56 @@ impl Render for Popout {
         });
         use composer_chrome as chrome;
         let toolbar = chrome::toolbar()
-            .child(Self::chrome_action(
-                cx,
-                chrome::plus(
-                    "pop-composer-plus",
-                    "添加与更多",
-                    self.menu == Some(chrome::Menu::More),
+            .child(chrome::measured(
+                "pop-plus",
+                Self::chrome_action(
                     cx,
+                    chrome::plus(
+                        "pop-composer-plus",
+                        "添加与更多",
+                        self.menu == Some(chrome::Menu::More),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::More);
+                        Ok(())
+                    },
                 ),
-                |p, _, _| {
-                    p.toggle_menu(chrome::Menu::More);
-                    Ok(())
-                },
             ))
-            .child(Self::chrome_action(
-                cx,
-                chrome::chip(
-                    "pop-composer-permission",
-                    chrome::permission_label(readonly, follow_runtime_approval),
-                    chrome::permission_tip(readonly, follow_runtime_approval),
-                    self.menu == Some(chrome::Menu::Permission),
+            .child(chrome::measured(
+                "pop-permission",
+                Self::chrome_action(
                     cx,
+                    chrome::chip(
+                        "pop-composer-permission",
+                        chrome::permission_label(readonly, follow_runtime_approval),
+                        chrome::permission_tip(readonly, follow_runtime_approval),
+                        self.menu == Some(chrome::Menu::Permission),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::Permission);
+                        Ok(())
+                    },
                 ),
-                |p, _, _| {
-                    p.toggle_menu(chrome::Menu::Permission);
-                    Ok(())
-                },
             ))
             .child(spacer())
-            .child(Self::chrome_action(
-                cx,
-                chrome::chip(
-                    "pop-composer-model",
-                    chrome::model_label(&model, &thinking),
-                    chrome::model_tip(&model, &thinking),
-                    self.menu == Some(chrome::Menu::Model),
+            .child(chrome::measured(
+                "pop-model",
+                Self::chrome_action(
                     cx,
+                    chrome::chip(
+                        "pop-composer-model",
+                        chrome::model_label(&model, &thinking),
+                        chrome::model_tip(&model, &thinking),
+                        self.menu == Some(chrome::Menu::Model),
+                        cx,
+                    ),
+                    |p, _, _| {
+                        p.toggle_menu(chrome::Menu::Model);
+                        Ok(())
+                    },
                 ),
-                |p, _, _| {
-                    p.toggle_menu(chrome::Menu::Model);
-                    Ok(())
-                },
             ))
             .when(busy, |d| {
                 d.child(Self::chrome_action(
@@ -1278,7 +1303,8 @@ impl Render for Popout {
                     },
                 ))
             })
-            .child(
+            .child(chrome::measured(
+                "pop-send",
                 chrome::send(
                     "pop-composer-send",
                     if busy && steering {
@@ -1294,7 +1320,7 @@ impl Render for Popout {
                     cx,
                 )
                 .on_click(cx.listener(|p, _, w, cx| p.send(w, cx))),
-            );
+            ));
         let completion = self.completion_panel(w, cx);
         col()
             .size_full()

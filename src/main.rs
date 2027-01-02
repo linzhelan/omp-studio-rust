@@ -3,6 +3,8 @@
 mod background_notices;
 mod chat;
 mod composer_chrome;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod composer_design_native_tests;
 mod composer_keys;
 #[cfg(test)]
 mod composer_native_tests;

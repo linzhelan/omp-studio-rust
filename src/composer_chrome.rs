@@ -26,6 +26,15 @@ pub(crate) fn action(
         cx.notify();
     }))
 }
+pub(crate) fn measured(id: impl Into<String>, button: Button) -> Div {
+    let id = id.into();
+    let frame = div().flex_shrink_0();
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    let frame = crate::composer_design_native_tests::measure(id, frame);
+    #[cfg(not(all(test, any(windows, target_os = "linux"))))]
+    let _ = id;
+    frame.child(button)
+}
 pub(crate) fn shell() -> Div {
     col()
         .w_full()
@@ -34,7 +43,7 @@ pub(crate) fn shell() -> Div {
         .bg(white())
         .border_1()
         .border_color(rgb(LINE))
-        .rounded(px(10.))
+        .rounded(px(8.))
         .p_3()
         .gap_2()
 }

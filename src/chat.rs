@@ -1835,10 +1835,13 @@ impl Studio {
             let active = selected == level;
             let label = chrome::thinking_name(&level);
             let target = level.clone();
-            levels = levels.child(chrome::action(
-                cx,
-                chrome::option(format!("thinking-{level}"), label, active, cx),
-                move |s, _, _| s.choose_composer_thinking(i, &target),
+            levels = levels.child(chrome::measured(
+                format!("main-thinking-{level}"),
+                chrome::action(
+                    cx,
+                    chrome::option(format!("thinking-{level}"), label, active, cx),
+                    move |s, _, _| s.choose_composer_thinking(i, &target),
+                ),
             ));
         }
         d.child(levels)
@@ -1855,34 +1858,40 @@ impl Studio {
             .child(
                 row()
                     .flex_wrap()
-                    .child(chrome::action(
-                        cx,
-                        chrome::option(
-                            "composer-permission-mode",
-                            if session.readonly {
-                                "启用项目工具"
-                            } else {
-                                "切换仅对话"
-                            },
-                            false,
-                            cx,
-                        ),
-                        move |s, _, _| s.toggle_composer_readonly(i),
-                    ))
-                    .when(!session.readonly, |d| {
-                        d.child(chrome::action(
+                    .child(chrome::measured(
+                        "main-permission-mode",
+                        chrome::action(
                             cx,
                             chrome::option(
-                                "composer-approval-mode",
-                                if session.follow_runtime_approval {
-                                    "切换每次询问"
+                                "composer-permission-mode",
+                                if session.readonly {
+                                    "启用项目工具"
                                 } else {
-                                    "切换遵循 OMP 审批"
+                                    "切换仅对话"
                                 },
                                 false,
                                 cx,
                             ),
-                            move |s, _, _| s.toggle_composer_approval(i),
+                            move |s, _, _| s.toggle_composer_readonly(i),
+                        ),
+                    ))
+                    .when(!session.readonly, |d| {
+                        d.child(chrome::measured(
+                            "main-approval-mode",
+                            chrome::action(
+                                cx,
+                                chrome::option(
+                                    "composer-approval-mode",
+                                    if session.follow_runtime_approval {
+                                        "切换每次询问"
+                                    } else {
+                                        "切换遵循 OMP 审批"
+                                    },
+                                    false,
+                                    cx,
+                                ),
+                                move |s, _, _| s.toggle_composer_approval(i),
+                            ),
                         ))
                     }),
             );
@@ -3179,47 +3188,56 @@ impl Studio {
             )));
         }
         let toolbar = chrome::toolbar()
-            .child(chrome::action(
-                cx,
-                chrome::plus(
-                    "composer-plus",
-                    "添加与更多",
-                    self.composer_menu == Some(chrome::Menu::More),
+            .child(chrome::measured(
+                "main-plus",
+                chrome::action(
                     cx,
+                    chrome::plus(
+                        "composer-plus",
+                        "添加与更多",
+                        self.composer_menu == Some(chrome::Menu::More),
+                        cx,
+                    ),
+                    |s, _, _| {
+                        s.toggle_composer_menu(chrome::Menu::More);
+                        Ok(())
+                    },
                 ),
-                |s, _, _| {
-                    s.toggle_composer_menu(chrome::Menu::More);
-                    Ok(())
-                },
             ))
-            .child(chrome::action(
-                cx,
-                chrome::chip(
-                    "composer-permission",
-                    chrome::permission_label(session.readonly, session.follow_runtime_approval),
-                    chrome::permission_tip(session.readonly, session.follow_runtime_approval),
-                    self.composer_menu == Some(chrome::Menu::Permission),
+            .child(chrome::measured(
+                "main-permission",
+                chrome::action(
                     cx,
+                    chrome::chip(
+                        "composer-permission",
+                        chrome::permission_label(session.readonly, session.follow_runtime_approval),
+                        chrome::permission_tip(session.readonly, session.follow_runtime_approval),
+                        self.composer_menu == Some(chrome::Menu::Permission),
+                        cx,
+                    ),
+                    |s, _, _| {
+                        s.toggle_composer_menu(chrome::Menu::Permission);
+                        Ok(())
+                    },
                 ),
-                |s, _, _| {
-                    s.toggle_composer_menu(chrome::Menu::Permission);
-                    Ok(())
-                },
             ))
             .child(spacer())
-            .child(chrome::action(
-                cx,
-                chrome::chip(
-                    "composer-model",
-                    chrome::model_label(model, thinking),
-                    chrome::model_tip(model, thinking),
-                    self.show_picker,
+            .child(chrome::measured(
+                "main-model",
+                chrome::action(
                     cx,
+                    chrome::chip(
+                        "composer-model",
+                        chrome::model_label(model, thinking),
+                        chrome::model_tip(model, thinking),
+                        self.show_picker,
+                        cx,
+                    ),
+                    |s, _, _| {
+                        s.toggle_composer_menu(chrome::Menu::Model);
+                        Ok(())
+                    },
                 ),
-                |s, _, _| {
-                    s.toggle_composer_menu(chrome::Menu::Model);
-                    Ok(())
-                },
             ))
             .when(busy, |d| {
                 d.child(chrome::action(
@@ -3251,23 +3269,26 @@ impl Studio {
                     },
                 ))
             })
-            .child(chrome::action(
-                cx,
-                chrome::send(
-                    "composer-send",
-                    if delayed {
-                        "定时发送"
-                    } else if busy && steering {
-                        "转向发送"
-                    } else if busy {
-                        "排队发送"
-                    } else {
-                        "发送 · Enter"
-                    },
-                    can_send,
+            .child(chrome::measured(
+                "main-send",
+                chrome::action(
                     cx,
+                    chrome::send(
+                        "composer-send",
+                        if delayed {
+                            "定时发送"
+                        } else if busy && steering {
+                            "转向发送"
+                        } else if busy {
+                            "排队发送"
+                        } else {
+                            "发送 · Enter"
+                        },
+                        can_send,
+                        cx,
+                    ),
+                    |s, w, cx| s.submit(w, cx),
                 ),
-                |s, w, cx| s.submit(w, cx),
             ));
         body.child(composer.child(toolbar))
     }
