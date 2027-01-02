@@ -14,7 +14,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-${{ github.ref }}
+  # A previously stalled unbounded Windows smoke job cannot hold the bounded
+  # verifier behind the same concurrency group. Keep cancellation for new runs.
+  group: windows-bounded-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   desktop:
@@ -109,6 +111,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          $current = gh api "repos/$env:GH_REPO/git/ref/heads/main" --jq ".object.sha"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to verify current main ref before publishing" }
+          if ($current.Trim() -ne "${{ github.sha }}") {
+            Write-Host "This build is superseded by a newer main commit; no preview published."
+            exit 0
+          }
           $tag = "windows-preview-${{ github.sha }}".Substring(0,24)
           $files = @(Get-ChildItem release -File | ForEach-Object FullName)
           if ($files.Count -lt 3) { throw "Missing release packages" }
