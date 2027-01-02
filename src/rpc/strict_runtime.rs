@@ -545,6 +545,12 @@ impl Selection {
     fn wire(&self) -> String {
         format!("{}/{}", self.provider, self.model)
     }
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub(crate) fn model_id(&self) -> &str {
+        &self.model
+    }
     pub(crate) fn base_url(&self) -> &str {
         &self.endpoint
     }

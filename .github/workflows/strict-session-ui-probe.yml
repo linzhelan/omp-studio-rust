@@ -1,0 +1,34 @@
+name: Native restricted strict-session UI prototype
+on:
+  push:
+    branches: [phase12-strict-session-ui]
+    paths:
+      - "src/strict_session_ui.rs"
+      - "src/rpc/strict_runtime.rs"
+      - "src/main.rs"
+      - ".github/workflows/strict-session-ui-probe.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-session-ui-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - run: cargo +stable check --all-targets --locked
+      - run: cargo +stable test --locked strict_session_ui_gate_and_display_boundary -- --nocapture
