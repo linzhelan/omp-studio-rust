@@ -3,7 +3,9 @@
 //! ordinary Runtime fallback, or implicit installation. The separate settings
 //! confirmation may consume the verified artifact; Drop cleans only owned paths.
 #![allow(dead_code)] // settings integration follows reviewed Runtime promotion.
-use crate::rpc::strict_runtime::{self as strict, Manager, RuntimeInstallOutcome, RuntimeMode, RuntimeRelease};
+use crate::rpc::strict_runtime::{
+    self as strict, Manager, RuntimeInstallOutcome, RuntimeMode, RuntimeRelease,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{

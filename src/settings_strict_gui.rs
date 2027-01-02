@@ -69,13 +69,25 @@ pub(super) fn status_card(cx: &C) -> Div {
 pub(super) fn open_production(studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
     open_production_for(RuntimeMode::ReadWrite, studio, project, cx)
 }
-pub(super) fn open_production_for(mode: RuntimeMode, studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
+pub(super) fn open_production_for(
+    mode: RuntimeMode,
+    studio: PathBuf,
+    project: PathBuf,
+    cx: &mut App,
+) -> StrictResult<()> {
     // Even if an adapter pin is later added, the GUI requires its own deliberate
     // release approval. Environment or UI preferences cannot enable this path.
     if !release_available_for(mode) {
         return Err(Failure::Disabled);
     }
-    open_window(Backend::Production { studio, project, mode }, cx)
+    open_window(
+        Backend::Production {
+            studio,
+            project,
+            mode,
+        },
+        cx,
+    )
 }
 
 #[derive(Clone)]
@@ -787,7 +799,8 @@ impl Dialog {
         self.stage = Stage::Cancelled(Some(route.clone()));
         match &self.backend {
             Backend::Production { studio, mode, .. } => {
-                if !release_available_for(*mode) || !crate::strict_session_ui::available_for(*mode) {
+                if !release_available_for(*mode) || !crate::strict_session_ui::available_for(*mode)
+                {
                     self.stage = Stage::Failed(Some(route), Failure::Disabled);
                     cx.notify();
                     return;
@@ -1101,7 +1114,9 @@ impl Render for Dialog {
             .p_5()
             .gap_3()
             .child(title("独立严格配置 · 实验原型"))
-            .when(self.backend.mode()==RuntimeMode::ExactEditV3, |d|d.child(pill("v3 精确编辑 · 独立配置范围，不迁移 v2")) );
+            .when(self.backend.mode() == RuntimeMode::ExactEditV3, |d| {
+                d.child(pill("v3 精确编辑 · 独立配置范围，不迁移 v2"))
+            });
         if !self.handoff {
             self.backend.report_stage(&self.stage, self.preset_error);
         }

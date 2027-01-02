@@ -2,8 +2,9 @@
 //! No executable access, subprocess, vault/status, profile lock, DB bytes,
 //! project traversal, migration, or permission repair. UI calls on click only.
 use super::{
-    Failure, Manifest, ReleasePin, Result, RouteFiles, Selection, VaultProtocol, canonical_dir,
-    child_path, install_pin_for, overlaps, plain, private_existing_for, sensitive_if_exists, valid_id, RuntimeMode,
+    Failure, Manifest, ReleasePin, Result, RouteFiles, RuntimeMode, Selection, VaultProtocol,
+    canonical_dir, child_path, install_pin_for, overlaps, plain, private_existing_for,
+    sensitive_if_exists, valid_id,
 };
 use sha2::{Digest, Sha256};
 use std::{

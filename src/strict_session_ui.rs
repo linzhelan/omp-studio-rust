@@ -4,7 +4,8 @@
 #![allow(dead_code)] // optional preview remains separate from ordinary sessions.
 use crate::composer_keys::{self, ComposerNewline, SendPrompt};
 use crate::rpc::strict_runtime::{
-    self as strict, Approval, EditPreview, Event, Failure, Manager, RuntimeMode, Selection, StrictSession,
+    self as strict, Approval, EditPreview, Event, Failure, Manager, RuntimeMode, Selection,
+    StrictSession,
 };
 use anyhow::anyhow;
 use gpui::{prelude::*, *};
@@ -67,7 +68,11 @@ struct Route {
 }
 impl Route {
     fn mode(&self) -> RuntimeMode {
-        if self.exact_edit { RuntimeMode::ExactEditV3 } else { RuntimeMode::ReadWrite }
+        if self.exact_edit {
+            RuntimeMode::ExactEditV3
+        } else {
+            RuntimeMode::ReadWrite
+        }
     }
     fn valid(&self) -> bool {
         self.studio.is_absolute()
@@ -86,9 +91,23 @@ pub(crate) fn open(
     selection: Selection,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    open_for_mode(RuntimeMode::ReadWrite, studio, project, profile, selection, cx)
+    open_for_mode(
+        RuntimeMode::ReadWrite,
+        studio,
+        project,
+        profile,
+        selection,
+        cx,
+    )
 }
-pub(crate) fn open_for_mode(mode: RuntimeMode, studio: PathBuf, project: PathBuf, profile: String, selection: Selection, cx: &mut App) -> anyhow::Result<()> {
+pub(crate) fn open_for_mode(
+    mode: RuntimeMode,
+    studio: PathBuf,
+    project: PathBuf,
+    profile: String,
+    selection: Selection,
+    cx: &mut App,
+) -> anyhow::Result<()> {
     // Check before creating a window, reading a config, or starting a worker.
     if !available_for(mode) {
         return Err(anyhow!(Failure::Disabled.label()));

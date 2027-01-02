@@ -434,7 +434,9 @@ pub(super) fn launch(profile: Profile) -> Result<StrictSession> {
 }
 pub(super) fn launch_edit_production(profile: Profile) -> Result<StrictSession> {
     let pin = super::approved_release_for(RuntimeMode::ExactEditV3)?;
-    if profile.manager.runtime.pin.mode != RuntimeMode::ExactEditV3 || profile.manager.runtime.pin.sha256 != pin.sha256 {
+    if profile.manager.runtime.pin.mode != RuntimeMode::ExactEditV3
+        || profile.manager.runtime.pin.sha256 != pin.sha256
+    {
         return Err(Failure::Identity);
     }
     launch_mode(profile, SessionMode::ExactEditV3)

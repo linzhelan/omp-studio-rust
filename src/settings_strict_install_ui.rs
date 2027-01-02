@@ -3,7 +3,8 @@
 //! changes ordinary Studio runtime settings.
 use super::*;
 use crate::rpc::strict_runtime::{
-    self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeMode, RuntimeRelease,
+    self as strict, Failure, Manager, RuntimeInstallOutcome, RuntimeInstallState, RuntimeMode,
+    RuntimeRelease,
 };
 use crate::strict_download::{self, VerifiedDownload};
 use std::sync::{
@@ -72,7 +73,12 @@ pub(super) fn open_install(
 ) -> std::result::Result<(), Failure> {
     open_install_for(RuntimeMode::ReadWrite, studio, project, cx)
 }
-pub(super) fn open_install_for(mode: RuntimeMode, studio: PathBuf, project: PathBuf, cx: &mut App) -> std::result::Result<(), Failure> {
+pub(super) fn open_install_for(
+    mode: RuntimeMode,
+    studio: PathBuf,
+    project: PathBuf,
+    cx: &mut App,
+) -> std::result::Result<(), Failure> {
     let release = strict::reviewed_runtime_release_for(mode).ok_or(Failure::Disabled)?;
     let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
     cx.open_window(
@@ -201,7 +207,9 @@ impl InstallDialog {
         let task = cx.background_executor().spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(all(test, windows))]
-                if let Some(fixture) = fixture { return fixture.installed_state(); }
+                if let Some(fixture) = fixture {
+                    return fixture.installed_state();
+                }
                 Manager::installed_state_for(&studio, mode)
             }))
             .unwrap_or(RuntimeInstallState::Rejected)
@@ -275,7 +283,9 @@ impl InstallDialog {
                 #[cfg(all(test, windows))]
                 if let Some(fixture) = fixture {
                     let outcome = fixture.install_selected(&source)?;
-                    if fixture.installed_state() != RuntimeInstallState::Verified { return Err(Failure::Identity); }
+                    if fixture.installed_state() != RuntimeInstallState::Verified {
+                        return Err(Failure::Identity);
+                    }
                     return Ok(outcome);
                 }
                 let outcome = Manager::install_verified_for(&studio, &source, mode)?;
@@ -457,7 +467,12 @@ impl InstallDialog {
         if !strict_gui::release_available_for(self.release.mode()) {
             return;
         }
-        match strict_gui::open_production_for(self.release.mode(), self.studio.clone(), self.project.clone(), cx) {
+        match strict_gui::open_production_for(
+            self.release.mode(),
+            self.studio.clone(),
+            self.project.clone(),
+            cx,
+        ) {
             Ok(()) => w.remove_window(),
             Err(e) => {
                 self.stage = Stage::Error(e);

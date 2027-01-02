@@ -240,12 +240,12 @@ fn reviewed_pin_for(mode: RuntimeMode) -> Result<ReleasePin> {
         RuntimeMode::ExactEditV3 => REVIEWED_WINDOWS_X64_V3,
     };
     pin.filter(|r| {
-            r.published_provenance_reviewed
-                && r.vault_lifecycle_reviewed
-                && r.protocol == VaultProtocol::DedicatedV2
-                && r.mode == mode
-        })
-        .ok_or(Failure::Disabled)
+        r.published_provenance_reviewed
+            && r.vault_lifecycle_reviewed
+            && r.protocol == VaultProtocol::DedicatedV2
+            && r.mode == mode
+    })
+    .ok_or(Failure::Disabled)
 }
 fn install_pin_for(mode: RuntimeMode) -> Result<ReleasePin> {
     if mode == RuntimeMode::ExactEditV3 && !V3_INSTALL_ENABLE {
@@ -282,11 +282,7 @@ impl RuntimeRelease {
         self.0.file_name
     }
     pub(crate) fn managed_destination_label(self) -> String {
-        format!(
-            "{}/runtime/{}",
-            self.0.scope_root(),
-            self.0.file_name
-        )
+        format!("{}/runtime/{}", self.0.scope_root(), self.0.file_name)
     }
     pub(crate) fn size(self) -> u64 {
         self.0.size
@@ -1280,7 +1276,10 @@ impl Manager {
     pub(crate) fn installed_state(studio_home: &Path) -> RuntimeInstallState {
         Self::installed_state_for(studio_home, RuntimeMode::ReadWrite)
     }
-    pub(crate) fn installed_state_for(studio_home: &Path, mode: RuntimeMode) -> RuntimeInstallState {
+    pub(crate) fn installed_state_for(
+        studio_home: &Path,
+        mode: RuntimeMode,
+    ) -> RuntimeInstallState {
         install_pin_for(mode)
             .map(|pin| installed_with_pin(studio_home, pin))
             .unwrap_or(RuntimeInstallState::Rejected)
@@ -1293,7 +1292,11 @@ impl Manager {
     ) -> Result<RuntimeInstallOutcome> {
         Self::install_verified_for(studio_home, source_exe, RuntimeMode::ReadWrite)
     }
-    pub(crate) fn install_verified_for(studio_home: &Path, source_exe: &Path, mode: RuntimeMode) -> Result<RuntimeInstallOutcome> {
+    pub(crate) fn install_verified_for(
+        studio_home: &Path,
+        source_exe: &Path,
+        mode: RuntimeMode,
+    ) -> Result<RuntimeInstallOutcome> {
         install_with_pin(studio_home, source_exe, install_pin_for(mode)?)
     }
     /// The user-facing runtime option stays unavailable until an approved pin
@@ -2305,7 +2308,9 @@ impl WindowsGuiFixture {
         installed_with_pin(&self.studio, self.pin)
     }
     pub(crate) fn install_selected(&self, path: &Path) -> Result<RuntimeInstallOutcome> {
-        if !disposable_hosted() || path.canonicalize().map_err(|_| Failure::Identity)? != self.selected {
+        if !disposable_hosted()
+            || path.canonicalize().map_err(|_| Failure::Identity)? != self.selected
+        {
             return Err(Failure::Identity);
         }
         install_with_pin(&self.studio, &self.selected, self.pin)
