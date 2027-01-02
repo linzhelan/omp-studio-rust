@@ -1,12 +1,12 @@
 # 更新记录
 
-## 0.1.9 · 第十一版预览候选
+## 0.1.9 · [第十一版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e)
 
 - Windows x64 可选独立严格凭据配置：程序内显式下载固定专用引擎、验证 SHA256、另行确认安装与新建专属 OS 凭据库。不改变普通 OMP 或迁移旧凭据。
 - 六种公开配置预设、明确模型/地址、遮蔽录入、加密凭据、密钥库失效阻断、专用配置 ID 显式复制。
 - 实际新用户完整 Windows 原生 GUI 验收通过：流式对话、模型空输出不自动重试、单次链接文件 read/write 审批、拒绝及明确审核写入、失效拒绝；无自动回退、不支持 Shell/MCP/扩展/OAuth，不是 OS 沙箱。
 - 受保护的 Windows 运行时文件/目录身份核验优化，实际同一 synthetic 流程托管测试；不宣称用户设备的启动耗时、真实商业账号兼容或资源占用。
-- 原生确切来源、源码补丁及许可证/配方、各级真实测试与 15 张实际 Windows 界面截图已记录。等待最终产品构建与安装升级验收。
+- 原生确切来源、源码补丁及许可证/配方、各级真实测试与 15 张实际 Windows 界面截图已记录。最终 Windows/Linux 构建、生产程序安全入口、Windows 原生安装/卸载与 0.1.8 → 0.1.9 真实升级保留本地配置、完整下载 SHA 校验已通过。Windows 207、Linux 218 项常规测试全部通过；Linux 14 项实际官方 Runtime fixture 及 Windows 原生快捷键、独立 Runtime 安装、插件作用域继续通过。
 
 ## 0.1.8 · [第十版 Windows 预览](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-a2922aa5)
 

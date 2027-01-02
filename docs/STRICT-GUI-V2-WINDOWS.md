@@ -60,3 +60,7 @@ Full native screenshot sequence:
 - [strict-v2-real-15-actual-vault-loss-refused.png](screenshots/strict-v2-real-15-actual-vault-loss-refused.png)
 
 [Sanitized actual fixture log](screenshots/strict-v2-real-native.log) · [Machine-readable actual summary](screenshots/strict-v2-real-summary.json)
+
+## Actual 0.1.9 production entry acceptance
+
+The released non-test Windows x64 build [53264991190](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991190) successfully opened the reviewed optional strict settings and the exact independent initial install dialog. The actual [production settings screenshot](screenshots/windows-019-production-strict-settings.png) confirms the enabled green preview label, and the [initial dialog screenshot](screenshots/windows-019-production-strict-entry.png) shows the exact pin with user-driven check only. No further click or secret entered. Scoped vault counts both zero, no managed files/downloads, no proxy attempts, protected package and project unchanged, normal exit; [result JSON](screenshots/windows-019-production-strict-result.json). The production smoke does not claim a second full live key-import test; the complete actual native gated fixture above verifies that flow. Ordinary OMP stays separate.

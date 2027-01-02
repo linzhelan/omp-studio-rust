@@ -1,6 +1,6 @@
 # 功能完成情况
 
-## 当前验收总览（第十一版 0.1.9 候选）
+## 当前验收总览（第十一版 0.1.9）
 
 以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
 
@@ -9,7 +9,7 @@
 | P0 Runtime | 固定官方 OMP 随 Windows 包、检测、指定路径、下载校验、独立安装/明确选用/回滚、真实会话恢复、阻断无效审批；实际 Windows Runtime 安装诊断及 Linux GPUI 验证 | 自动更新不会覆盖运行中二进制；第八轮真实断线 journal 身份核验和拒绝空上下文；其它外部 Runtime 兼容继续覆盖 |
 | P0 AI 对话 | 真实流式消息、思考/工具/审批、Markdown、图片、费用统计、分页/搜索、独立窗口、原生完整/消息节点/修改问题分支；真实官方 OMP localhost 多项 smoke | 未按真实商业账号验证完整输出差异；原生接口不支持的图片分支/复杂表单等不伪造 |
 | P0 输入 | 多行、Enter/Shift+Enter、独立草稿、原生指令/文件/Agent 引用、图片预览、显式压缩、模型能力与动态帧预算；真实拖拽/vision/text-only 验证 | Windows 合成原生输入防护已实测；用户真机中文 IME、粘贴在多平台的完整体验及官方入站 1MiB 推荐上限；大文本引用是截断预览，不是自动全文 |
-| P0 模型和凭据 | 图形服务商与模型配置、环境变量引用、连接测试、收藏/默认模型、账号清单、独立官方登录入口（第七轮，Windows Console 实测）、真实目录元数据和精确手动模型编辑/删除（第八轮）；本地模型实测；0.1.9 准备开放 Windows x64 可选独立加密密钥图形配置，已通过真实 Windows 安装/新专属凭据/模型配置/流式审批全流程 | 普通 OMP 仍存在上游明文回退/环境继承；严格模式不支持 Shell/MCP/Skills/OAuth、原生 Anthropic/Gemini、复杂模型选项或完整会话恢复；真实商业模型与用户设备未验 |
+| P0 模型和凭据 | 图形服务商与模型配置、环境变量引用、连接测试、收藏/默认模型、账号清单、独立官方登录入口（第七轮，Windows Console 实测）、真实目录元数据和精确手动模型编辑/删除（第八轮）；本地模型实测；0.1.9 已开放 Windows x64 可选独立加密密钥图形配置，已通过真实 Windows 安装/新专属凭据/模型配置/流式审批全流程 | 普通 OMP 仍存在上游明文回退/环境继承；严格模式不支持 Shell/MCP/Skills/OAuth、原生 Anthropic/Gemini、复杂模型选项或完整会话恢复；真实商业模型与用户设备未验 |
 | P0 项目/会话 | 项目分组/收藏/归档/独立草稿/并行运行/原生分支/恢复布局；真实父子会话与原日志保留、后台审批/结束提醒（第七轮实际双会话 GUI）、同会话独立窗口唯一性及草稿保持（第八轮实际原生测试） | 应用内通知不等于系统通知，应用关闭后无运行任务 |
 | P0/P1 修改审查与快照 | 普通目录无 Git 的真实审批写入、审查/恢复备份；Git 项目已有修改保护、行级左右 Diff、精确新侧行导航（第八轮真实 GUI）、拒绝不明路径/冲突 | 二进制、超限文本、隐私/排除路径不纳入；外部编辑归因不能保证；Windows 用户真实文件系统边界继续验收 |
 | P1 文件与 Git | 真目录树/全局搜索/多标签编辑/行号/查找替换/校验外部改动、真实 Git 状态/分支/暂存/提交历史/AI 提交说明；第七轮新增结构化工作树与文件操作 | 第七轮实际 Linux 工作树 GUI 与右键操作验收通过；外部编辑器实机待验，Linux 外部默认编辑不盲目运行；无需完整 IDE/LSP |
@@ -342,4 +342,13 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 - [Windows 全流程真实原生 GUI](STRICT-GUI-V2-WINDOWS.md)（53239803159，实际 126.96s）。实际用户式直接下载、另行安装、配置审核、创建专属 OS vault、遮蔽录入、复制配置 ID、明确启动独立会话、SSE、空输出一次请求不自动重试、关联读审批、拒绝写入、完整内容与显式写审批、凭据丢失拒绝且无普通模式回退；使用真实已发布 Phase14 PE、受控合成模型及 runner vault。9 次预期本地 POST、零其它目录/代理尝试、stock 未改变、无合成明文凭据持久化。截屏与自动测试不可替代用户真机、多 DPI/IME 或生产商业模型验证。
 - [独立原生运行时证据](STRICT-PHASE14-VERIFICATION.md) 包含原生 Windows/Linux、实际 Rust host、兼容端点、完整公开发行文件独立流式校验；优化受保护运行时身份核验不重复完整解码/散列，不降低首次完整 SHA 核验。实际性能只代表托管 runner 的合成流程。
 - 可选安全模式当前仅允许受审批的文件 read/write，不是 OS 沙箱，不提供 Shell/MCP/Skills、附件、原生 OAuth 或严格模式快照恢复。保留普通工作台功能；更友好的专用配置选择器及精确代码修改/恢复为后续工作。用户指南：[安全模式快速开始](STRICT-QUICKSTART.md)。
-- 最终主分支的 Windows/Linux 五项门禁与真实生产程序入口/上一版安装升级待发行流水线完成。候选资料不等于成品已发布。
+- 最终主分支 Windows/Linux 五项门禁、真实生产程序入口与真实上一版安装升级、完整发行文件验证通过。
+
+
+### 0.1.9 实际发布验收（f2dc085e）
+
+- [Windows CI 53264991190](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991190)：desktop 164952298974、publish-preview 164956311743 均成功；207 项常规测试、0 失败、22 默认忽略，另实际快捷键/原生布局 1（8.53s）、官方独立 Runtime 1（36.72s）、原生插件作用域 1（4.17s，确切测试体完成标记）。完整五项门禁。
+- 实际最终非测试生产 ZIP 程序进入 Runtime / 账号，显示 Windows x64 可选严格模式绿色审核状态，打开确切的独立 Runtime 安装初始窗口，未点击后续下载/安装/模型/密钥操作。真实 native 截图 [设置](screenshots/windows-019-production-strict-settings.png) 与 [初始面板](screenshots/windows-019-production-strict-entry.png)，[实际结果](screenshots/windows-019-production-strict-result.json)。96 DPI、精确进程出站阻断、观察到代理尝试为0、stock及dedicated预期槽计数均0、专属运行时及下载/配置目录未创建、原合成项目/随包官方 Runtime 不变，正常退出。实际生产程序 SHA256 E5215A0F4B1B1AB268096A0074CCEDE98D69788BD7327BDEB26A5F46E8F078EF，证据工件 ID18452837191，ZIP SHA256 032fea0260e8911d0c7526a2c519440a1ab36d23bffd1edf15d77bcf0f0c70b2。专用密钥配置与实际流式/审批完整路径由独立真实 GUI fixture 验证，生产 smoke 没有真实用户密钥或模型操作。
+- 实际 Windows per-user MSI 安装、全部 payload、版本信息、快捷方式、原生 PerMonitorV2 awareness、正常关闭、卸载。实际从经过校验的 0.1.8 MSI 升级至 0.1.9，原本地合成配置保留，卸载后仍保留。托管单显示器 96 DPI，不宣称真实多显示器/物理 IME。
+- [Linux CI 53264991253](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991253) job164952298964 成功：218 常规、0 失败、24 默认忽略，完整五项检查。另 [实际官方 Runtime 14/14](STOCK-NATIVE-FIXTURES.md) 确切 19.9.2 SHA，真实本地模型 RPC、审批、分支、Agent、Git、MCP、作用域插件和安装诊断；独立仅回环的网络与 PID namespace，完全隔离合成配置。
+- [0.1.9 正式预览发布](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e) 两份完整发布文件均实际流式读取且独立 SHA256 与官方清单一致：MSI 205549568 bytes，86fe1a2094e03a841c28aa92622bda3b8512bf7c06cedd8519609611d119e0ed；ZIP 209250800 bytes，ee2c4ebee3606a64774814db0b8b7736c921a8431379df1409b68cea23c34b41；清单 188 bytes，9a38224e7f0ea5822fd391a72320d4c94a38e6c1c8540629ab33b0e77f3a5d1f。

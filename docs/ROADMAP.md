@@ -150,10 +150,12 @@ cargo build --release --locked
 第十版 0.1.8 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-a2922aa5)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53233611320)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53233611331)。下一轮以真正安全图形密钥和受限会话为优先，继续 [严格编程能力设计](STRICT-CODING-CAPABILITIES.md)，其拟议新工具未实现。
 
 
-### 第十一轮候选 0.1.9
+### 第十一轮 0.1.9
 
 - [x] 独立固定原生 Phase14 Windows/Linux 实际打包测试、狭窄 OpenAI-compatible 专用路由、不自动重试、专用 OS vault、版本及原生工件公开独立核验。
 - [x] Windows 实际独立运行时下载取消、另行安装、受保护目录及身份核验；真实 GUI 新用户创建、遮蔽输入、专用 ID、明确会话启动、流式读写审批、拒绝与失效阻断。
 - [x] 仅对已审核 Windows x64 非测试生产配置采用明确安全模式门禁；实际 GUI fixture 仍隔离。
-- [ ] 第十一轮完整 Windows/Linux 主构建、生产二进制入口无自动动作验证、真实 MSI 从第十版升级、发行文件完整摘要核验。
+- [x] 第十一轮完整 Windows/Linux 主构建、生产二进制入口无自动动作验证、真实 MSI 从第十版升级、发行文件完整摘要核验。
 - [ ] 独立配置选择器图形集成、精确文件搜索/编辑、恢复、完整模型管理与真实用户设备验收（仍不扩展 Shell/MCP 作为所谓 OS 沙箱）。
+
+第十一版 0.1.9 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-f2dc085e)、[实际 Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991190)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53264991253)。后续优先专用配置选择器、严格模式精确文件操作/恢复，不扩展不具备真实凭据隔离的 shell。
