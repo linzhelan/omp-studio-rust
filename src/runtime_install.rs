@@ -70,7 +70,7 @@ fn plain_handle(file: &File) -> Result<fs::Metadata> {
     }
     Ok(meta)
 }
-fn open_no_follow(path: &Path) -> Result<File> {
+pub(super) fn open_no_follow(path: &Path) -> Result<File> {
     regular_metadata(path, false)?;
     ensure!(
         path.is_absolute() && path.canonicalize()? == path,
@@ -130,7 +130,7 @@ fn identity(file: &File) -> Result<Identity> {
 fn identity(_: &File) -> Result<Identity> {
     bail!("此平台不支持安全 Runtime 文件身份核验")
 }
-fn assert_same_path(file: &File, path: &Path) -> Result<()> {
+pub(super) fn assert_same_path(file: &File, path: &Path) -> Result<()> {
     ensure!(path.canonicalize()? == path, "Runtime 文件路径已改变");
     let current = open_no_follow(path)?;
     ensure!(
@@ -146,7 +146,7 @@ fn require_size(file: &File, asset: &Asset) -> Result<()> {
     );
     Ok(())
 }
-fn hash_handle(file: &mut File, asset: &Asset, flag: &AtomicBool) -> Result<()> {
+pub(super) fn hash_handle(file: &mut File, asset: &Asset, flag: &AtomicBool) -> Result<()> {
     cancelled(flag)?;
     require_size(file, asset)?;
     file.seek(SeekFrom::Start(0))?;

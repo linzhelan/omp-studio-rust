@@ -13,7 +13,7 @@
 ## 技术与安全边界
 
 - Windows `SHParseDisplayName` 和 [`SHOpenFolderAndSelectItems`](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems) 仅传入重新核验后精确绝对文件路径的 PIDL（非命令行、非 ShellExecute），采用独立工作线程 COM 初始化及配对释放。不会解析任意工具命令或启动 MSI/ZIP。
-- 安装交接只使用本次官方发行元数据验证的 Studio Windows MSI/ZIP（不是 Runtime、任意本地文件或 URL）；每次定位和专用保存前重验受控路径、文件大小、SHA-256 和普通文件/目录。文件系统后续修改无法被已退出应用持续防护。
+- 安装交接只使用本次官方发行元数据验证的 Studio Windows MSI/ZIP（不是 Runtime、任意本地文件或 URL）；每次定位和专用保存前重验受控路径、文件大小、SHA-256 和普通文件/目录；复用独立 Runtime 已实现的无跟随链接打开、文件身份复查，Windows 在定位期间持有禁止写入/删除共享的已校验文件句柄。文件系统后续修改无法被已退出应用持续防护。
 - 使用现有原子写入（文件 fsync 后发布）以及实际读回比较。硬件掉电、第三方篡改、系统故障不在可保证范围内。设置记忆和会话草稿无须人为重建。
 - 不在退出后启动辅助 EXE、脚本或 msiexec：无法对所有独立/跨用户 OMP、Studio 进程、退出与重新启动竞态、UAC 及安装器重启行为作可靠承诺，因此保留最终手动操作以减少损坏风险。普通窗口关闭流程保持原有行为，只有专用退出交接受更严格限制。
 

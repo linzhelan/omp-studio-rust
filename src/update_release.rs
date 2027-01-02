@@ -1142,17 +1142,40 @@ fn reveal_with(
 }
 /// No installer is executed. Exact official Studio ZIP/MSI path is
 /// reverified from the downloaded asset record before a selection is requested.
+fn locked_install_handoff(
+    root: &Path,
+    asset: &Asset,
+    path: &Path,
+    flag: &AtomicBool,
+) -> Result<fs::File> {
+    ensure!(
+        asset.is_studio_package(),
+        "只允许已核验的 Studio 官方 MSI / ZIP"
+    );
+    validate_download_asset(asset)?;
+    let dir = download_dir(root, asset, false)?;
+    ensure!(
+        path == dir.join(&asset.name),
+        "安装包路径与此次官方资产不符"
+    );
+    // The phase-six Runtime helper opens the component without following
+    // links, locks write/delete sharing on Windows, and compares filesystem
+    // identity against the expected canonical path.
+    let mut file = runtime_install::open_no_follow(path)?;
+    runtime_install::assert_same_path(&file, path)?;
+    runtime_install::hash_handle(&mut file, asset, flag)?;
+    runtime_install::assert_same_path(&file, path)?;
+    ensure!(dir.canonicalize()? == dir, "安装包目录已改变");
+    cancelled(flag)?;
+    Ok(file)
+}
 pub(super) fn verify_install_handoff(
     root: &Path,
     asset: &Asset,
     path: &Path,
     flag: &AtomicBool,
 ) -> Result<()> {
-    ensure!(
-        asset.is_studio_package(),
-        "只允许已核验的 Studio 官方 MSI / ZIP"
-    );
-    verified_directory(root, asset, path, flag)?;
+    locked_install_handoff(root, asset, path, flag)?;
     Ok(())
 }
 fn select_verified_handoff_with(
@@ -1162,9 +1185,13 @@ fn select_verified_handoff_with(
     flag: &AtomicBool,
     selector: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    verify_install_handoff(root, asset, path, flag)?;
+    let file = locked_install_handoff(root, asset, path, flag)?;
     cancelled(flag)?;
-    selector(path)
+    // Retain the Windows verified read handle while Shell locates the file.
+    // The handoff never executes it, and this lock cannot persist after exit.
+    selector(path)?;
+    runtime_install::assert_same_path(&file, path)?;
+    cancelled(flag)
 }
 pub(super) fn select_verified_handoff(
     root: &Path,
@@ -1422,6 +1449,11 @@ mod tests {
         select_verified_handoff_with(dir.path(), &asset, &path, &flag, |item| {
             assert_eq!(item, path);
             assert_eq!(fs::read(item).unwrap(), bytes);
+            #[cfg(windows)]
+            {
+                assert!(fs::OpenOptions::new().write(true).open(item).is_err());
+                assert!(fs::remove_file(item).is_err());
+            }
             selected.set(selected.get() + 1);
             Ok(())
         })
