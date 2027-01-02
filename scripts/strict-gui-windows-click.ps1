@@ -33,6 +33,20 @@ public static class StrictGuiNative {
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint code,IntPtr w,IntPtr l);
+ [StructLayout(LayoutKind.Sequential)] public struct GUIINFO {
+    public uint cbSize,flags; public IntPtr hwndActive,hwndFocus,hwndCapture,hwndMenuOwner,hwndMoveSize,hwndCaret; public RECT rcCaret;
+ }
+ public delegate bool EnumProc(IntPtr h,IntPtr data);
+ [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h,EnumProc callback,IntPtr param);
+ [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint threadId,ref GUIINFO info);
+ [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent,IntPtr child);
+ [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr h);
+ [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,uint cmd);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode)] public static extern IntPtr SendText(IntPtr h,uint msg,UIntPtr w,string value,uint flags,uint timeout,out UIntPtr result);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode)] public static extern IntPtr ReadText(IntPtr h,uint msg,UIntPtr w,StringBuilder value,uint flags,uint timeout,out UIntPtr result);
+ [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW")] public static extern IntPtr SendControl(IntPtr h,uint msg,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
 '@
@@ -136,28 +150,82 @@ function Click-Control([string]$Id,[string]$Stage) {
     }
     throw "Native rendered control unavailable: $Id in $Stage"
 }
+function Get-ControlClass([IntPtr]$h){
+    if ($h -eq 0){return ''}
+    $buffer=[Text.StringBuilder]::new(256)
+    [StrictGuiNative]::GetClassName($h,$buffer,256)|Out-Null
+    return $buffer.ToString()
+}
+function Read-ControlText([IntPtr]$h){
+    $buffer=[Text.StringBuilder]::new(4096);$result=[UIntPtr]::Zero
+    $sent=[StrictGuiNative]::ReadText($h,0x000D,[UIntPtr]4096,$buffer,2,3000,[ref]$result)
+    if ($sent -eq 0){return ''}
+    return $buffer.ToString()
+}
+function Get-Children([IntPtr]$h){
+    $script:strictChildren=[Collections.Generic.List[IntPtr]]::new()
+    $callback=[StrictGuiNative+EnumProc]{param($child,$unused)
+        $script:strictChildren.Add($child)
+        return $true
+    }
+    [StrictGuiNative]::EnumChildWindows($h,$callback,[IntPtr]::Zero)|Out-Null
+    return $script:strictChildren.ToArray()
+}
 function Choose-Exact-File([IntPtr]$h) {
     $until=(Get-Date).AddSeconds(35)
     while ((Get-Date) -lt $until) {
         $dialog=[StrictGuiNative]::GetForegroundWindow()
-        if ($dialog -ne 0 -and $dialog -ne $h) {
-            $cls=[Text.StringBuilder]::new(256)
-            [StrictGuiNative]::GetClassName($dialog,$cls,256)|Out-Null
-            if ($cls.ToString() -eq '#32770') {
-                # The actual system file chooser, selected path is nonsecret.
-                if ($ReleaseFile -notmatch '^[A-Za-z0-9_:\\.\- ]+$') {throw 'Unexpected fixture path characters'}
-                [System.Windows.Forms.SendKeys]::SendWait('%n')
-                Start-Sleep -Milliseconds 250
-                [System.Windows.Forms.SendKeys]::SendWait('^a')
-                [System.Windows.Forms.SendKeys]::SendWait($ReleaseFile)
-                [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-                return
+        if ($dialog -ne 0 -and $dialog -ne $h -and (Get-ControlClass $dialog) -eq '#32770') {
+            [uint32]$ownerPid=0
+            $threadId=[StrictGuiNative]::GetWindowThreadProcessId($dialog,[ref]$ownerPid)
+            $owner=[StrictGuiNative]::GetWindow($dialog,4)
+            $children=@(Get-Children $dialog)
+            # The customized actual native Open caption verifies that this is
+            # Studio's requested file chooser, not an unrelated desktop dialog.
+            $expected='选择已从固定实验发行下载的 OMP EXE'
+            $open=[StrictGuiNative]::GetDlgItem($dialog,1)
+            if ($open -eq 0 -or (Read-ControlText $open) -ne $expected) {
+                $open=@($children|Where-Object {(Get-ControlClass $_) -eq 'Button' -and (Read-ControlText $_) -eq $expected})|Select-Object -First 1
             }
+            if (-not $open -or ($ownerPid -ne $StudioPid -and $owner -ne $h)) {Start-Sleep -Milliseconds 200;continue;}
+            # Focused filename Edit is visible in the actual native dialog.
+            # Resolve the Edit through the real window tree, not SendKeys
+            # delivery into a modal parent. The path is not a credential.
+            $info=New-Object StrictGuiNative+GUIINFO
+            $info.cbSize=[uint32][Runtime.InteropServices.Marshal]::SizeOf([type][StrictGuiNative+GUIINFO])
+            $edit=[IntPtr]::Zero
+            if ([StrictGuiNative]::GetGUIThreadInfo($threadId,[ref]$info) -and
+                [StrictGuiNative]::IsChild($dialog,$info.hwndFocus) -and
+                (Get-ControlClass $info.hwndFocus) -eq 'Edit') {
+                $edit=$info.hwndFocus
+            }
+            if ($edit -eq 0) {
+                $candidate=@($children|Where-Object {
+                    (Get-ControlClass $_) -eq 'Edit' -and
+                    ((Get-ControlClass ([StrictGuiNative]::GetParent($_))) -match 'ComboBox' -or
+                     [StrictGuiNative]::GetDlgCtrlID($_) -in @(1148,1152))
+                })
+                if ($candidate.Count -eq 1){$edit=$candidate[0]}
+            }
+            if ($edit -eq 0){throw 'Expected native filename edit not identified'}
+            [StrictGuiNative]::SetForegroundWindow($dialog)|Out-Null
+            $res=[UIntPtr]::Zero
+            if ([StrictGuiNative]::SendText($edit,0x000C,[UIntPtr]::Zero,$ReleaseFile,2,5000,[ref]$res) -eq 0 -or
+                (Read-ControlText $edit) -ne $ReleaseFile) {
+                throw 'Native filename edit did not accept exact local path'
+            }
+            Write-Host 'Actual system file picker accepted exact released file path'
+            $res=[UIntPtr]::Zero
+            if ([StrictGuiNative]::SendControl($open,0x00F5,[UIntPtr]::Zero,[IntPtr]::Zero,2,5000,[ref]$res) -eq 0) {
+                throw 'Native Open control click not delivered'
+            }
+            return
         }
         Start-Sleep -Milliseconds 200
     }
-    throw 'Expected native file picker not displayed'
+    throw 'Expected owned native file picker not displayed'
 }
+
 try {
     Wait-Stage 'install_initial'
     Place-Main
