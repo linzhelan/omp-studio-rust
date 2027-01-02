@@ -36,8 +36,9 @@ warning="$(cat <<'EOF'
 > **Historical experimental preview: do not use with real credentials.** Raw standalone CLI/RPC use outside the reviewed fixed host/fixture path is not supported. Later source review identified incomplete route/transport guard coverage if this standalone runtime's strict model configuration is manually altered (including per-model API/base URL overrides or alternate transport). This is a coverage defect, not evidence of exploitation; our tests used only synthetic credentials and no production user credential use was performed. The exact historical assets and original notes remain unchanged for reproducible evidence. See the [project credential warning](https://github.com/linzhelan/omp-studio-rust/blob/5bf1a86494e0218b54be1514c105233ffa59d455/docs/CREDENTIALS.md) and [hardened candidate evidence](https://github.com/linzhelan/omp-studio-rust/blob/e8ca305896b119aacbec15cd35b7d9ba3071ff6c/docs/EXPERIMENTAL-STRICT-ROUTE-HARDENED-V2-BUNDLED-EVIDENCE.md). A newer candidate must be independently verified and expressly approved before production use.
 EOF
 )"
-body="$(jq -j '.body' <<<"$old")"
-new="$body"$'\n'"$warning"
+patch="$(jq --arg warning "$warning" '{body:(.body+"\n"+$warning)}' <<<"$old")"
+jq -e --argjson patch "$patch" '.body as $oldBody | ($patch.body|startswith($oldBody))' <<<"$old" >/dev/null
+expected_new="$(jq -j '.body' <<<"$patch" | sha256sum | cut -d' ' -f1)"
 # Re-read immediately and require exact unchanged body/asset/target snapshot.
 # GitHub release body update has no claimed atomic compare-and-set; root
 # must not authorize concurrent release-note edits during this operation.
@@ -46,8 +47,9 @@ test "$(jq -j '.body' <<<"$check" | sha256sum | cut -d' ' -f1)" = "$expected_bod
 test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.id)' <<<"$check")" = "$assets"
 jq -e --arg tag "$tag" --arg target "$target" '.tag_name==$tag and .target_commitish==$target and .draft==false and .prerelease==true' <<<"$check" >/dev/null
 # Only this one metadata field is patched. No latest, tag, draft, title, or asset changes.
-updated="$(gh api --method PATCH "repos/$repo/releases/$rid" -f body="$new")"
-test "$(jq -j '.body' <<<"$updated" | sha256sum | cut -d' ' -f1)" = "$(printf '%s' "$new" | sha256sum | cut -d' ' -f1)"
+updated="$(gh api --method PATCH "repos/$repo/releases/$rid" --input - <<<"$patch")"
+test "$(jq -j '.body' <<<"$updated" | sha256sum | cut -d' ' -f1)" = "$expected_new"
+jq -e --argjson original "$old" --argjson patch "$patch" '.body==$patch.body and (.body|startswith($original.body))' <<<"$updated" >/dev/null
 test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.id)' <<<"$updated")" = "$assets"
 jq -e --arg tag "$tag" --arg target "$target" '.tag_name==$tag and .target_commitish==$target and .draft==false and .prerelease==true and .name=="Experimental OMP v19.9.2 Strict Runtime (Phase11)"' <<<"$updated" >/dev/null
 echo "Verified warning appended to exact historical release; original notes and all assets preserved."
