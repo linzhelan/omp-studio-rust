@@ -42,9 +42,10 @@ def main():
         }
         env.update({k: "http://127.0.0.1:9" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")})
         if os.name == "nt":
-            for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP"):
+            for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATH", "PATHEXT"):
                 if key in os.environ:
                     env[key] = os.environ[key]
+            env["TEMP"] = env["TMP"] = str(root / "tmp")
 
         def omp(*args):
             p = subprocess.run([str(runtime), *args], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=30)
@@ -151,7 +152,18 @@ def main():
             env.update({"OMP_STUDIO_TEST_PLUGIN_RUNTIME": str(runtime),
                         "OMP_STUDIO_TEST_PLUGIN_PROJECT": str(project),
                         "OMP_STUDIO_TEST_PLUGIN_AGENT": str(agent)})
-            subprocess.run([str(test_bin), "actual_native_scoped_mutation", "--ignored", "--nocapture"], cwd=project, env=env, check=True, timeout=180)
+            proof = root / "native-plugin-adapter-proof"
+            assert not proof.exists(), "unexpected pre-existing native adapter proof"
+            result = subprocess.run(
+                [str(test_bin), "actual_native_scoped_mutation", "--ignored", "--nocapture"],
+                cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180
+            )
+            if result.stdout:
+                # This is the isolated synthetic test executable's output only.
+                print(result.stdout.decode("utf-8", errors="replace"), end="")
+            assert result.returncode == 0, "actual Rust adapter test failed"
+            assert proof.read_bytes() == b"PASS actual scoped plugin mutation adapter", "actual Rust test body did not complete"
+            print("PASS actual scoped plugin mutation adapter: completed native test body marker")
             assert not sentinel.exists()
             restore()
 
