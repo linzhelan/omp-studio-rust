@@ -70,7 +70,7 @@ jobs:
             ForEach-Object { $_.executable } | Select-Object -Unique)
           if ($candidates.Count -ne 1) { throw 'Actual Studio test target not uniquely identified' }
           "STUDIO_TEST_BINARY=$($candidates[0])" >> $env:GITHUB_ENV
-          & "$($candidates[0])" exact_edit --nocapture | Tee-Object v3-host-contract.log
+          & "$($candidates[0])" wire::exact_edit::tests --nocapture | Tee-Object v3-host-contract.log
           if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-host-contract.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
           & "$($candidates[0])" edit_mode_tests --nocapture | Tee-Object v3-mode-gates.log
           if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path v3-mode-gates.log -SimpleMatch '2 passed; 0 failed')) { exit 1 }
