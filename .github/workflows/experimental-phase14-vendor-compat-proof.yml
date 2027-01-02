@@ -1,0 +1,118 @@
+name: Phase14 strict vendor-compatible actual native proof
+on:
+  push:
+    branches: [phase14-vendor-compat-proof]
+permissions:
+  contents: read
+  actions: read
+env:
+  REVIEWED_PATCH: "12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370"
+  REVIEWED_SOURCE: "11a7a7ea65c56281d63f6ec72007992420fcb251"
+  REVIEWED_RUN: "53236226078"
+  FIXTURE: experiments/omp-strict-vendor-compat/verify-vendor-compat.mjs
+jobs:
+  linux-vendor:
+    if: github.ref == 'refs/heads/phase14-vendor-compat-proof'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Verify exact retained artifact metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/linzhelan/omp-studio-rust/actions/artifacts/18439299031 | node -e 'let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{const a=JSON.parse(s); if(a.id!==18439299031||a.name!=="experimental-strict-literal-rpc-v2-omp-linux-x64-no-release"||a.expired!==false||a.digest!=="sha256:e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c"||String(a.workflow_run?.id)!==process.env.REVIEWED_RUN||a.workflow_run?.head_sha!==process.env.REVIEWED_SOURCE)process.exit(1); console.log("Exact retained artifact ID, source and archive digest verified.")})'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-literal-rpc-v2-omp-linux-x64-no-release
+          path: ${{ runner.temp }}/omp-vendor-bundle
+          run-id: 53236226078
+          repository: linzhelan/omp-studio-rust
+          github-token: ${{ github.token }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Exact retained executable and fixture self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          binary="$RUNNER_TEMP/omp-vendor-bundle/omp-linux-x64"
+          evidence="$RUNNER_TEMP/omp-vendor-bundle/linux-bundle-evidence.json"
+          test "$(stat -c%s "$binary")" = 394242576
+          echo "83c71740c6ae84a611267a08f54abfa5948abd7333dbd3544977f63bdb3a706d  $binary" | sha256sum -c -
+          node -e 'const e=require(process.argv[1]);if(e.patchMarkers!==23||e.patchSha256!==process.env.REVIEWED_PATCH)process.exit(1)' "$evidence"
+          chmod +x "$binary"
+          node experiments/omp-strict-vendor-compat/selftest-vendor-compat.mjs
+      - name: Install hosted-runner-only Secret Service prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-1-0
+      - name: Actual ELF vendor-route SSE and scoped tools, private D-Bus vault
+        shell: bash
+        run: |
+          set -euo pipefail
+          vault="$(mktemp -d "$RUNNER_TEMP/omp-private-vendor-vault.XXXXXXXX")"
+          trap 'rm -rf -- "$vault"' EXIT
+          mkdir -m 700 "$vault"/{home,config,data,cache,runtime}
+          export HOME="$vault/home" XDG_CONFIG_HOME="$vault/config" XDG_DATA_HOME="$vault/data" XDG_CACHE_HOME="$vault/cache" XDG_RUNTIME_DIR="$vault/runtime"
+          export STUDIO_DISPOSABLE_HOSTED_PROBE=1 STUDIO_PRIVATE_DBUS_VAULT=1
+          unset NODE_ENV BUN_ENV
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            printf "%s" "ephemeral-synthetic-vendor-keyring-passphrase" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            gdbus introspect --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets >/dev/null
+            bun --no-env-file "$GITHUB_WORKSPACE/$FIXTURE" "$RUNNER_TEMP/omp-vendor-bundle/omp-linux-x64" "$RUNNER_TEMP/omp-vendor-bundle/linux-bundle-evidence.json" "$REVIEWED_PATCH"
+          '
+  windows-vendor:
+    if: github.ref == 'refs/heads/phase14-vendor-compat-proof'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Verify exact retained artifact metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/linzhelan/omp-studio-rust/actions/artifacts/18440353844 | node -e 'let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{const a=JSON.parse(s); if(a.id!==18440353844||a.name!=="experimental-strict-literal-rpc-v2-omp-windows-x64-no-release"||a.expired!==false||a.digest!=="sha256:303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d"||String(a.workflow_run?.id)!==process.env.REVIEWED_RUN||a.workflow_run?.head_sha!==process.env.REVIEWED_SOURCE)process.exit(1); console.log("Exact retained artifact ID, source and archive digest verified.")})'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: experimental-strict-literal-rpc-v2-omp-windows-x64-no-release
+          path: ${{ runner.temp }}/omp-vendor-bundle
+          run-id: 53236226078
+          repository: linzhelan/omp-studio-rust
+          github-token: ${{ github.token }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.5.0'
+      - name: Exact retained executable and fixture self-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git rev-parse HEAD
+          $exe = "$env:RUNNER_TEMP/omp-vendor-bundle/omp-windows-x64.exe"
+          $proof = "$env:RUNNER_TEMP/omp-vendor-bundle/windows-bundle-evidence.json"
+          if ((Get-Item $exe).Length -ne 394700800) { throw 'Wrong executable size' }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne '8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f') { throw 'Wrong executable digest' }
+          $e = Get-Content -Raw $proof | ConvertFrom-Json
+          if ($e.patchMarkers -ne 23 -or $e.patchSha256 -ne $env:REVIEWED_PATCH) { throw 'Wrong build evidence' }
+          Write-Host 'Exact hardened PE bytes, SHA and marker count match reviewed artifact.'
+          node experiments/omp-strict-vendor-compat/selftest-vendor-compat.mjs
+      - name: Actual PE vendor-route SSE and scoped tools, fresh hosted Credential Manager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:STUDIO_DISPOSABLE_HOSTED_PROBE = '1'
+          Remove-Item Env:NODE_ENV,Env:BUN_ENV -ErrorAction SilentlyContinue
+          bun --no-env-file "$env:GITHUB_WORKSPACE/$env:FIXTURE" "$env:RUNNER_TEMP/omp-vendor-bundle/omp-windows-x64.exe" "$env:RUNNER_TEMP/omp-vendor-bundle/windows-bundle-evidence.json" "$env:REVIEWED_PATCH"
