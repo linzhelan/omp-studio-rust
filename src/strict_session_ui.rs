@@ -1086,3 +1086,190 @@ mod tests {
         assert_eq!(Phase::Ready.label(), "已核验 · 可以发送");
     }
 }
+
+#[cfg(all(test, unix, target_os = "linux"))]
+mod native_fixture_tests {
+    use super::{Dialog, Phase, Route, open_inner};
+    use crate::rpc::strict_runtime::{GuiFixture, Selection};
+    use crate::{StudioAssets, composer_keys};
+    use anyhow::{Result, ensure};
+    use gpui::{
+        AnyWindowHandle, Application, AsyncApp, Entity, EntityInputHandler, Keystroke, Timer,
+    };
+    use gpui_component::{Theme, ThemeMode};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    async fn wait_for(
+        handle: AnyWindowHandle,
+        dialog: &Entity<Dialog>,
+        cx: &mut AsyncApp,
+        check: impl Fn(&Dialog) -> bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            Timer::after(Duration::from_millis(120)).await;
+            let (done, phase) = handle.update(cx, |_, _, cx| {
+                let d = dialog.read(cx);
+                (check(d), d.phase)
+            })?;
+            if done {
+                return Ok(());
+            }
+            ensure!(
+                !matches!(phase, Phase::Failed(_)),
+                "native restricted session failed: {}",
+                phase.label()
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "native restricted session stage timed out: {}",
+                phase.label()
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires native Linux GUI with isolated synthetic Python fixture; no real model/vault"]
+    fn actual_native_strict_session_ui_read_write_and_deny() {
+        let fixture = Arc::new(GuiFixture::new());
+        let project = fixture.project().to_path_buf();
+        let studio = project.parent().unwrap().join("studio");
+        let selection = Selection::new(
+            "studio",
+            "test",
+            "https://fixture.example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap();
+        let review = fixture
+            .manager()
+            .unwrap()
+            .plan_fresh(&project, selection.clone())
+            .unwrap();
+        let id = review.profile_id().to_owned();
+        let mut entry = review
+            .confirm_bootstrap()
+            .unwrap()
+            .review_import()
+            .unwrap()
+            .confirm();
+        assert!(entry.push("synthetic-fixture-KEY-not-real"));
+        drop(entry.submit().unwrap());
+        assert!(fixture.imported_once());
+        let route = Route {
+            studio,
+            project: project.clone(),
+            profile: id.clone(),
+            selection: selection.clone(),
+        };
+        let check = Arc::new(AtomicBool::new(false));
+        let finished = check.clone();
+        Application::new().with_assets(StudioAssets).run(move|cx|{
+            gpui_component::init(cx);composer_keys::bind(cx);
+            Theme::change(ThemeMode::Light,None,cx);
+            let lease=fixture.clone();let p=project.clone();let profile=id.clone();let selected=selection.clone();
+            let (handle,dialog)=open_inner(route,true,Box::new(move||{
+                let session=lease.manager()?.open_existing(&profile,&p,&selected)?.start_new_session()?;
+                // Fixture root is also owned by the running native test.
+                Ok(session)
+            }),cx).unwrap();
+            cx.activate(true);
+            cx.spawn(async move|cx|{
+                Timer::after(Duration::from_millis(400)).await;
+                let result=async{
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|->Result<()>{
+                        ensure!(d.phase==Phase::Review&&d.channel.is_none()&&d.session.is_none(),"worker started before explicit consent");
+                        d.start(w,cx);
+                        Ok(())
+                    }))??;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Ready&&d.session.is_some()).await?;
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|->Result<()>{
+                        let field=d.prompt.clone();
+                        field.update(cx,|input,cx|{
+                            input.focus(w,cx);
+                            EntityInputHandler::replace_and_mark_text_in_range(input,Some(0..0),"候选🙂",None,w,cx);
+                        });
+                        d.submit(w,cx);
+                        ensure!(d.phase==Phase::Ready&&d.rows.is_empty(),"marked direct send");
+                        cx.notify();Ok(())
+                    }))??;
+                    Timer::after(Duration::from_millis(180)).await;
+                    handle.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("enter").unwrap(),cx))?;
+                    Timer::after(Duration::from_millis(180)).await;
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|->Result<()>{
+                        ensure!(d.phase==Phase::Ready&&d.rows.is_empty()&&composer_keys::is_composing(&d.prompt,w,cx),"marked keyboard send");
+                        d.prompt.update(cx,|input,cx|{EntityInputHandler::replace_text_in_range(input,None,"read source",w,cx);input.focus(w,cx);});
+                        cx.notify();Ok(())
+                    }))??;
+                    Timer::after(Duration::from_millis(150)).await;
+                    handle.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("enter").unwrap(),cx))?;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<()>{
+                        let r=d.review.as_ref().unwrap();
+                        ensure!(r.tool=="read"&&r.path=="source.txt"&&r.content.is_none()&&r.allow,"actual linked read display mismatch");
+                        ensure!(d.prompt.read(cx).value().is_empty(),"accepted prompt not cleared");
+                        let serial=r.serial;
+                        d.answer(serial+1,true,cx);
+                        ensure!(d.answered_serial.is_none(),"wrong review ID consumed");
+                        d.answer(serial,true,cx);
+                        Ok(())
+                    }))??;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Ready&&d.review.is_none()).await?;
+                    ensure!(std::fs::read_to_string(project.join("source.txt"))?=="read only fixture");
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|{
+                        d.prompt.update(cx,|input,cx|{input.set_value("write denied",w,cx);input.focus(w,cx);});
+                        d.submit(w,cx);
+                    }))?;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    let denied=handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<u64>{
+                        let r=d.review.as_ref().unwrap();
+                        ensure!(r.tool=="write"&&r.path=="out.txt"&&r.content.as_deref()==Some("synthetic edited")&&r.bytes==16&&r.allow,"actual full write display mismatch");
+                        let serial=r.serial;
+                        d.answer(serial,true,cx);
+                        ensure!(d.answered_serial.is_none(),"unchecked write review was accepted");
+                        d.answer(serial,false,cx);
+                        Ok(serial)
+                    }))??;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Ready&&d.review.is_none()).await?;
+                    ensure!(!project.join("out.txt").exists(),"explicit denial wrote file");
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|{
+                        d.prompt.update(cx,|input,cx|{input.set_value("write approved",w,cx);input.focus(w,cx);});
+                        d.submit(w,cx);
+                    }))?;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<()>{
+                        let serial=d.review.as_ref().unwrap().serial;
+                        ensure!(serial!=denied,"replayed UI approval serial");
+                        d.acknowledge(denied,cx);
+                        d.answer(denied,true,cx);
+                        ensure!(d.reviewed_serial.is_none()&&d.answered_serial.is_none(),"stale decision accepted");
+                        d.acknowledge(serial,cx);
+                        ensure!(d.reviewed_serial==Some(serial),"exact write was not acknowledged");
+                        d.answer(serial,true,cx);
+                        Ok(())
+                    }))??;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Ready&&d.review.is_none()).await?;
+                    ensure!(std::fs::read_to_string(project.join("out.txt"))?=="synthetic edited","approved write absent");
+                    handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|d.close(cx)))?;
+                    wait_for(handle,&dialog,cx,|d|d.phase==Phase::Closed).await?;
+                    drop(fixture.manager().map_err(|e|anyhow::anyhow!(e.label()))?.open_existing(&id,&project,&selection).map_err(|e|anyhow::anyhow!(e.label()))?);
+                    ensure!(fixture.imported_once(),"profile not preserved or synthetic credential exposed");
+                    println!("Native strict Studio window: reviewed startup, IME-safe send, linked read approval, denied write, acknowledged exact write, stale review rejection, normal close/profile lease verified.");
+                    Ok::<(),anyhow::Error>(())
+                }.await;
+                match result{Ok(())=>finished.store(true,Ordering::Release),Err(e)=>eprintln!("{e:#}")}
+                let _=cx.update(|cx|cx.quit());
+            }).detach();
+        });
+        assert!(
+            check.load(Ordering::Acquire),
+            "native strict session UI proof failed"
+        );
+    }
+}
