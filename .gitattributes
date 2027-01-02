@@ -22,3 +22,6 @@ experiments/omp-v19.9.2-strict-dedicated-v2/** text eol=lf
 
 experiments/omp-v19.9.2-strict-route-hardened-v2/** text eol=lf
 .github/workflows/experimental-strict-route-hardened-v2.yml text eol=lf
+
+experiments/strict-preview-warning/** text eol=lf
+.github/workflows/warn-historical-strict-preview.yml text eol=lf
