@@ -452,8 +452,21 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
 #[test]
 #[ignore = "requires guarded hosted-only bundled artifact/vault fixture"]
 fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_adapter()
+}
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires private hosted-only D-Bus Secret Service and pinned ELF"]
+fn actual_bundled_linux_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_adapter()
+}
+#[cfg(any(windows, target_os = "linux"))]
+fn run_actual_bundled_adapter() {
     use std::net::{SocketAddr, TcpStream};
-    assert!(disposable_hosted(), "fresh hosted Windows runner required");
+    assert!(
+        disposable_hosted(),
+        "fresh disposable hosted runner required"
+    );
     assert!(
         !production_available(),
         "experimental test cannot enable production"
@@ -489,30 +502,74 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
-    let pin = reviewed_pin().expect("reviewed Windows release");
-    assert_eq!(pin.sha256, digest);
-    assert_eq!(pin.size, size);
-    let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
-        .canonicalize()
-        .unwrap();
-    assert!(selected.starts_with(&temp));
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Missing
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
-        RuntimeInstallOutcome::Installed
-    );
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Verified
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
-        RuntimeInstallOutcome::AlreadyVerified
-    );
-    println!("actual reviewed Windows release verified installed without stock replacement");
+    #[cfg(windows)]
+    let pin = {
+        let pin = reviewed_pin().expect("reviewed Windows release");
+        assert_eq!(pin.sha256, digest);
+        assert_eq!(pin.size, size);
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Missing
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Verified
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
+            RuntimeInstallOutcome::AlreadyVerified
+        );
+        println!("actual reviewed Windows release verified installed without stock replacement");
+        pin
+    };
+    #[cfg(target_os = "linux")]
+    let pin = {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            reviewed_runtime_release().is_none(),
+            "Linux production pin must remain unavailable"
+        );
+        let pin = ReleasePin {
+            release: "hosted-experimental-linux-test-only",
+            source_commit: "798ec2505c4da92381bef82c838e3a9551330c8e",
+            file_name: "omp-bundled-test",
+            size: 394193424,
+            sha256: [
+                0x7d, 0xfe, 0x7b, 0x29, 0x26, 0xf5, 0x33, 0x61, 0xc0, 0x9a, 0x27, 0x63, 0x47, 0x84,
+                0xdd, 0x73, 0x2d, 0xcd, 0x1a, 0xfc, 0x2b, 0x62, 0xf1, 0x09, 0x51, 0xa6, 0x4d, 0xec,
+                0x6b, 0x8a, 0x4f, 0x27,
+            ],
+            published_provenance_reviewed: false,
+            vault_lifecycle_reviewed: false,
+        };
+        assert_eq!((pin.size, pin.sha256), (size, digest));
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            install_with_pin(&studio, &selected, pin).unwrap(),
+            RuntimeInstallOutcome::Installed
+        );
+        let installed = studio.join(ROOT_NAME).join("runtime").join(pin.file_name);
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            installed_with_pin(&studio, pin),
+            RuntimeInstallState::Verified
+        );
+        println!(
+            "actual Linux release fixture exact ELF verified; production pin remains unavailable"
+        );
+        pin
+    };
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(

@@ -1,0 +1,14 @@
+{
+  "sha": "7dfe7b2926f53361c09a27634784dd732dcd1afc2b62f10951a64dec6b8a4f27",
+  "size": 394193424,
+  "workflow": "53229361748",
+  "commit": "798ec2505c4da92381bef82c838e3a9551330c8e",
+  "patch": "782f1e30ffe99500472277cd20c3577325187232eb1e3326e3aefe32d9ebcbf2",
+  "upstream": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+  "positiveJob": "164839645258",
+  "linuxPositiveJob": "164839228542",
+  "artifactId": "18437456564",
+  "artifactDigest": "sha256:793aaf72a60b0e045099f0e0170d58e14c9c1dea2d74a9e960ecef511a848e80",
+  "artifactName": "experimental-strict-egress-omp-linux-x64-no-release",
+  "branch": "phase11-strict-egress"
+}

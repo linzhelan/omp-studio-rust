@@ -1,0 +1,108 @@
+name: Experimental Linux bundled strict adapter E2E
+on:
+  push:
+    branches: [phase11-linux-adapter-e2e]
+    paths: ["src/rpc/strict_runtime.rs", "src/rpc/strict_runtime_tests.rs", "scripts/strict-adapter-bundled-linux-hosted.ts", ".github/workflows/strict-linux-bundled-adapter-e2e.yml", "experiments/strict-adapter/verified-linux-test-artifact.json"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: linux-bundled-strict-adapter-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    if: github.ref == 'refs/heads/phase11-linux-adapter-e2e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require immutable green proof and download exact published experimental ELF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          p=experiments/strict-adapter/verified-linux-test-artifact.json
+          tag=experimental-omp-v19.9.2-strict-phase11
+          sha=$(jq -er .sha "$p")
+          size=$(jq -er .size "$p")
+          commit=$(jq -er .commit "$p")
+          workflow=$(jq -er .workflow "$p")
+          branch=$(jq -er .branch "$p")
+          test "$sha" = 7dfe7b2926f53361c09a27634784dd732dcd1afc2b62f10951a64dec6b8a4f27
+          test "$size" = 394193424
+          test "$commit" = 798ec2505c4da92381bef82c838e3a9551330c8e
+          test "$workflow" = 53229361748
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$workflow" | jq -e --arg commit "$commit" --arg branch "$branch" '.status=="completed" and .conclusion=="success" and .head_sha==$commit and .head_branch==$branch' >/dev/null
+          for job in 164839645258:windows-positive 164839228542:linux-positive; do
+            id=${job%:*}; name=${job#*:}
+            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id" | jq -e --arg name "$name" --argjson run "$workflow" '.run_id==$run and .name==$name and .status=="completed" and .conclusion=="success"' >/dev/null
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53231126822" | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="45ea8b9890cba5a5876c890c3c2cca8593c1ddc8"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" | jq -e --arg tag "$tag" --arg sha "sha256:$sha" --arg commit "$commit" --argjson size "$size" '.draft==false and .prerelease==true and .tag_name==$tag and .target_commitish==$commit and ([.assets[]|select(.name=="omp-linux-x64" and .state=="uploaded" and .digest==$sha and .size==$size)]|length==1)' >/dev/null
+          root="$RUNNER_TEMP/strict-bundled-fixture"; mkdir -m 700 "$root"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$root" --pattern omp-linux-x64 --pattern linux-bundle-evidence.json
+          echo "$sha  $root/omp-linux-x64" | sha256sum -c -
+          test "$(wc -c < "$root/omp-linux-x64")" = "$size"
+          chmod 700 "$root/omp-linux-x64"
+      - name: Native GPUI and private test Secret Service dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake libssl-dev \
+            libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev \
+            libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev gnome-keyring dbus-x11 libsecret-1-0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.5.0"
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - name: Compile actual Studio and verify production remains gated
+        run: |
+          set -euo pipefail
+          cargo +stable test --locked --no-run --message-format=json > strict-linux-build.jsonl
+          mapfile -t paths < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="omp-studio" and .profile.test and .executable!=null)|.executable' strict-linux-build.jsonl | sort -u)
+          test "${#paths[@]}" = 1
+          printf 'STUDIO_TEST_BINARY=%s\n' "${paths[0]}" >> "$GITHUB_ENV"
+          "${paths[0]}" rpc::strict_runtime::tests --nocapture | tee strict-linux-gates.log
+          grep -F '6 passed; 0 failed' strict-linux-gates.log
+          "${paths[0]}" --ignored --exact rpc::strict_runtime::tests::actual_managed_strict_contract_rejects_fallback_and_forged_approvals --nocapture
+          "${paths[0]}" --ignored --exact rpc::strict_runtime::tests::refuses_modified_runtime_overlay_and_nonmanaged_profile --nocapture
+      - name: Exact released ELF through actual Rust adapter in private disposable D-Bus Secret Service
+        run: |
+          set -euo pipefail
+          vault="$(mktemp -d "$RUNNER_TEMP/omp-private-vault.XXXXXXXX")"
+          trap 'rm -rf -- "$vault"' EXIT
+          mkdir -m 700 "$vault"/{home,config,data,cache,runtime}
+          export HOME="$vault/home" XDG_CONFIG_HOME="$vault/config" XDG_DATA_HOME="$vault/data" XDG_CACHE_HOME="$vault/cache" XDG_RUNTIME_DIR="$vault/runtime"
+          export STUDIO_DISPOSABLE_HOSTED_PROBE=1 STUDIO_PRIVATE_DBUS_VAULT=1
+          unset NODE_ENV BUN_ENV
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            printf "%s" "ephemeral-synthetic-keyring-passphrase" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            gdbus introspect --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets >/dev/null
+            bun --no-env-file "$GITHUB_WORKSPACE/scripts/strict-adapter-bundled-linux-hosted.ts" "$RUNNER_TEMP/strict-bundled-fixture/omp-linux-x64" "$RUNNER_TEMP/strict-bundled-fixture/linux-bundle-evidence.json" "$STUDIO_TEST_BINARY" "$GITHUB_WORKSPACE/experiments/strict-adapter/verified-linux-test-artifact.json"
+          ' | tee strict-linux-positive.log
+          grep -F 'actual Linux release fixture exact ELF verified; production pin remains unavailable' strict-linux-positive.log
+          grep -F 'BUNDLED ADAPTER E2E VERIFIED' strict-linux-positive.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-release-adapter-test-logs
+          path: |
+            strict-linux-build.jsonl
+            strict-linux-gates.log
+            strict-linux-positive.log
+          retention-days: 7

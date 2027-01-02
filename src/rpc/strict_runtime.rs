@@ -676,7 +676,7 @@ struct Layout {
     natives: PathBuf,
     sterile: PathBuf,
     route: Option<RouteFingerprint>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     fixture_proxy_port: Option<u16>,
 }
 impl Layout {
@@ -691,7 +691,7 @@ impl Layout {
             natives: root.join("natives"),
             sterile: root.join("sterile"),
             route: None,
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, any(windows, target_os = "linux")))]
             fixture_proxy_port: None,
             root,
         }
@@ -1092,10 +1092,19 @@ impl Profile {
         ] {
             cmd.env(key, child_path(path)?);
         }
+        // Disposable hosted Linux fixture only, private D-Bus Secret Service.
+        // Production Linux is disabled, and never receives a fixture bus.
+        #[cfg(all(test, target_os = "linux"))]
+        if disposable_hosted() {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Failure::Launch)?;
+            let address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").ok_or(Failure::Launch)?;
+            cmd.env("XDG_RUNTIME_DIR", runtime)
+                .env("DBUS_SESSION_BUS_ADDRESS", address);
+        }
         if strict {
             cmd.env(PROFILE_ENV, &self.manifest.id);
         }
-        #[cfg(all(test, windows))]
+        #[cfg(all(test, any(windows, target_os = "linux")))]
         if rpc {
             if let Some(port) = self.layout.fixture_proxy_port {
                 let proxy = format!("http://127.0.0.1:{port}");
@@ -1147,14 +1156,35 @@ impl Profile {
 // Hosted-only proxy for the actual bundled E2E. Model route files now
 // come from the real explicitly selected managed route writer, not a special
 // fixture overlay exception. No production code inherits these proxy values.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 fn disposable_hosted() -> bool {
-    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+    let base = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
         && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
-        && std::env::var("RUNNER_OS").as_deref() == Ok("Windows")
-        && std::env::var("STUDIO_DISPOSABLE_HOSTED_PROBE").as_deref() == Ok("1")
+        && std::env::var("STUDIO_DISPOSABLE_HOSTED_PROBE").as_deref() == Ok("1");
+    if !base {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("RUNNER_OS").as_deref() == Ok("Windows")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let temp =
+            std::env::var_os("RUNNER_TEMP").and_then(|p| PathBuf::from(p).canonicalize().ok());
+        let runtime =
+            std::env::var_os("XDG_RUNTIME_DIR").and_then(|p| PathBuf::from(p).canonicalize().ok());
+        let scope = temp.zip(runtime).is_some_and(|(temp, runtime)| {
+            runtime.starts_with(&temp) && runtime != temp && private_existing(&runtime).is_ok()
+        });
+        std::env::var("RUNNER_OS").as_deref() == Ok("Linux")
+            && std::env::var("STUDIO_PRIVATE_DBUS_VAULT").as_deref() == Ok("1")
+            && std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|a| a.starts_with("unix:"))
+            && scope
+    }
 }
-#[cfg(all(test, windows))]
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
 impl Profile {
     fn install_bundled_fixture_proxy(&mut self, port: u16, proxy_port: u16) -> Result<()> {
         if !disposable_hosted()
