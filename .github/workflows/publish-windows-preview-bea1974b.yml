@@ -1,0 +1,113 @@
+name: Publish exact verified 0.1.12 Windows preview
+on:
+  push:
+    branches: [publish-windows-preview-bea1974b]
+    paths: [".github/workflows/publish-windows-preview-bea1974b.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: publish-windows-preview-bea1974b
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'linzhelan/omp-studio-rust' && github.ref == 'refs/heads/publish-windows-preview-bea1974b' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: linzhelan/omp-studio-rust
+      EXPECTED_SHA: bea1974b34e916a3fc2a55eb8dfb7a63f235b131
+      WINDOWS_RUN: "53299106397"
+      LINUX_RUN: "53299106277"
+      ARTIFACT_ID: "18467475178"
+      ARTIFACT_SHA256: a91b50cadae5aee9d8010350aae64872371c338d5d641e4ce9f0d5e7936d3716
+      ARTIFACT_BYTES: "414897245"
+      PACKAGE_ZIP_SHA256: 534eb77ea347c4a82df3ac038a7e5c482b6208b69d905003745999acaffcc2cf
+      PACKAGE_ZIP_BYTES: "209610324"
+      RELEASE_TAG: windows-preview-bea1974b
+    steps:
+      - name: Verify and publish the exact previously tested artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_main() {
+            test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED_SHA"
+          }
+          check_main
+          for spec in "windows.yml:$WINDOWS_RUN" "linux.yml:$LINUX_RUN"; do
+            workflow="${spec%%:*}"
+            run="${spec#*:}"
+            gh api --method GET "repos/$GH_REPO/actions/workflows/$workflow/runs" \
+              -f branch=main -f head_sha="$EXPECTED_SHA" -f event=push -f per_page=20 > "$RUNNER_TEMP/$(basename "$workflow").json"
+            python3 - "$RUNNER_TEMP/$(basename "$workflow").json" "$run" <<'PY'
+          import json, os, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          same = [r for r in data["workflow_runs"] if r["head_sha"] == os.environ["EXPECTED_SHA"] and r["head_branch"] == "main" and r["event"] == "push"]
+          same.sort(key=lambda r: r["created_at"], reverse=True)
+          assert same and str(same[0]["id"]) == sys.argv[2]
+          assert same[0]["status"] == "completed" and same[0]["conclusion"] == "success"
+          print("Exact latest successful main run verified:", sys.argv[2])
+          PY
+          done
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/preview-artifact.json"
+          python3 - "$RUNNER_TEMP/preview-artifact.json" <<'PY'
+          import json, os, sys
+          a = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert str(a["id"]) == os.environ["ARTIFACT_ID"] and a["name"] == "OMP-Studio-Windows-x64"
+          assert not a["expired"] and a["digest"] == "sha256:" + os.environ["ARTIFACT_SHA256"]
+          assert str(a["size_in_bytes"]) == os.environ["ARTIFACT_BYTES"]
+          r = a["workflow_run"]
+          assert str(r["id"]) == os.environ["WINDOWS_RUN"] and r["head_branch"] == "main"
+          assert r["head_sha"] == os.environ["EXPECTED_SHA"]
+          print("Exact tested artifact metadata verified")
+          PY
+          work="$(mktemp -d "$RUNNER_TEMP/omp-preview-XXXXXXXX")"
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$work/artifact.zip"
+          test "$(stat -c %s "$work/artifact.zip")" = "$ARTIFACT_BYTES"
+          printf '%s  %s\n' "$ARTIFACT_SHA256" "$work/artifact.zip" | sha256sum -c -
+          python3 - "$work" <<'PY'
+          import hashlib, os, pathlib, re, shutil, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          required = {"OMP-Studio-Windows-x64.msi", "OMP-Studio-Windows-x64.zip", "SHA256SUMS.txt"}
+          permitted = required | {"PORTABLE-SHA256.txt"}
+          out = root / "release"
+          out.mkdir()
+          with zipfile.ZipFile(root / "artifact.zip") as z:
+              entries = z.infolist()
+              assert len(entries) == len({e.filename for e in entries})
+              assert required.issubset({e.filename for e in entries})
+              assert {e.filename for e in entries}.issubset(permitted)
+              for e in entries:
+                  assert not e.is_dir() and e.file_size <= 450_000_000
+                  if e.filename in required:
+                      with z.open(e) as src, (out / e.filename).open("xb") as dst:
+                          shutil.copyfileobj(src, dst, 1024 * 1024)
+          manifest = {}
+          for line in (out / "SHA256SUMS.txt").read_text(encoding="utf-8-sig").splitlines():
+              match = re.fullmatch(r"([a-fA-F0-9]{64})  (OMP-Studio-Windows-x64\.(?:zip|msi))", line)
+              assert match and match[2] not in manifest
+              manifest[match[2]] = match[1].lower()
+          assert set(manifest) == required - {"SHA256SUMS.txt"}
+          assert manifest["OMP-Studio-Windows-x64.zip"] == os.environ["PACKAGE_ZIP_SHA256"]
+          assert str((out / "OMP-Studio-Windows-x64.zip").stat().st_size) == os.environ["PACKAGE_ZIP_BYTES"]
+          for name, digest in manifest.items():
+              with (out / name).open("rb") as f:
+                  assert hashlib.file_digest(f, "sha256").hexdigest() == digest
+              print(name, (out / name).stat().st_size, digest)
+          PY
+          check_main
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing replacement." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            "$work/release/OMP-Studio-Windows-x64.msi" \
+            "$work/release/OMP-Studio-Windows-x64.zip" \
+            "$work/release/SHA256SUMS.txt" \
+            --repo "$GH_REPO" --target "$EXPECTED_SHA" \
+            --title "OMP Studio Rust 0.1.12 Windows Preview" --prerelease --generate-notes
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName,targetCommitish,isPrerelease,isDraft,assets,url
