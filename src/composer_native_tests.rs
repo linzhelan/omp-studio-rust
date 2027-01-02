@@ -201,14 +201,61 @@ fn native_studio_submit_marked_input_probe() {
     );
 }
 
+#[cfg(windows)]
+fn native_divider_drag(x: f32, y: f32, scale: f32) -> Result<()> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, name: *const u16) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    let title: Vec<u16> = "Studio native shortcut/layout probe"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let lparam = |logical_x: f32| {
+        let physical_x = (logical_x * scale).round() as u16;
+        let physical_y = (y * scale).round() as u16;
+        (u32::from(physical_x) | (u32::from(physical_y) << 16)) as isize
+    };
+    // Native Win32 messages must target only the test's own window.
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        ensure!(!hwnd.is_null(), "own divider probe HWND not found");
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        ensure!(pid == std::process::id(), "divider HWND not owned by test");
+        ensure!(
+            PostMessageW(hwnd, 0x0200, 0, lparam(x)) != 0,
+            "WM_MOUSEMOVE"
+        );
+        ensure!(
+            PostMessageW(hwnd, 0x0201, 1, lparam(x)) != 0,
+            "WM_LBUTTONDOWN"
+        );
+        for delta in [8., 20., 58.] {
+            ensure!(
+                PostMessageW(hwnd, 0x0200, 1, lparam(x + delta)) != 0,
+                "WM_MOUSEMOVE pressed"
+            );
+        }
+        ensure!(
+            PostMessageW(hwnd, 0x0202, 0, lparam(x + 58.)) != 0,
+            "WM_LBUTTONUP"
+        );
+    }
+    Ok(())
+}
+
 /// Run only with a disposable project/profile; drives the real Studio window
 /// instead of invoking Studio::shortcut directly, so GPUI key propagation,
 /// editor-specific actions and terminal focus are exercised.
+#[cfg(windows)]
 #[test]
 #[ignore = "run only in a fresh isolated native GUI test profile"]
 fn native_studio_shortcuts_layout_probe() {
     use super::{Chat, Files, History, Settings};
-    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
 
     let root = PathBuf::from(
         std::env::var_os("OMP_STUDIO_SHORTCUT_TEST_ROOT")
@@ -304,14 +351,7 @@ fn native_studio_shortcuts_layout_probe() {
                     ensure!(fit.right.is_some(),"right panel did not fit");
                     let x=fit.left+2.;
                     let y=f32::from(v.height)/2.;
-                    let from=point(px(x),px(y));
-                    // Target actual divider bounds through GPUI mouse dispatch.
-                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:from,..Default::default()}),cx);
-                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent{button:MouseButton::Left,position:from,click_count:1,..Default::default()}),cx);
-                    for delta in [8.,20.,58.] {
-                        w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:point(px(x+delta),px(y)),pressed_button:Some(MouseButton::Left),..Default::default()}),cx);
-                    }
-                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent{button:MouseButton::Left,position:point(px(x+58.),px(y)),click_count:1,..Default::default()}),cx);
+                    native_divider_drag(x, y, w.scale_factor())?;
                     Ok(())
                 })??;
                 Timer::after(Duration::from_millis(250)).await;
