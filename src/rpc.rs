@@ -3,11 +3,11 @@
 #[cfg(test)]
 #[path = "rpc/agent_smoke.rs"]
 mod agent_smoke;
+#[path = "rpc/native_entries.rs"]
+mod native_entries;
 #[cfg(test)]
 #[path = "rpc/recovery.rs"]
 mod recovery;
-#[path = "rpc/native_entries.rs"]
-mod native_entries;
 pub use native_entries::{EntryPage, EntrySelection};
 #[path = "rpc/native_fork.rs"]
 mod native_fork;
@@ -562,7 +562,9 @@ impl Agent {
     }
     pub fn send(&mut self, mut value: V) -> Result<()> {
         ensure!(
-            !self.stdout_closed && self.child_exit.is_none() && !self.stopping.load(Ordering::Acquire),
+            !self.stdout_closed
+                && self.child_exit.is_none()
+                && !self.stopping.load(Ordering::Acquire),
             "OMP 已断开"
         );
         let kind = string(&value["type"]).to_owned();
@@ -689,7 +691,9 @@ impl Agent {
             native_fork::verify_origin(&header, origin)?;
         }
         ensure!(
-            self.expected_native_file.as_ref().is_none_or(|expected| expected == &file),
+            self.expected_native_file
+                .as_ref()
+                .is_none_or(|expected| expected == &file),
             "OMP 原生会话文件发生变化，已断开以保护历史"
         );
         if let Some(saved) = &s.native_session_file {
@@ -730,7 +734,10 @@ impl Agent {
                 // Canonical equivalence is allowed once the file is created.
                 ensure!(
                     &path == previous
-                        || path.canonicalize().ok().zip(previous.canonicalize().ok())
+                        || path
+                            .canonicalize()
+                            .ok()
+                            .zip(previous.canonicalize().ok())
                             .is_some_and(|(a, b)| a == b),
                     "OMP 更改了原生会话路径，已断开"
                 );
@@ -750,7 +757,9 @@ impl Agent {
             );
         }
         if self.require_existing_journal && self.expected_native_file.is_none() {
-            bail!("本地已有对话记录，但未找到可核验的 OMP 原生会话文件；为避免把历史误当作仍在模型上下文中，未恢复或发送任务。请恢复原 OMP 会话文件/配置目录，或显式新建对话并检查、复制需要的内容");
+            bail!(
+                "本地已有对话记录，但未找到可核验的 OMP 原生会话文件；为避免把历史误当作仍在模型上下文中，未恢复或发送任务。请恢复原 OMP 会话文件/配置目录，或显式新建对话并检查、复制需要的内容"
+            );
         }
         Ok(())
     }
@@ -849,12 +858,16 @@ impl Agent {
         if !self.state.partial.is_empty() {
             s.add("未完成的回复", std::mem::take(&mut self.state.partial));
         }
-        let never_sent = self.waiting.iter().filter(|value| {
-            matches!(
-                string(&value["type"]),
-                "prompt" | "abort_and_prompt" | "steer" | "follow_up" | "resume"
-            )
-        }).count();
+        let never_sent = self
+            .waiting
+            .iter()
+            .filter(|value| {
+                matches!(
+                    string(&value["type"]),
+                    "prompt" | "abort_and_prompt" | "steer" | "follow_up" | "resume"
+                )
+            })
+            .count();
         if never_sent > 0 {
             s.add("错误", format!("有 {never_sent} 条任务仍在启动队列，确定未写入 RPC；未自动重发。请从本地记录检查并复制需要的原文。"));
         }

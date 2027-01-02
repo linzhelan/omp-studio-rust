@@ -35,3 +35,9 @@ python3 scripts/rpc-recovery-smoke.py /path/to/omp-linux-x64 \
   --sha256 736190070275a4980d27e595ff63cb6a395e4ee938f8d2ab64dff0950708801f \
   --studio-test-binary /path/to/compiled/omp_studio_test
 ```
+
+### 实际修复后验收（独立分支）
+
+- 完整 GPUI Studio Linux 测试目标基于源码提交 `b0de6c5c541db5c122f93b550bb4651f1b6dddcc` 实际编译和链接；[GitHub Actions run 53224650062 / job 164823237603](https://github.com/linzhelan/omp-studio-rust/actions/runs/53224650062/job/164823237603) 成功。常规套件 **168 passed / 0 failed / 11 ignored**；独立真实 synthetic subprocess recovery **1 passed** (0.52s)；官方固定 OMP v19.9.2 本地回环恢复 **1 passed** (1.84s)。固定资产大小和 SHA-256 检验成功；真实测试明确打印 exactly 2 explicit loopback model requests，未发生自动重发、误发到空历史或审批自动答复。
+- 本地恢复执行器后，用已格式化的同一 Rust RPC 代码、实际 Session 数据类型及独立文本-only media stand-in 编译小型回归 harness，避免重复重建 GPUI。实际合成崩溃恢复 **1/1** (0.61s)，真实官方 OMP 恢复 **1/1** (4.26s)，不涉及媒体的默认 RPC 回归 **19 passed / 0 failed**（8 个需夹具的测试 ignored、1 个媒体测试排除）；真实完整/历史节点/修改分支三项原生回归 **3 passed / 0 failed** (10.64s)。原生分支源文件、正确上下文和用量保护仍通过。完整 Studio 的媒体等普通测试由上述真实 hosted 完整套件覆盖。
+- `cargo fmt --check` 与 `git diff --check` 本地通过。随后格式化调整不改变上述 Rust 语义。未进行 Windows 真实崩溃 GUI 点击测试，亦不声称跨 OMP 版本、损坏 journal、并发外部文件篡改或突然断电情况下所有已发生副作用可恢复。

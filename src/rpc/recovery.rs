@@ -7,7 +7,10 @@ fn wait_ready(a: &mut Agent, s: &mut Session) {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         a.poll(s).expect("native connection");
-        assert!(a.state.requests.is_empty(), "unexpected approval; not answered");
+        assert!(
+            a.state.requests.is_empty(),
+            "unexpected approval; not answered"
+        );
         if a.state.ready && !a.state.busy && a.state.pending.is_empty() {
             return;
         }
@@ -34,7 +37,10 @@ fn wait_turn(a: &mut Agent, s: &mut Session) {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         a.poll(s).expect("fixture turn");
-        assert!(a.state.requests.is_empty(), "unexpected approval; not answered");
+        assert!(
+            a.state.requests.is_empty(),
+            "unexpected approval; not answered"
+        );
         if !a.state.busy && a.state.settled_count > 0 && a.state.pending.is_empty() {
             return;
         }
@@ -108,7 +114,10 @@ for line in sys.stdin:
     };
     let mut a = Agent::start(runtime, &s).unwrap();
     wait_ready(&mut a, &mut s);
-    assert!(s.native_session_file.is_none(), "lazy path is not a binding");
+    assert!(
+        s.native_session_file.is_none(),
+        "lazy path is not a binding"
+    );
     send(&mut a, &mut s, "EXPLICIT_FIRST");
     let error = wait_failure(&mut a, &mut s);
     assert!(error.contains("OMP 已退出"), "{error}");
@@ -136,7 +145,10 @@ for line in sys.stdin:
     assert_eq!(s.native_session_file.as_ref(), Some(&file));
     let count = fs::read_to_string(project.join("prompts.log")).unwrap();
     assert_eq!(count.lines().count(), 2);
-    assert_eq!(serde_json::from_str::<V>(count.lines().nth(1).unwrap()).unwrap(), "EXPLICIT_AFTER_RECONNECT");
+    assert_eq!(
+        serde_json::from_str::<V>(count.lines().nth(1).unwrap()).unwrap(),
+        "EXPLICIT_AFTER_RECONNECT"
+    );
     drop(a);
     let launches = fs::read(project.join("launches.log")).unwrap();
     fs::rename(&file, project.join("backup-fixture.jsonl")).unwrap();
@@ -146,8 +158,12 @@ for line in sys.stdin:
     // Same path but wrong native header is also rejected before spawn.
     fs::write(
         &file,
-        format!("{}\n", json!({"type":"session","id":uuid::Uuid::new_v4().to_string(),"cwd":project})),
-    ).unwrap();
+        format!(
+            "{}\n",
+            json!({"type":"session","id":uuid::Uuid::new_v4().to_string(),"cwd":project})
+        ),
+    )
+    .unwrap();
     assert!(Agent::start(runtime, &s).is_err());
     assert_eq!(fs::read(project.join("launches.log")).unwrap(), launches);
     fs::remove_file(&file).unwrap();
@@ -160,9 +176,17 @@ for line in sys.stdin:
     send(&mut a, &mut legacy, "MUST_NOT_FORWARD_TO_EMPTY_CONTEXT");
     let error = wait_failure(&mut a, &mut legacy);
     assert!(error.contains("未找到可核验"), "{error}");
-    assert!(legacy.messages.iter().any(|m| m.text.contains("确定未写入 RPC")));
+    assert!(
+        legacy
+            .messages
+            .iter()
+            .any(|m| m.text.contains("确定未写入 RPC"))
+    );
     assert!(legacy.native_session_file.is_none());
-    assert_eq!(fs::read_to_string(project.join("prompts.log")).unwrap(), count);
+    assert_eq!(
+        fs::read_to_string(project.join("prompts.log")).unwrap(),
+        count
+    );
     drop(a);
     // A genuinely new session can connect lazily, but cannot publish success
     // from modern OMP if it claims to invoke an agent without saving a journal.
@@ -189,22 +213,34 @@ fn official_local_journal_binding_and_crash_recovery() {
     let project = PathBuf::from(std::env::var("OMP_RECOVERY_TEST_PROJECT").unwrap());
     let project = project.canonicalize().unwrap();
     let root = project.parent().unwrap();
-    assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), project);
     assert_eq!(
-        PathBuf::from(std::env::var("PI_CODING_AGENT_DIR").unwrap()).canonicalize().unwrap(),
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        project
+    );
+    assert_eq!(
+        PathBuf::from(std::env::var("PI_CODING_AGENT_DIR").unwrap())
+            .canonicalize()
+            .unwrap(),
         root.join("agent").canonicalize().unwrap()
     );
     assert_eq!(
-        PathBuf::from(std::env::var("HOME").unwrap()).canonicalize().unwrap(),
+        PathBuf::from(std::env::var("HOME").unwrap())
+            .canonicalize()
+            .unwrap(),
         root.join("home").canonicalize().unwrap()
     );
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         assert_eq!(std::env::var(key).unwrap(), "http://127.0.0.1:9");
     }
-    let port: u16 = std::env::var("OMP_RECOVERY_FIXTURE_PORT").unwrap().parse().unwrap();
+    let port: u16 = std::env::var("OMP_RECOVERY_FIXTURE_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let models = fs::read_to_string(root.join("agent/models.yml")).unwrap();
-    assert!(models.contains(&format!("baseUrl: http://127.0.0.1:{port}/v1"))
-        && models.contains("auth: none"));
+    assert!(
+        models.contains(&format!("baseUrl: http://127.0.0.1:{port}/v1"))
+            && models.contains("auth: none")
+    );
     let mut s = Session {
         project,
         id: uuid::Uuid::new_v4().to_string(),
@@ -215,15 +251,24 @@ fn official_local_journal_binding_and_crash_recovery() {
     let mut a = Agent::start(&runtime, &s).unwrap();
     wait_ready(&mut a, &mut s);
     let announced = PathBuf::from(&a.state.session_file);
-    assert!(!announced.exists(), "official lazy journal fixture must be new");
+    assert!(
+        !announced.exists(),
+        "official lazy journal fixture must be new"
+    );
     assert!(s.native_session_file.is_none());
     send(&mut a, &mut s, "RECOVERY_FIXTURE_FIRST");
     wait_turn(&mut a, &mut s);
     let bound = announced.canonicalize().expect("actual native journal");
     assert_eq!(s.native_session_file.as_ref(), Some(&bound));
-    assert!(s.messages.iter().any(|m| m.text.contains("Studio connected.")));
+    assert!(
+        s.messages
+            .iter()
+            .any(|m| m.text.contains("Studio connected."))
+    );
     let messages = |file: &PathBuf| {
-        fs::read_to_string(file).unwrap().lines()
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
             .filter_map(|line| serde_json::from_str::<V>(line).ok())
             .filter(|entry| entry["type"] == "message")
             .collect::<Vec<_>>()
@@ -237,8 +282,15 @@ fn official_local_journal_binding_and_crash_recovery() {
     let mut a = Agent::start(&runtime, &s).unwrap();
     wait_ready(&mut a, &mut s);
     assert_eq!(a.state.session_id, s.id);
-    assert_eq!(PathBuf::from(&a.state.session_file).canonicalize().unwrap(), bound);
-    assert_eq!(messages(&bound), before, "no automatic replay after reconnect");
+    assert_eq!(
+        PathBuf::from(&a.state.session_file).canonicalize().unwrap(),
+        bound
+    );
+    assert_eq!(
+        messages(&bound),
+        before,
+        "no automatic replay after reconnect"
+    );
     send(&mut a, &mut s, "RECOVERY_FIXTURE_SECOND");
     wait_turn(&mut a, &mut s);
     let after = messages(&bound);
@@ -246,7 +298,10 @@ fn official_local_journal_binding_and_crash_recovery() {
     assert_eq!(&after[..2], before.as_slice());
     drop(a);
     fs::rename(&bound, bound.with_extension("removed-fixture")).unwrap();
-    assert!(Agent::start(&runtime, &s).is_err(), "bound journal must never be silently recreated");
+    assert!(
+        Agent::start(&runtime, &s).is_err(),
+        "bound journal must never be silently recreated"
+    );
     let mut legacy = s.clone();
     legacy.native_session_file = None;
     let mut a = Agent::start(&runtime, &legacy).unwrap();
@@ -255,5 +310,7 @@ fn official_local_journal_binding_and_crash_recovery() {
     assert!(error.contains("未找到可核验"), "{error}");
     assert!(legacy.native_session_file.is_none());
     assert_eq!(a.state.settled_count, 0);
-    eprintln!("Verified real lazy binding, abrupt crash, same ID/path and native records, explicit second prompt, and fail-closed missing/legacy journal.");
+    eprintln!(
+        "Verified real lazy binding, abrupt crash, same ID/path and native records, explicit second prompt, and fail-closed missing/legacy journal."
+    );
 }

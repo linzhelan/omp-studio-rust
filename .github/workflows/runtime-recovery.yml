@@ -35,6 +35,8 @@ jobs:
           key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-studio-v1-
+      - name: Formatting
+        run: cargo +stable fmt --check
       - name: Compile actual Studio test binary
         shell: bash
         run: |
