@@ -5,3 +5,5 @@ experiments/omp-v19.9.2-vault-bootstrap/** text eol=lf
 .github/workflows/experimental-vault-bootstrap-windows.yml text eol=lf
 experiments/omp-v19.9.2-strict-runtime/** text eol=lf
 .github/workflows/experimental-strict-runtime-windows.yml text eol=lf
+experiments/omp-v19.9.2-strict-rpc/** text eol=lf
+.github/workflows/experimental-strict-rpc-windows.yml text eol=lf
