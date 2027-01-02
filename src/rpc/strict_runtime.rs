@@ -21,11 +21,12 @@ use zeroize::{Zeroize, Zeroizing};
 #[path = "strict_wire.rs"]
 mod wire;
 #[allow(unused_imports)]
-pub(crate) use wire::{Approval, Event, StrictSession};
+pub(crate) use wire::{Approval, EditPreview, Event, StrictSession};
 
 const PROFILE_ENV: &str = "OMP_STUDIO_STRICT_PROFILE_ID";
 const ROOT_NAME: &str = "strict-managed-v1";
 const ROOT_NAME_V2: &str = "strict-managed-v2";
+const ROOT_NAME_V3: &str = "strict-managed-v3";
 #[cfg(windows)]
 #[path = "strict_acl.rs"]
 mod strict_acl;
@@ -129,8 +130,23 @@ impl VaultProtocol {
         args
     }
 }
+/// Separate host session/storage scope. Native vault status remains v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeMode {
+    ReadWrite,
+    ExactEditV3,
+}
+impl RuntimeMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "v2 文件读写",
+            Self::ExactEditV3 => "v3 精确编辑",
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct ReleasePin {
+    mode: RuntimeMode,
     release: &'static str,
     source_commit: &'static str,
     file_name: &'static str,
@@ -142,12 +158,27 @@ struct ReleasePin {
     vault_lifecycle_reviewed: bool,
     protocol: VaultProtocol,
 }
+impl ReleasePin {
+    fn scope_root(self) -> &'static str {
+        match self.mode {
+            RuntimeMode::ReadWrite => self.protocol.root_name(),
+            RuntimeMode::ExactEditV3 => ROOT_NAME_V3,
+        }
+    }
+    fn manifest_schema(self) -> u8 {
+        match self.mode {
+            RuntimeMode::ReadWrite => self.protocol.manifest_schema(),
+            RuntimeMode::ExactEditV3 => 4,
+        }
+    }
+}
 // Deliberately reviewed experimental, UNSIGNED Phase14 prerelease.
 // Native 53236226078 (both packaged OS), baseline host 53236828001,
 // optimized host 53237516612, explicit promotion 53238037040.
 // Only the dedicated-v2 Windows x64 release is selected. No v1/global/
 // stock fallback, no migration, no config/env/debug/latest override.
 const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
+    mode: RuntimeMode::ReadWrite,
     release: "experimental-omp-v19.9.2-strict-phase14",
     source_commit: "11a7a7ea65c56281d63f6ec72007992420fcb251",
     file_name: "omp-dedicated-v2-windows-x64.exe",
@@ -163,6 +194,25 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 });
+// Exact unsigned ephemeral marker27 artifact, never a production/release pin.
+#[cfg(all(test, windows))]
+const V3_WINDOWS_FIXTURE_PIN: ReleasePin = ReleasePin {
+    mode: RuntimeMode::ExactEditV3,
+    release: "fixture-only-phase17-exact-once",
+    source_commit: "36ccb299434ee461fa3a13d80471ec1be97802bd",
+    file_name: "omp-fixture-v3-windows-x64.exe",
+    asset_name: "omp-windows-x64.exe",
+    release_url: "",
+    size: 394761216,
+    sha256: [
+        0x04, 0x3b, 0x83, 0xe2, 0x56, 0x39, 0x72, 0xde, 0xb9, 0x10, 0x6b, 0x0a, 0xb3, 0x64, 0xf3,
+        0xc0, 0xf2, 0x39, 0xde, 0x25, 0x89, 0x90, 0x1e, 0x51, 0xef, 0x8b, 0x7d, 0xcf, 0xef, 0x72,
+        0x20, 0xae,
+    ],
+    published_provenance_reviewed: false,
+    vault_lifecycle_reviewed: false,
+    protocol: VaultProtocol::DedicatedV2,
+};
 // Exact Phase14 Windows x64 release plus integrated native GUI review:
 // source 5c2b8ed935bc564287666bbb5542d62778d5fc06, actual hosted
 // run 53239803159. This is a compile-time release decision, not a user,
@@ -173,27 +223,55 @@ const fn reviewed_gui_build(reviewed: bool, windows_x64: bool, test_fixture: boo
 }
 const REVIEWED_GUI_PLATFORM: bool = cfg!(all(windows, target_arch = "x86_64"));
 const GUI_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(test));
+// Distinct compile-time install and launch decisions. Neither is enabled.
+const V3_INSTALL_ENABLE: bool = false;
+const V3_GUI_ENABLE: bool = reviewed_gui_build(false, REVIEWED_GUI_PLATFORM, cfg!(test));
+// Replaced only after separately verified nonlatest promotion; still gated.
+const REVIEWED_WINDOWS_X64_V3: Option<ReleasePin> = None;
 fn reviewed_pin() -> Result<ReleasePin> {
+    reviewed_pin_for(RuntimeMode::ReadWrite)
+}
+fn reviewed_pin_for(mode: RuntimeMode) -> Result<ReleasePin> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Failure::Disabled);
     }
-    APPROVED_WINDOWS_X64
-        .filter(|r| {
+    let pin = match mode {
+        RuntimeMode::ReadWrite => APPROVED_WINDOWS_X64,
+        RuntimeMode::ExactEditV3 => REVIEWED_WINDOWS_X64_V3,
+    };
+    pin.filter(|r| {
             r.published_provenance_reviewed
                 && r.vault_lifecycle_reviewed
                 && r.protocol == VaultProtocol::DedicatedV2
+                && r.mode == mode
         })
         .ok_or(Failure::Disabled)
 }
-fn approved_release() -> Result<ReleasePin> {
-    if !GUI_ENABLE {
+fn install_pin_for(mode: RuntimeMode) -> Result<ReleasePin> {
+    if mode == RuntimeMode::ExactEditV3 && !V3_INSTALL_ENABLE {
         return Err(Failure::Disabled);
     }
-    reviewed_pin()
+    reviewed_pin_for(mode)
+}
+fn approved_release() -> Result<ReleasePin> {
+    approved_release_for(RuntimeMode::ReadWrite)
+}
+fn approved_release_for(mode: RuntimeMode) -> Result<ReleasePin> {
+    let enabled = match mode {
+        RuntimeMode::ReadWrite => GUI_ENABLE,
+        RuntimeMode::ExactEditV3 => V3_GUI_ENABLE,
+    };
+    if !enabled {
+        return Err(Failure::Disabled);
+    }
+    install_pin_for(mode)
 }
 #[derive(Clone, Copy)]
 pub(crate) struct RuntimeRelease(ReleasePin);
 impl RuntimeRelease {
+    pub(crate) fn mode(self) -> RuntimeMode {
+        self.0.mode
+    }
     pub(crate) fn tag(self) -> &'static str {
         self.0.release
     }
@@ -206,7 +284,7 @@ impl RuntimeRelease {
     pub(crate) fn managed_destination_label(self) -> String {
         format!(
             "{}/runtime/{}",
-            self.0.protocol.root_name(),
+            self.0.scope_root(),
             self.0.file_name
         )
     }
@@ -229,10 +307,16 @@ impl RuntimeRelease {
     }
 }
 pub(crate) fn reviewed_runtime_release() -> Option<RuntimeRelease> {
-    reviewed_pin().ok().map(RuntimeRelease)
+    reviewed_runtime_release_for(RuntimeMode::ReadWrite)
+}
+pub(crate) fn reviewed_runtime_release_for(mode: RuntimeMode) -> Option<RuntimeRelease> {
+    install_pin_for(mode).ok().map(RuntimeRelease)
 }
 pub(crate) fn production_available() -> bool {
-    approved_release().is_ok()
+    production_available_for(RuntimeMode::ReadWrite)
+}
+pub(crate) fn production_available_for(mode: RuntimeMode) -> bool {
+    approved_release_for(mode).is_ok()
 }
 pub(crate) fn availability_text() -> &'static str {
     if production_available() {
@@ -600,7 +684,7 @@ impl Runtime {
 fn installed_with_pin(studio_home: &Path, pin: ReleasePin) -> RuntimeInstallState {
     let result = (|| -> Result<RuntimeInstallState> {
         let studio = canonical_dir(studio_home)?;
-        let base = studio.join(pin.protocol.root_name());
+        let base = studio.join(pin.scope_root());
         let dir = base.join("runtime");
         for p in [&base, &dir] {
             match fs::symlink_metadata(p) {
@@ -640,7 +724,7 @@ fn install_with_pin(
         RuntimeInstallState::Rejected => return Err(Failure::Identity),
         RuntimeInstallState::Missing => {}
     }
-    let base = studio.join(pin.protocol.root_name());
+    let base = studio.join(pin.scope_root());
     private_dir_for(&base, pin.protocol)?;
     let dir = base.join("runtime");
     private_dir_for(&dir, pin.protocol)?;
@@ -1194,7 +1278,10 @@ pub(crate) struct Manager {
 impl Manager {
     /// Independent install-only gate. No credential or process execution.
     pub(crate) fn installed_state(studio_home: &Path) -> RuntimeInstallState {
-        reviewed_pin()
+        Self::installed_state_for(studio_home, RuntimeMode::ReadWrite)
+    }
+    pub(crate) fn installed_state_for(studio_home: &Path, mode: RuntimeMode) -> RuntimeInstallState {
+        install_pin_for(mode)
             .map(|pin| installed_with_pin(studio_home, pin))
             .unwrap_or(RuntimeInstallState::Rejected)
     }
@@ -1204,16 +1291,25 @@ impl Manager {
         studio_home: &Path,
         source_exe: &Path,
     ) -> Result<RuntimeInstallOutcome> {
-        install_with_pin(studio_home, source_exe, reviewed_pin()?)
+        Self::install_verified_for(studio_home, source_exe, RuntimeMode::ReadWrite)
+    }
+    pub(crate) fn install_verified_for(studio_home: &Path, source_exe: &Path, mode: RuntimeMode) -> Result<RuntimeInstallOutcome> {
+        install_with_pin(studio_home, source_exe, install_pin_for(mode)?)
     }
     /// The user-facing runtime option stays unavailable until an approved pin
     /// exists. No path/profile side effects or subprocess before this gate.
     pub(crate) fn production(studio_home: &Path) -> Result<Self> {
-        Self::at(studio_home, approved_release()?)
+        Self::production_for(studio_home, RuntimeMode::ReadWrite)
+    }
+    pub(crate) fn production_for(studio_home: &Path, mode: RuntimeMode) -> Result<Self> {
+        Self::at(studio_home, approved_release_for(mode)?)
     }
     fn at(studio_home: &Path, pin: ReleasePin) -> Result<Self> {
+        if pin.mode == RuntimeMode::ExactEditV3 && pin.protocol != VaultProtocol::DedicatedV2 {
+            return Err(Failure::Disabled);
+        }
         let studio = canonical_dir(studio_home)?;
-        let base = studio.join(pin.protocol.root_name());
+        let base = studio.join(pin.scope_root());
         private_existing_for(&base, pin.protocol, true)?;
         let runtime = Runtime::verify(&base, pin)?;
         Ok(Self {
@@ -1231,7 +1327,7 @@ impl Manager {
         let p = check_project(project, &self.studio)?;
         let route = RouteFiles::new(&selection)?.fingerprint;
         let id = fresh_id();
-        let schema = self.runtime.pin.protocol.manifest_schema();
+        let schema = self.runtime.pin.manifest_schema();
         Ok(BootstrapReview {
             manager: self,
             manifest: Manifest {
@@ -1277,7 +1373,7 @@ impl Manager {
             return Err(Failure::Profile);
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Failure::Profile)?;
-        if manifest.schema != self.runtime.pin.protocol.manifest_schema()
+        if manifest.schema != self.runtime.pin.manifest_schema()
             || manifest.id != id
             || manifest.release != self.runtime.pin.release
             || manifest.source_commit != self.runtime.pin.source_commit
@@ -1413,13 +1509,28 @@ impl Profile {
     }
     /// New distinct strict UUID, no automatic restored prompt or session
     /// fallback. Ordinary Studio Agent is never given this profile directory.
-    pub(crate) fn start_new_session(mut self) -> Result<StrictSession> {
+    pub(crate) fn start_new_session(self) -> Result<StrictSession> {
+        self.start_new_session_for(RuntimeMode::ReadWrite)
+    }
+    pub(crate) fn start_new_session_for(mut self, mode: RuntimeMode) -> Result<StrictSession> {
+        if self.manager.runtime.pin.mode != mode {
+            return Err(Failure::Disabled);
+        }
+        if mode == RuntimeMode::ExactEditV3 {
+            let pin = approved_release_for(mode)?;
+            if self.manager.runtime.pin.sha256 != pin.sha256 {
+                return Err(Failure::Identity);
+            }
+        }
         self.verify_status()?;
         #[cfg(all(test, windows))]
         if self.layout.fixture_proxy_port.is_some() {
             println!("hosted strict session final native vault status verified");
         }
-        wire::launch(self)
+        match mode {
+            RuntimeMode::ReadWrite => wire::launch(self),
+            RuntimeMode::ExactEditV3 => wire::launch_edit_production(self),
+        }
     }
     fn one_shot(
         &mut self,
@@ -2082,23 +2193,27 @@ pub(crate) struct WindowsGuiFixture {
     imported: std::sync::atomic::AtomicBool,
     denied: std::sync::atomic::AtomicBool,
     session_flow: bool,
+    edit_flow: bool,
     session_verified: std::sync::atomic::AtomicBool,
 }
 #[cfg(all(test, windows))]
 impl WindowsGuiFixture {
     pub(crate) fn new() -> Self {
-        Self::new_inner(false)
+        Self::new_inner(false, false)
     }
     pub(crate) fn new_for_session() -> Self {
-        Self::new_inner(true)
+        Self::new_inner(true, false)
     }
-    fn new_inner(session_flow: bool) -> Self {
+    pub(crate) fn new_for_edit_session() -> Self {
+        Self::new_inner(true, true)
+    }
+    fn new_inner(session_flow: bool, edit_flow: bool) -> Self {
         assert!(
             disposable_hosted(),
             "disposable hosted Windows runner required"
         );
         assert!(
-            !production_available(),
+            !production_available() && !production_available_for(RuntimeMode::ExactEditV3),
             "actual fixture cannot enable production"
         );
         let temp = PathBuf::from(std::env::var("RUNNER_TEMP").unwrap())
@@ -2117,7 +2232,11 @@ impl WindowsGuiFixture {
             .canonicalize()
             .unwrap();
         assert!(selected.starts_with(&temp));
-        let pin = reviewed_pin().expect("exact reviewed experimental release");
+        let pin = if edit_flow {
+            V3_WINDOWS_FIXTURE_PIN
+        } else {
+            reviewed_pin().expect("exact reviewed experimental release")
+        };
         let release = RuntimeRelease(pin);
         assert_eq!(
             std::env::var("OMP_STRICT_FIXTURE_SHA").unwrap(),
@@ -2140,7 +2259,7 @@ impl WindowsGuiFixture {
             .unwrap();
         assert!(port != 0 && proxy_port != 0 && port != proxy_port);
         assert_eq!(
-            Manager::installed_state(&studio),
+            installed_with_pin(&studio, pin),
             RuntimeInstallState::Missing
         );
         // Synthetic stock sentinel proves the dedicated installation never
@@ -2166,6 +2285,7 @@ impl WindowsGuiFixture {
             imported: std::sync::atomic::AtomicBool::new(false),
             denied: std::sync::atomic::AtomicBool::new(false),
             session_flow,
+            edit_flow,
             session_verified: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -2177,6 +2297,21 @@ impl WindowsGuiFixture {
     }
     pub(crate) fn selected_file(&self) -> &Path {
         &self.selected
+    }
+    pub(crate) fn release(&self) -> RuntimeRelease {
+        RuntimeRelease(self.pin)
+    }
+    pub(crate) fn installed_state(&self) -> RuntimeInstallState {
+        installed_with_pin(&self.studio, self.pin)
+    }
+    pub(crate) fn install_selected(&self, path: &Path) -> Result<RuntimeInstallOutcome> {
+        if !disposable_hosted() || path.canonicalize().map_err(|_| Failure::Identity)? != self.selected {
+            return Err(Failure::Identity);
+        }
+        install_with_pin(&self.studio, &self.selected, self.pin)
+    }
+    pub(crate) fn choose_profiles(&self) -> Result<ProfileChooser> {
+        ProfileChooser::with_pin(&self.studio, self.pin)
     }
     pub(crate) fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.port)
@@ -2198,7 +2333,7 @@ impl WindowsGuiFixture {
         // the next worker tries to reopen the reviewed profile.
         let profile_root = self
             .studio
-            .join(self.pin.protocol.root_name())
+            .join(self.pin.scope_root())
             .join("profiles")
             .join(id);
         plain(&profile_root.join("studio.lock"), false)?;
@@ -2216,7 +2351,12 @@ impl WindowsGuiFixture {
         );
         profile.install_bundled_fixture_proxy(self.port, self.proxy_port)?;
         println!("hosted strict session isolated fixture proxy verified");
-        let session = profile.start_new_session()?;
+        let session = if self.edit_flow {
+            profile.verify_status()?;
+            wire::launch_edit_fixture(profile)?
+        } else {
+            profile.start_new_session()?
+        };
         println!(
             "hosted strict session ready at {}ms",
             start.elapsed().as_millis()
@@ -2294,6 +2434,9 @@ impl WindowsGuiFixture {
     pub(crate) fn session_flow(&self) -> bool {
         self.session_flow
     }
+    pub(crate) fn edit_flow(&self) -> bool {
+        self.edit_flow
+    }
     pub(crate) fn uses_dedicated_vault(&self) -> bool {
         self.pin.protocol == VaultProtocol::DedicatedV2
     }
@@ -2324,7 +2467,12 @@ impl WindowsGuiFixture {
             && self
                 .session_verified
                 .load(std::sync::atomic::Ordering::Acquire)
-            && Manager::installed_state(&self.studio) == RuntimeInstallState::Verified
+            && installed_with_pin(&self.studio, self.pin) == RuntimeInstallState::Verified
+            && (!self.edit_flow
+                || fs::read_to_string(self.project.join("edit.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some("\u{feff}phase16 new\r\nsecond\r\n"))
             && fs::read(self.studio.join("omp.exe")).ok().as_deref()
                 == Some(b"synthetic ordinary runtime untouched")
             && !self.project.join("lost.txt").exists()

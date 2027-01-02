@@ -1,7 +1,7 @@
 //! Restricted future strict rpc-ui transport. The normal Agent's arbitrary
 //! command surface is deliberately not reused. Actual OMP phase9 lacks the
 //! positive ready marker required here; no packaged runtime is approved.
-use super::{Failure, Process, Profile, Result, TIMEOUT, VaultProtocol, child_path};
+use super::{Failure, Process, Profile, Result, RuntimeMode, TIMEOUT, VaultProtocol, child_path};
 use serde::Deserialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -21,8 +21,46 @@ const LOGICAL_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_CALLS: usize = 32;
 const MAX_TEXT: usize = 65536;
 const MAX_FILE: usize = 1024 * 1024;
+#[path = "strict_edit_contract.rs"]
+mod exact_edit;
+pub(crate) use exact_edit::EditPreview;
+use exact_edit::{EditArgs, ReadReceipt};
 
-fn args(profile: &Profile, session: &str) -> Vec<OsString> {
+// Mode is explicitly selected before launch; v3 never follows from v2's
+// vault/manifest version. The v3 constructor is test-fixture only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    ReadWrite,
+    ExactEditV3,
+}
+impl SessionMode {
+    fn tools(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read,write",
+            Self::ExactEditV3 => "read,write,strict_edit",
+        }
+    }
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::ReadWrite => &["read", "write"],
+            Self::ExactEditV3 => &["read", "write", "strict_edit"],
+        }
+    }
+    fn capability(self, protocol: VaultProtocol) -> u8 {
+        match self {
+            Self::ReadWrite => protocol.capability_version(),
+            Self::ExactEditV3 => 3,
+        }
+    }
+    fn marker(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "approved_file_read_write",
+            Self::ExactEditV3 => "approved_file_read_write_literal_edit",
+        }
+    }
+}
+
+fn args(profile: &Profile, session: &str, mode: SessionMode) -> Vec<OsString> {
     [
         "--mode",
         "rpc-ui",
@@ -30,7 +68,7 @@ fn args(profile: &Profile, session: &str) -> Vec<OsString> {
         session,
         "--no-tools",
         "--tools",
-        "read,write",
+        mode.tools(),
         "--approval-mode",
         "always-ask",
         "--untrusted-project",
@@ -61,10 +99,11 @@ struct ReadyMarker {
     active_tools: Vec<String>,
     key_storage: String,
 }
-fn tools_match(names: &[String]) -> bool {
-    names.len() == 2 && names.iter().any(|n| n == "read") && names.iter().any(|n| n == "write")
+fn tools_match(names: &[String], mode: SessionMode) -> bool {
+    let expected = mode.names();
+    names.len() == expected.len() && expected.iter().all(|name| names.iter().any(|n| n == *name))
 }
-fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
+fn ready(frame: &V, profile: &Profile, session: &str, mode: SessionMode) -> Result<usize> {
     if frame["type"] != "ready"
         || frame["protocolVersion"] != 1
         || frame["supportedProtocolVersions"] != json!([1, 2])
@@ -75,13 +114,13 @@ fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
     let cap: ReadyMarker =
         serde_json::from_value(frame["studioStrict"].clone()).map_err(|_| Failure::Capability)?;
     let protocol = profile.manager.runtime.pin.protocol;
-    if cap.capability_version != protocol.capability_version()
+    if cap.capability_version != mode.capability(protocol)
         || cap.profile_id != profile.manifest.id
-        || cap.mode != "approved_file_read_write"
+        || cap.mode != mode.marker()
         || cap.provider != profile.manifest.selection.provider
         || cap.model_id != profile.manifest.selection.model
         || cap.session_id != session
-        || !tools_match(&cap.active_tools)
+        || !tools_match(&cap.active_tools, mode)
         || cap.key_storage != protocol.key_storage()
     {
         return Err(Failure::Capability);
@@ -93,7 +132,7 @@ fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
         .map(|n| n.min(PHYSICAL_LIMIT))
         .ok_or(Failure::Capability)
 }
-fn state(frame: &V, profile: &mut Profile, session: &str) -> Result<()> {
+fn state(frame: &V, profile: &mut Profile, session: &str, mode: SessionMode) -> Result<()> {
     let d = &frame["data"];
     let names: Option<Vec<String>> = d["dumpTools"].as_array().map(|a| {
         a.iter()
@@ -117,8 +156,10 @@ fn state(frame: &V, profile: &mut Profile, session: &str) -> Result<()> {
         || d["isCompacting"] != false
         || d["hasPendingAsyncWork"] != false
         || d["queuedMessageCount"] != 0
-        || !names.as_ref().is_some_and(|n| tools_match(n))
-        || d["dumpTools"].as_array().is_none_or(|a| a.len() != 2)
+        || !names.as_ref().is_some_and(|n| tools_match(n, mode))
+        || d["dumpTools"]
+            .as_array()
+            .is_none_or(|a| a.len() != mode.names().len())
     {
         return Err(Failure::Protocol);
     }
@@ -251,10 +292,12 @@ struct FileCall {
     tool: String,
     path: String,
     content: Option<String>,
+    edit: Option<EditArgs>,
+    preview: Option<EditPreview>,
     digest: [u8; 32],
 }
 impl FileCall {
-    fn decode(frame: &V) -> Result<Self> {
+    fn decode(frame: &V, mode: SessionMode) -> Result<Self> {
         let tool = frame["toolName"].as_str().ok_or(Failure::Protocol)?;
         let args = frame["args"].as_object().ok_or(Failure::Protocol)?;
         let path = args
@@ -262,7 +305,13 @@ impl FileCall {
             .and_then(V::as_str)
             .filter(|p| path_ok(p))
             .ok_or(Failure::Protocol)?;
+        let edit = if mode == SessionMode::ExactEditV3 && tool == "strict_edit" {
+            Some(EditArgs::decode(&frame["args"])?)
+        } else {
+            None
+        };
         let content = match tool {
+            "strict_edit" if edit.is_some() => None,
             "read" if args.len() == 1 => None,
             "write" if args.len() == 2 => Some(
                 args.get("content")
@@ -274,13 +323,20 @@ impl FileCall {
             _ => return Err(Failure::Protocol),
         };
         let digest = Sha256::digest(
-            serde_json::to_vec(&json!([tool, path, content])).map_err(|_| Failure::Protocol)?,
+            serde_json::to_vec(&if let Some(edit) = &edit {
+                json!([tool, edit])
+            } else {
+                json!([tool, path, content])
+            })
+            .map_err(|_| Failure::Protocol)?,
         )
         .into();
         Ok(Self {
             tool: tool.into(),
             path: path.into(),
             content,
+            edit,
+            preview: None,
             digest,
         })
     }
@@ -302,6 +358,29 @@ impl Approval {
     pub(crate) fn content(&self) -> Option<&str> {
         self.call.content.as_deref()
     }
+    pub(crate) fn edit_review(&self) -> Option<String> {
+        self.call.edit.as_ref()?.review_json().ok()
+    }
+    pub(crate) fn edit_expected_sha(&self) -> Option<&str> {
+        self.call.edit.as_ref().map(EditArgs::expected_sha)
+    }
+    pub(crate) fn edit_preview(&self) -> Option<&EditPreview> {
+        self.call.preview.as_ref()
+    }
+}
+// Legacy read/write retain their existing one-call protocol compatibility.
+// Exact-edit v3 must spell its one-time grant explicitly, never plain Approve.
+fn approval_choice(mode: SessionMode, tool: &str, choices: &[V]) -> Option<&'static str> {
+    if choices.len() != 2 || choices[1] != "Deny" {
+        return None;
+    }
+    match choices[0].as_str() {
+        Some("Approve Once") => Some("Approve Once"),
+        Some("Approve") if mode != SessionMode::ExactEditV3 || tool != "strict_edit" => {
+            Some("Approve")
+        }
+        _ => None,
+    }
 }
 struct PendingApproval {
     call_id: String,
@@ -317,12 +396,16 @@ pub(crate) enum Event {
     // Actual native message frames; never route raw diagnostics into logs.
     Message(V),
     ToolFinished,
+    EditFinished(EditPreview),
+    EditRefused,
     Settled,
     Aborted,
     Notice,
 }
 pub(crate) struct StrictSession {
     process: Process,
+    mode: SessionMode,
+    read_receipt: Option<ReadReceipt>,
     stdin: Option<ChildStdin>,
     rx: Receiver<Result<V>>,
     frame_limit: usize,
@@ -343,9 +426,39 @@ pub(crate) struct StrictSession {
     // this child's lifetime. No stock Runtime/Session is ever mutated.
     _profile: Profile,
 }
-pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
+pub(super) fn launch(profile: Profile) -> Result<StrictSession> {
+    if profile.manager.runtime.pin.mode != RuntimeMode::ReadWrite {
+        return Err(Failure::Disabled);
+    }
+    launch_mode(profile, SessionMode::ReadWrite)
+}
+pub(super) fn launch_edit_production(profile: Profile) -> Result<StrictSession> {
+    let pin = super::approved_release_for(RuntimeMode::ExactEditV3)?;
+    if profile.manager.runtime.pin.mode != RuntimeMode::ExactEditV3 || profile.manager.runtime.pin.sha256 != pin.sha256 {
+        return Err(Failure::Identity);
+    }
+    launch_mode(profile, SessionMode::ExactEditV3)
+}
+#[cfg(all(test, windows))]
+pub(super) fn launch_edit_fixture(profile: Profile) -> Result<StrictSession> {
+    if profile.manager.runtime.pin.mode != RuntimeMode::ExactEditV3
+        || profile.manager.runtime.pin.sha256 != super::V3_WINDOWS_FIXTURE_PIN.sha256
+        || !super::disposable_hosted()
+        || profile.layout.fixture_proxy_port.is_none()
+    {
+        return Err(Failure::Disabled);
+    }
+    launch_mode(profile, SessionMode::ExactEditV3)
+}
+fn launch_mode(mut profile: Profile, mode: SessionMode) -> Result<StrictSession> {
+    if mode == SessionMode::ExactEditV3
+        && (profile.manager.runtime.pin.protocol != VaultProtocol::DedicatedV2
+            || profile.manager.runtime.pin.mode != RuntimeMode::ExactEditV3)
+    {
+        return Err(Failure::Disabled);
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
-    let argv = args(&profile, &session_id);
+    let argv = args(&profile, &session_id, mode);
     let cmd = profile.command(&argv, true, true)?;
     let mut process = Process::start(cmd)?;
     #[cfg(all(test, windows))]
@@ -404,6 +517,8 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
         .map_err(|_| Failure::Launch)?;
     let mut a = StrictSession {
         process,
+        mode,
+        read_receipt: None,
         stdin: Some(stdin),
         rx,
         frame_limit: PHYSICAL_LIMIT,
@@ -424,7 +539,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     };
     let deadline = Instant::now() + TIMEOUT;
     let r = a.required(deadline)?;
-    a.frame_limit = ready(&r, &a._profile, &a.session_id)?;
+    a.frame_limit = ready(&r, &a._profile, &a.session_id, mode)?;
     #[cfg(all(test, windows))]
     if a._profile.layout.fixture_proxy_port.is_some() {
         super::record_windows_gui_session_phase("child_ready_verified", None);
@@ -441,7 +556,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let state_id = a.id()?;
     a.write(json!({"type":"get_state","id":state_id}))?;
     let r = a.await_response(deadline, &state_id)?;
-    state(&r, &mut a._profile, &a.session_id)?;
+    state(&r, &mut a._profile, &a.session_id, mode)?;
     #[cfg(all(test, windows))]
     if a._profile.layout.fixture_proxy_port.is_some() {
         super::record_windows_gui_session_phase("child_state_verified", None);
@@ -449,6 +564,9 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     Ok(a)
 }
 impl StrictSession {
+    pub(crate) fn exact_edit_enabled(&self) -> bool {
+        self.mode == SessionMode::ExactEditV3
+    }
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -458,6 +576,7 @@ impl StrictSession {
     }
     fn stop(&mut self) {
         self.failed = true;
+        self.read_receipt = None;
         self.prompt_accepted = false;
         self.empty_output = false;
         self.approvals.clear();
@@ -565,6 +684,7 @@ impl StrictSession {
         Ok(())
     }
     pub(crate) fn abort(&mut self) -> Result<()> {
+        self.read_receipt = None;
         self.approvals.clear();
         self.calls.clear();
         self.authorized.clear();
@@ -583,6 +703,10 @@ impl StrictSession {
                 .get(&review.call_id)
                 .is_none_or(|c| c != &review.call)
         {
+            self.stop();
+            return Err(Failure::Protocol);
+        }
+        if approve && review.call.edit.is_some() && review.call.preview.is_none() {
             self.stop();
             return Err(Failure::Protocol);
         }
@@ -642,7 +766,10 @@ impl StrictSession {
                 Err(Failure::Protocol)
             }
             Some("tool_execution_start") => {
-                if self.busy.is_none() || self.calls.len() >= MAX_CALLS {
+                if self.busy.is_none()
+                    || self.calls.len() >= MAX_CALLS
+                    || (self.mode == SessionMode::ExactEditV3 && !self.calls.is_empty())
+                {
                     return Err(Failure::Protocol);
                 }
                 let id = v["toolCallId"]
@@ -653,12 +780,19 @@ impl StrictSession {
                 if self.calls.contains_key(&id) {
                     return Err(Failure::Protocol);
                 }
-                self.calls.insert(id, FileCall::decode(&v)?);
+                let call = FileCall::decode(&v, self.mode)?;
+                // Cache only the most recent exact approved read; an attempted
+                // full write or new read invalidates the earlier receipt.
+                if self.mode == SessionMode::ExactEditV3 && call.edit.is_none() {
+                    self.read_receipt = None;
+                }
+                self.calls.insert(id, call);
                 Ok(None)
             }
             Some("tool_execution_end") => {
                 let id = v["toolCallId"].as_str().ok_or(Failure::Protocol)?;
-                if self.calls.remove(id).is_none() && self.abort_request.is_none() {
+                let call = self.calls.remove(id);
+                if call.is_none() && self.abort_request.is_none() {
                     return Err(Failure::Protocol);
                 }
                 let authorized = self.authorized.remove(id);
@@ -667,6 +801,26 @@ impl StrictSession {
                     return Err(Failure::Protocol);
                 }
                 self.approvals.retain(|_, a| a.call_id != id);
+                if self.mode == SessionMode::ExactEditV3 {
+                    if let Some(call) = call {
+                        if v["toolName"].as_str() != Some(call.tool.as_str()) {
+                            return Err(Failure::Protocol);
+                        }
+                        if call.edit.is_some() {
+                            self.read_receipt = None;
+                            if v["isError"] == true {
+                                return Ok(Some(Event::EditRefused));
+                            }
+                            let preview = call.preview.ok_or(Failure::Protocol)?;
+                            preview.validate_result(&v["result"])?;
+                            return Ok(Some(Event::EditFinished(preview)));
+                        }
+                        if call.tool == "read" && authorized && v["isError"] == false {
+                            self.read_receipt =
+                                Some(ReadReceipt::from_result(&call.path, &v["result"])?);
+                        }
+                    }
+                }
                 Ok(Some(Event::ToolFinished))
             }
             Some("extension_ui_request") => {
@@ -686,11 +840,29 @@ impl StrictSession {
                     .as_str()
                     .ok_or(Failure::Protocol)?
                     .to_owned();
-                let call = self.calls.get(&call_id).ok_or(Failure::Protocol)?.clone();
+                let call = self.calls.get_mut(&call_id).ok_or(Failure::Protocol)?;
+                if let Some(edit) = &call.edit {
+                    edit.validate_title(&v["title"])?;
+                    // One attempt consumes the prior read receipt. A stale or
+                    // unverifiable prediction is displayed deny-only.
+                    call.preview = self
+                        .read_receipt
+                        .take()
+                        .as_ref()
+                        .and_then(|r| edit.preview(r));
+                }
+                let call = call.clone();
                 let choices = v["options"].as_array().ok_or(Failure::Protocol)?;
-                if choices.len() != 2
-                    || choices[1] != "Deny"
-                    || !(choices[0] == "Approve Once" || choices[0] == "Approve")
+                let approve = approval_choice(self.mode, &call.tool, choices);
+                #[cfg(all(test, windows))]
+                if self.mode == SessionMode::ExactEditV3 && call.tool == "strict_edit" {
+                    if approve == Some("Approve Once") {
+                        println!("hosted v3 exact edit one-time native label: Approve Once / Deny");
+                    } else if choices.first().is_some_and(|v| v == "Approve") {
+                        println!("hosted v3 exact edit plain Approve label refused");
+                    }
+                }
+                if approve.is_none()
                     || v["initialIndex"] != 1
                     || self.decided.contains(&call_id)
                     || self.approvals.values().any(|a| a.call_id == call_id)
@@ -698,7 +870,7 @@ impl StrictSession {
                 {
                     return Err(Failure::Protocol);
                 }
-                let approve = choices[0].as_str().ok_or(Failure::Protocol)?.to_owned();
+                let approve = approve.ok_or(Failure::Protocol)?.to_owned();
                 self.approvals.insert(
                     id.clone(),
                     PendingApproval {
@@ -838,5 +1010,66 @@ impl StrictSession {
 impl Drop for StrictSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod edit_mode_tests {
+    use super::*;
+
+    #[test]
+    fn exact_v3_mode_never_implied_by_v2_vault_or_legacy_tools() {
+        let legacy = SessionMode::ReadWrite;
+        let edit = SessionMode::ExactEditV3;
+        let rw = vec!["read".to_owned(), "write".to_owned()];
+        let v3 = vec![
+            "read".to_owned(),
+            "write".to_owned(),
+            "strict_edit".to_owned(),
+        ];
+        assert_eq!(legacy.capability(VaultProtocol::DedicatedV2), 2);
+        assert_eq!(edit.capability(VaultProtocol::DedicatedV2), 3);
+        assert!(tools_match(&rw, legacy));
+        assert!(!tools_match(&rw, edit));
+        assert!(!tools_match(&v3, legacy));
+        assert!(tools_match(&v3, edit));
+        assert!(!tools_match(
+            &["read".into(), "read".into(), "strict_edit".into()],
+            edit
+        ));
+        let call = json!({"toolName":"strict_edit","args":{"path":"src/a.rs","expected_sha256":"a".repeat(64),"old_text":"a","new_text":"b"}});
+        assert!(FileCall::decode(&call, legacy).is_err());
+        assert!(FileCall::decode(&call, edit).is_ok());
+        let mut invalid = call;
+        invalid["args"]["path"] = json!("../outside");
+        assert!(FileCall::decode(&invalid, edit).is_err());
+        assert!(
+            FileCall::decode(
+                &json!({"toolName":"shell","args":{"path":"src/a.rs"}}),
+                edit
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn v3_exact_edit_requires_explicit_approve_once_label() {
+        let once = [json!("Approve Once"), json!("Deny")];
+        let plain = [json!("Approve"), json!("Deny")];
+        let broad = [json!("Approve Once"), json!("Deny"), json!("Always Allow")];
+        let edit = SessionMode::ExactEditV3;
+        let legacy = SessionMode::ReadWrite;
+        assert_eq!(
+            approval_choice(edit, "strict_edit", &once),
+            Some("Approve Once")
+        );
+        assert_eq!(approval_choice(edit, "strict_edit", &plain), None);
+        assert_eq!(approval_choice(edit, "strict_edit", &broad), None);
+        assert_eq!(approval_choice(edit, "strict_edit", &once[..1]), None);
+        assert_eq!(approval_choice(legacy, "read", &plain), Some("Approve"));
+        assert_eq!(
+            approval_choice(legacy, "write", &once),
+            Some("Approve Once")
+        );
+        assert_eq!(approval_choice(edit, "write", &plain), Some("Approve"));
     }
 }

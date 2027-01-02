@@ -3,7 +3,7 @@
 //! ordinary Runtime fallback, or implicit installation. The separate settings
 //! confirmation may consume the verified artifact; Drop cleans only owned paths.
 #![allow(dead_code)] // settings integration follows reviewed Runtime promotion.
-use crate::rpc::strict_runtime::{self as strict, Manager, RuntimeInstallOutcome, RuntimeRelease};
+use crate::rpc::strict_runtime::{self as strict, Manager, RuntimeInstallOutcome, RuntimeMode, RuntimeRelease};
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,6 +30,7 @@ const BUF: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Spec {
+    mode: RuntimeMode,
     tag: String,
     name: String,
     source: String,
@@ -40,6 +41,7 @@ struct Spec {
 impl Spec {
     fn from_release(release: RuntimeRelease) -> Result<Self> {
         let spec = Self {
+            mode: release.mode(),
             tag: release.tag().into(),
             name: release.file_name().into(),
             source: release.source_commit().into(),
@@ -87,7 +89,7 @@ impl Spec {
         Ok(url)
     }
     fn still_reviewed(&self) -> Result<()> {
-        let current = strict::reviewed_runtime_release()
+        let current = strict::reviewed_runtime_release_for(self.mode)
             .ok_or_else(|| anyhow!("此平台尚无审核的专用 Runtime"))?;
         ensure!(
             *self == Self::from_release(current)?,
@@ -423,9 +425,10 @@ impl VerifiedDownload {
     pub(crate) fn install_after_confirmation(mut self) -> Result<RuntimeInstallOutcome> {
         self.spec.still_reviewed()?;
         self.stage.verify_ready(&self.spec)?;
-        strict_result(Manager::install_verified(
+        strict_result(Manager::install_verified_for(
             &self.stage.home,
             &self.stage.path,
+            self.spec.mode,
         ))
     }
 }
@@ -664,6 +667,7 @@ mod tests {
     fn spec(bytes: &[u8]) -> Spec {
         let tag = "experimental-omp-fixture";
         Spec {
+            mode: RuntimeMode::ReadWrite,
             tag: tag.into(),
             name: "omp-windows-x64.exe".into(),
             source: "a".repeat(40),

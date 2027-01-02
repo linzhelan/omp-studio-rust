@@ -295,6 +295,7 @@ fn fixture_for_protocol(
     fs::write(&executable, FAKE).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let pin = ReleasePin {
+        mode: RuntimeMode::ReadWrite,
         release: "synthetic-only",
         source_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         file_name: "fake-omp",
@@ -637,6 +638,7 @@ fn run_actual_bundled_windows_adapter(published_release: bool) {
         // Test-only provenance passed by checked wrapper; never selectable by the
         // production Manager or exposed as an approved release pin.
         let pin = ReleasePin {
+            mode: RuntimeMode::ReadWrite,
             release: "hosted-experimental-dedicated-v2-only",
             source_commit: Box::leak(source_commit.into_boxed_str()),
             file_name: "omp-dedicated-v2-fixture.exe",
@@ -997,6 +999,7 @@ fn install_verifies_before_creating_and_never_overwrites() {
     let input = root.join("selected.exe");
     fs::write(&input, b"wrong bytes").unwrap();
     let pin = ReleasePin {
+        mode: RuntimeMode::ReadWrite,
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
@@ -1059,6 +1062,7 @@ fn install_rejects_symlink_source_and_destination() {
     let source_link = root.join("link.exe");
     std::os::unix::fs::symlink(&input, &source_link).unwrap();
     let pin = ReleasePin {
+        mode: RuntimeMode::ReadWrite,
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
@@ -1186,6 +1190,7 @@ fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_ac
     let studio = root.join("synthetic-broad-parent");
     strict_acl::create_broad_test_directory(&studio).unwrap();
     let pin = ReleasePin {
+        mode: RuntimeMode::ReadWrite,
         release: "synthetic-acl-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-dedicated-v2-fixture.exe",
@@ -1430,6 +1435,7 @@ fn lease_test_pin(path: &Path) -> ReleasePin {
     let mut f = scoped_file(path).unwrap();
     let size = f.metadata().unwrap().len();
     ReleasePin {
+        mode: RuntimeMode::ReadWrite,
         release: "synthetic-windows-lease-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "lease-test.exe",
