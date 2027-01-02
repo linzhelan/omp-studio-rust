@@ -2,6 +2,7 @@ use super::*;
 use workspace::{
     commit_detail, compare_refs, compare_text, create_entry, diff, directory, find_files, git,
     push_current, search_content, terminal_key, validate_branch,
+    worktrees::{self, Worktree},
 };
 
 const TERM_CELL_WIDTH: f32 = 7.82;
@@ -1597,6 +1598,176 @@ impl Studio {
         })
     }
 
+    fn open_registered_worktree(
+        &mut self,
+        row: Worktree,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        self.check_doc(cx)?;
+        ensure!(self.save_enabled, "本地历史只读，不能打开工作树到项目列表");
+        ensure!(!self.git_busy, "请等待 Git 操作完成");
+        let project = self.project.clone();
+        let source = project.clone();
+        let generation = self.git_generation;
+        let token = format!("worktree-open:{}", uuid::Uuid::new_v4());
+        self.git_selection = token.clone();
+        self.info("正在核验 Git 注册工作树…");
+        let task = cx
+            .background_executor()
+            .spawn(async move { worktrees::open(&source, &row) });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |s, w, cx| {
+                if s.project != project
+                    || s.git_generation != generation
+                    || s.git_selection != token
+                    || s.page != Git
+                    || s.git_tab != 3
+                {
+                    return;
+                }
+                s.git_selection.clear();
+                let result = result.and_then(|path| {
+                    ensure!(!s.project_io_busy(&path), "工作树正在执行后台操作");
+                    s.visit(path, w, cx)?;
+                    s.info("已将 Git 注册工作树打开为项目；未切换原工作树分支");
+                    Ok(())
+                });
+                s.report(result);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn guard_worktree_removal(&self, row: &Worktree, target: &Path, cx: &C) -> Result<()> {
+        self.check_doc(cx)?;
+        ensure!(self.save_enabled, "本地历史只读，不能移除工作树");
+        ensure!(!self.git_busy, "请等待 Git 操作完成");
+        ensure!(
+            !row.primary
+                && !row.bare
+                && !row.detached
+                && row.locked.is_none()
+                && row.prunable.is_none(),
+            "只能移除未锁定、关联分支的非主工作树"
+        );
+        ensure!(
+            !Self::paths_overlap(&self.project, target),
+            "不能移除当前项目或与其重叠的工作树"
+        );
+        ensure!(
+            !self.project_io_busy(&self.project) && !self.project_io_busy(target),
+            "项目正在进行后台操作"
+        );
+        let related = |i: usize| {
+            self.store.sessions.get(i).is_some_and(|s| {
+                Self::paths_overlap(&s.project, &self.project)
+                    || Self::paths_overlap(&s.project, target)
+            })
+        };
+        ensure!(
+            !self
+                .agents
+                .iter()
+                .any(|(i, a)| related(*i) && (a.state.busy || !a.state.requests.is_empty())),
+            "相关工作树存在运行中的 Agent 或审批"
+        );
+        ensure!(
+            !self
+                .pending_snapshots
+                .keys()
+                .chain(self.finishing_snapshots.keys())
+                .copied()
+                .any(related),
+            "相关工作树有待完成快照，不能移除"
+        );
+        ensure!(
+            !self.forking_sessions.iter().copied().any(related),
+            "相关工作树正在核验原生会话分支"
+        );
+        ensure!(
+            !self
+                .store
+                .sessions
+                .iter()
+                .any(|s| !s.deleted && Self::paths_overlap(&s.project, target)),
+            "目标工作树有 Studio 会话或历史，保留工作树以保护草稿及快照；请使用系统 Git 自行处理"
+        );
+        ensure!(
+            !self.terminals.iter().any(|t| !t.closed
+                && (Self::paths_overlap(&t.project, target)
+                    || Self::paths_overlap(&t.project, &self.project))),
+            "相关工作树存在打开的终端，请先关闭"
+        );
+        ensure!(
+            !self
+                .store
+                .projects
+                .iter()
+                .any(|p| p != target && p.starts_with(target)),
+            "目标内还有其他 Studio 项目，不能移除"
+        );
+        Ok(())
+    }
+
+    fn remove_registered_worktree(&mut self, row: Worktree, cx: &C) -> Result<()> {
+        // First click only selects a row and opens an inline confirmation.
+        // On explicit confirmation recheck Studio state and lock both projects.
+        let target = row
+            .path
+            .canonicalize()
+            .context("目标工作树不存在或不可访问")?;
+        self.guard_worktree_removal(&row, &target, cx)?;
+        let source = self.project.clone();
+        let source_ticket = self.begin_project_io(&source, "移除 Git 工作树")?;
+        let target_ticket = match self.begin_project_io(&target, "移除 Git 工作树") {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.end_project_io(&source, source_ticket);
+                return Err(error);
+            }
+        };
+        self.git_ai.reset();
+        self.git_busy = true;
+        self.git_selection.clear();
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let source_job = source.clone();
+        let target_job = target.clone();
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worktrees::remove(&source_job, &row, &target_job)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Git 工作树操作异常终止")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.end_project_io(&source, source_ticket);
+                s.end_project_io(&target, target_ticket);
+                let refresh = s.project == source && s.git_generation == generation;
+                if refresh {
+                    s.git_busy = false;
+                }
+                match result {
+                    Ok(()) => {
+                        s.store.remove_recent(&target);
+                        s.dirty = true;
+                        s.info("已通过普通 Git 移除干净工作树；分支未删除");
+                    }
+                    Err(error) => s.report(Err(error)),
+                }
+                if refresh {
+                    s.refresh_git();
+                }
+            },
+        );
+        Ok(())
+    }
+
     pub fn git_page(&self, cx: &C) -> Div {
         let mut tabs = group();
         for (n, label) in ["文件变更", "提交历史", "分支", "工作树", "比较"]
@@ -1743,17 +1914,128 @@ impl Studio {
             return d.child(actions).child(list);
         }
         if self.git_tab == 3 {
+            let mut list = scroll_list("worktrees").gap_2();
+            if let Some(error) = &self.repo.tree_error {
+                list = list.child(hint(format!("无法读取 Git 注册工作树：{error}")));
+            } else if self.repo.trees.is_empty() {
+                list = list.child(hint("尚未加载工作树；点击刷新"));
+            }
+            for (n, entry) in self.repo.trees.iter().enumerate() {
+                let current = self.repo.current_tree.as_ref() == Some(&entry.path);
+                let open_target = entry.clone();
+                let remove_target = entry.clone();
+                // Confirmation binds the exact displayed identity/state, not a stale index.
+                let key = format!("worktree-remove:{entry:?}");
+                let confirm = self.git_selection == key;
+                let selectable = !entry.bare && entry.prunable.is_none() && !current;
+                let removable =
+                    selectable && !entry.primary && !entry.detached && entry.locked.is_none();
+                let branch = if entry.bare {
+                    "裸仓库".into()
+                } else if entry.detached {
+                    "分离 HEAD".into()
+                } else {
+                    entry
+                        .branch
+                        .as_deref()
+                        .unwrap_or("未知分支")
+                        .trim_start_matches("refs/heads/")
+                        .to_owned()
+                };
+                let mut item = card()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(title(worktrees::display(&branch)))
+                            .child(spacer())
+                            .when(current, |d| d.child(pill("当前")))
+                            .when(entry.primary, |d| d.child(pill("主工作树")))
+                            .when(entry.detached, |d| d.child(pill("分离 HEAD")))
+                            .when(entry.locked.is_some(), |d| d.child(pill("已锁定")))
+                            .when(entry.prunable.is_some(), |d| d.child(pill("可清理记录"))),
+                    )
+                    .child(text(worktrees::display(&entry.path.to_string_lossy())))
+                    .when_some(entry.head.as_ref(), |d, head| {
+                        d.child(hint(format!("HEAD {head}")))
+                    })
+                    .when_some(entry.locked.as_ref(), |d, reason| {
+                        d.child(hint(format!(
+                            "锁定原因：{}",
+                            if reason.is_empty() {
+                                "Git 已锁定".into()
+                            } else {
+                                worktrees::display(reason)
+                            }
+                        )))
+                    })
+                    .when_some(entry.prunable.as_ref(), |d, reason| {
+                        d.child(hint(format!(
+                            "可清理原因：{}",
+                            if reason.is_empty() {
+                                "目录失效".into()
+                            } else {
+                                worktrees::display(reason)
+                            }
+                        )))
+                    });
+                if selectable && !self.git_busy {
+                    item = item.child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                click(cx, format!("worktree-open-{n}"), move |s, w, cx| {
+                                    s.open_registered_worktree(open_target.clone(), w, cx)
+                                })
+                                .p_2()
+                                .gap_1()
+                                .child(icon(I::FolderOpen))
+                                .child(hint("打开为项目")),
+                            )
+                            .when(removable && !confirm, |d| {
+                                d.child(
+                                    click(
+                                        cx,
+                                        format!("worktree-prepare-remove-{n}"),
+                                        move |s, _, _| {
+                                            s.git_selection = key.clone();
+                                            Ok(())
+                                        },
+                                    )
+                                    .p_2()
+                                    .gap_1()
+                                    .child(icon(I::Close))
+                                    .child(hint("移除工作树…")),
+                                )
+                            }),
+                    );
+                }
+                if confirm && removable && !self.git_busy {
+                    item=item.child(col().p_2().gap_2().border_1().border_color(rgb(0xe1c68e)).rounded_md()
+                        .child(hint("将删除该工作树目录（保留分支）。仅允许干净且未使用的注册工作树；含忽略文件、子模块、隐藏索引状态、Studio 会话或后台任务时拒绝。不会强制移除。"))
+                        .child(row().flex_wrap()
+                            .child(click(cx,format!("worktree-confirm-remove-{n}"),move |s,_,cx|s.remove_registered_worktree(remove_target.clone(),cx)).p_2().gap_1().child(icon(I::Close)).child(hint("确认移除").text_color(rgb(RED))))
+                            .child(click(cx,format!("worktree-cancel-remove-{n}"),|s,_,_|{s.git_selection.clear();Ok(())}).p_2().child(hint("取消")))));
+                }
+                list = list.child(item);
+            }
             return d
                 .child(
                     card()
                         .child(title("新建工作树"))
+                        .child(hint(
+                            "创建独立目录与新分支。打开已有工作树不会切换原目录分支。",
+                        ))
                         .child(self.input("branch"))
                         .child(self.input("tree"))
                         .child(btn(cx, "创建分支与工作树", I::Plus, |s, _, cx| {
                             let branch = s.val("branch", cx).trim().to_owned();
-                            let path = s.val("tree", cx);
+                            let path = s.val("tree", cx).trim().to_owned();
                             ensure!(
-                                !path.trim().is_empty() && !path.starts_with('-'),
+                                !path.is_empty()
+                                    && !path.starts_with('-')
+                                    && !path.chars().any(char::is_control),
                                 "请填写有效的目录"
                             );
                             s.run_git(move |root| {
@@ -1762,7 +2044,7 @@ impl Studio {
                             })
                         })),
                 )
-                .child(scroll_list("worktrees").child(mono(&self.repo.trees)));
+                .child(list);
         }
         if self.git_tab == 4 {
             return d.child(card().p_3().gap_2()

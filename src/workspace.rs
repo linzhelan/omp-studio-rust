@@ -1,3 +1,4 @@
+pub mod worktrees;
 use crate::rpc::command;
 #[cfg(any(windows, test))]
 #[path = "workspace/conpty_probe.rs"]
@@ -286,7 +287,9 @@ pub struct Repo {
     pub commits: Vec<Commit>,
     pub branches: Vec<String>,
     pub remotes: Vec<String>,
-    pub trees: String,
+    pub trees: Vec<worktrees::Worktree>,
+    pub tree_error: Option<String>,
+    pub current_tree: Option<PathBuf>,
 }
 
 /// Git numstat counts are optional for files not cost-effectively inspectable (e.g. very large untracked files).
@@ -547,7 +550,18 @@ impl Repo {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let trees = git(root, &["worktree", "list"]).unwrap_or_default();
+        let (trees, tree_error) = match worktrees::list(root) {
+            Ok(rows) => (rows, None),
+            Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+        };
+        let current_tree = git_raw(root, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .and_then(|value| {
+                value
+                    .strip_suffix('\n')
+                    .map(|p| PathBuf::from(p.trim_end_matches('\r')))
+            });
         let stats = change_stats(root, &changes);
         Ok(Self {
             branch,
@@ -560,6 +574,8 @@ impl Repo {
             branches,
             remotes,
             trees,
+            tree_error,
+            current_tree,
         })
     }
 

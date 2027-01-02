@@ -866,8 +866,13 @@ impl Studio {
     fn visit(&mut self, p: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
         self.check_doc(cx)?;
         ensure!(p.is_dir(), "找不到项目文件夹");
+        let p = p.canonicalize()?;
+        ensure!(
+            !self.project_io_busy(&p),
+            "项目正在执行后台操作；请等待完成后打开"
+        );
         self.keep_draft(cx);
-        self.project = p.canonicalize()?;
+        self.project = p;
         self.entry_picker = None;
         self.git_ai.reset();
         self.store.visit(self.project.clone());
