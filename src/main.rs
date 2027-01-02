@@ -16,6 +16,7 @@ mod native_fork;
 mod popout;
 mod rpc;
 mod settings;
+mod strict_download;
 mod timeline;
 mod tools;
 mod ui;

@@ -1,0 +1,47 @@
+name: Strict Runtime verified download
+on:
+  push:
+    branches: [phase13-strict-verified-download]
+    paths:
+      - "src/strict_download.rs"
+      - "src/rpc/strict_runtime.rs"
+      - "src/main.rs"
+      - ".github/workflows/strict-verified-download.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strict-verified-download-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - run: cargo +stable check --all-targets --locked
+      - run: cargo +stable test --locked strict_download::tests -- --nocapture
+      - name: Exact reviewed released strict asset data-only download and confirmed install
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("strict-download-probe-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STRICT_DOWNLOAD_TEST_ROOT = $root
+          try {
+            cargo +stable test --locked actual_hosted_reviewed_strict_download_and_confirmed_install -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "Reviewed strict download probe failed" }
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
