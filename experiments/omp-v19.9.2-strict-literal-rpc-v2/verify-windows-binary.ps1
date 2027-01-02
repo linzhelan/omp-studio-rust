@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 $record = Get-Content -LiteralPath $Evidence -Raw | ConvertFrom-Json
 if ((Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $record.exeSha256) { throw 'Artifact checksum mismatch' }
-if ($record.architecture -ne 'PE32+ x86-64' -or $record.patchMarkers -ne 23) { throw 'Unexpected artifact evidence' }
+if ($record.architecture -ne 'PE32+ x86-64' -or $record.patchMarkers -ne 24 -or $record.patchSha256 -ne 'a5e6fb99ced093c40d822a3b618d49f4c4ae1a654749c74795a4095029e12918') { throw 'Unexpected artifact evidence' }
 $isolation = Join-Path $env:RUNNER_TEMP ("omp-vault-binary-fake-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $isolation | Out-Null
 foreach ($part in @('home','agent','config','data','cache','temp','natives')) { New-Item -ItemType Directory -Path (Join-Path $isolation $part) | Out-Null }

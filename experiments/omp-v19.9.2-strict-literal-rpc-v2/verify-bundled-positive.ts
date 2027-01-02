@@ -171,10 +171,11 @@ class Client {
 		const state=await this.call("get_state");check(state.sessionId===this.sid&&state.model.provider==="studio"&&state.model.id==="test","Wrong session state");check(typeof state.sessionFile==="string","Missing sessionFile");console.log("Native session journal path state (booleans only): "+JSON.stringify({parentExists:fs.existsSync(path.dirname(state.sessionFile)),journalExists:fs.existsSync(state.sessionFile)}));return state;
 	}
 	async prompt(message:string,tool?:string,args?:Record<string,unknown>,beforeApprove?:()=>Promise<void>){
-		const rid="bundle-"+(++this.seq);this.send({type:"prompt",id:rid,message});
+		const rid="bundle-"+(++this.seq);console.log("Synthetic fixture prompt: "+safe(message));this.send({type:"prompt",id:rid,message});
 		check((await this.wait(x=>x.type==="response"&&x.id===rid,"prompt ack")).success===true,"Prompt not admitted");
 		if(tool){
-			const dialog=await this.wait(x=>x.type==="extension_ui_request"&&x.method==="select"&&x.approval===true,"actual file approval");
+			const dialog=await this.wait(x=>(x.type==="extension_ui_request"&&x.method==="select"&&x.approval===true)||(x.type==="prompt_result"&&x.id===rid),"actual file approval "+safe(message));
+			check(dialog.type==="extension_ui_request","Expected file approval not offered for "+safe(message)+"; prompt status "+String(dialog.status));
 			const start=this.frames.find(x=>x.type==="tool_execution_start"&&x.toolCallId===dialog.toolCallId);
 			check(start?.toolName===tool&&Object.keys(start.args??{}).length===Object.keys(args??{}).length&&Object.entries(args??{}).every(([k,v])=>start.args[k]===v),"Wrong approval call");
 			const approve=dialog.options.includes("Approve Once")?"Approve Once":"Approve";
@@ -337,6 +338,8 @@ try{
  };
 
 	fs.writeFileSync(path.join(project,"source.txt"),"Bundled fixture source.");
+	let ancestorGit=false;for(let p=path.dirname(project);;p=path.dirname(p)){if(fs.existsSync(path.join(p,".git")))ancestorGit=true;if(path.dirname(p)===p)break;}
+	console.log("Synthetic project policy metadata (booleans only): "+JSON.stringify({canonical:fs.realpathSync(project)===project,ancestorGit,localIgnorePlain:fs.lstatSync(path.join(project,".gitignore")).isFile(),targetSingleLink:fs.lstatSync(path.join(project,"source.txt")).nlink===1}));
 	client=new Client("readonly_text",randomUUID());await client.connect();await rejectMentions(client);
 	await client.prompt("BUNDLED_TEXT literal help://eval ^model");check((await client.call("get_last_assistant_text")).text.includes("Bundled strict readonly SSE."),"Readonly SSE reply not observed");
 	await client.call("bash",{command:"echo denied > never-shell.txt"},false);await client.stop();client=undefined;
