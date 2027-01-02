@@ -42,3 +42,40 @@ IDLE {"samples":59,"seconds":15.238,"memory_end":{"private_commit_mib":36.19,"pr
 IDLE {"samples":60,"seconds":15.134,"memory_end":{"private_commit_mib":35.23,"private_ws_mib":12.57,"ws_mib":51.83},"cpu_seconds":0.046875,"cpu_percent_one_logical_core":0.31,"memory_start":{"private_commit_mib":35.29,"private_ws_mib":12.7,"ws_mib":51.96},"mode":"unfocused-visible","cpu_percent_host_logical_capacity":0.077}
 EXIT {"close_ms":33.2,"exit_code":0}
 ```
+
+
+## 再验收：Windows 发布版 0.1.6
+
+独立 [GitHub Actions #53229134752](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229134752) 完整成功；同样使用全新隔离配置，实际执行官方发布 ZIP 内的原生应用。
+
+- [windows-preview-4a79a2c9](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-4a79a2c9)
+- ZIP：208,850,426 字节；SHA-256：`111744d298c439f2ede5af9624edd37ba88ce796a7633d65ec1fdab4341e2060`
+- 新一次 VM：Windows Server 2025 Datacenter build 26100，镜像 `20261213.340.1`，AMD EPYC 7763，4 逻辑 CPU，16,378.7 MiB RAM，1024×768 虚拟桌面、交互 Session 2。记录的机器配置类别一致，但两次为独立分配的虚拟机和独立测量，不将差值直接解释成性能优化程度。
+- 首次可见主 HWND：**184.0 ms**；正常关闭至退出码 0：**38.8 ms**。启动测量不是完整首帧渲染或业务准备完毕的延迟。
+
+| 指标 | 前台空闲（窗口可见） | 失去焦点空闲（窗口仍可见、未最小化） |
+| --- | ---: | ---: |
+| 测量时间 | 15.136 s | 15.095 s |
+| 持续焦点及可见性检查 | 59 次 | 60 次 |
+| Studio 进程 CPU 时间增量 | 0.078125 s | 0.109375 s |
+| CPU 单逻辑核占用 | 0.516% | 0.725% |
+| CPU 整台 VM 的 4 逻辑核容量占用 | 0.129% | 0.181% |
+| 进程工作集 Working Set | 52.09 → 52.05 MiB | 52.02 → 51.98 MiB |
+| 进程私有工作集 Private Working Set | 12.86 → 12.82 MiB | 12.70 → 12.66 MiB |
+| 进程私有提交内存 Private Commit | 36.51 → 36.51 MiB | 35.51 → 35.45 MiB |
+
+两组测量之后（不污染空闲采样），测试最大化自己启动的 Studio 进程窗口，并用 Win32 验证 foreground HWND、截图矩形与显示器交集，只截实际应用窗口。实际默认工作台如下，内置 Runtime 已识别为 omp/19.9.2、没有项目、没有模型请求、所有任务为零。窗口截图为 1024×728 PNG，来自 [CI artifact](https://github.com/linzhelan/omp-studio-rust/actions/runs/53229134752/artifacts/18436984462)，ZIP 工件 SHA-256 `121322449bb1b549870ea68c75ebf8e6e80f69577a9c4b601c54974d4a8a048e` 已复核。
+
+![真实发布版 0.1.6 默认工作台，Windows 原生窗口](windows-016-home.png)
+
+当前复现脚本固定 0.1.6；若需重现 0.1.5 的原方法，请使用提交 `238bf3ae69943acff091bbed441c0291d49a5d92` 的脚本。上述测量边界仍然适用。
+
+```text
+VERIFIED release windows-preview-4a79a2c9 bytes=208850426 sha256=111744d298c439f2ede5af9624edd37ba88ce796a7633d65ec1fdab4341e2060
+HOST {"os":"Microsoft Windows Server 2025 Datacenter","build":"26100","session":2,"resolution":"{Width=1024, Height=768}","ram_mib":16378.7,"logical_processors":4,"cpu":"AMD EPYC 7763 64-Core Processor                ","runner":"Windows","image":"20261213.340.1"}
+VISIBLE {"hwnd":197106,"title":"OMP Studio","pid":5028,"startup_ms":184.0}
+IDLE {"seconds":15.136,"cpu_percent_one_logical_core":0.516,"memory_end":{"private_commit_mib":36.51,"private_ws_mib":12.82,"ws_mib":52.05},"cpu_seconds":0.078125,"cpu_percent_host_logical_capacity":0.129,"samples":59,"mode":"focused-visible","memory_start":{"private_commit_mib":36.51,"private_ws_mib":12.86,"ws_mib":52.09}}
+IDLE {"seconds":15.095,"cpu_percent_one_logical_core":0.725,"memory_end":{"private_commit_mib":35.45,"private_ws_mib":12.66,"ws_mib":51.98},"cpu_seconds":0.109375,"cpu_percent_host_logical_capacity":0.181,"samples":60,"mode":"unfocused-visible","memory_start":{"private_commit_mib":35.51,"private_ws_mib":12.7,"ws_mib":52.02}}
+SCREENSHOT own foreground window: {Width=1024, Height=728} bytes=50964
+EXIT {"exit_code":0,"close_ms":38.8}
+```
