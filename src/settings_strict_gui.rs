@@ -297,7 +297,11 @@ impl Stage {
             | Self::Busy(r, _)
             | Self::Complete(r) => Some(r),
             Self::Failed(r, _) | Self::Cancelled(r) => r.as_ref(),
-            Self::Form | Self::ChooserLoading | Self::Chooser(_) | Self::ChooserChoosing | Self::ChooserFailed(_) => None,
+            Self::Form
+            | Self::ChooserLoading
+            | Self::Chooser(_)
+            | Self::ChooserChoosing
+            | Self::ChooserFailed(_) => None,
         }
     }
 }
@@ -503,37 +507,61 @@ impl Dialog {
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
     fn browse_profiles(&mut self, cx: &mut Context<Self>) {
-        if !self.existing || !self.backend.permitted()
-            || !matches!(self.stage, Stage::Form | Stage::Chooser(_) | Stage::ChooserFailed(_))
+        if !self.existing
+            || !self.backend.permitted()
+            || !matches!(
+                self.stage,
+                Stage::Form | Stage::Chooser(_) | Stage::ChooserFailed(_)
+            )
         {
             return;
         }
-        let Some(studio) = self.backend.chooser_home() else { return; };
+        let Some(studio) = self.backend.chooser_home() else {
+            return;
+        };
         self.preset_error = false;
-        self.run_chooser(Stage::ChooserLoading, move || {
-            let list = ProfileChooser::enumerate_explicit(&studio)?;
-            Ok(Stage::Chooser(list))
-        }, cx);
+        self.run_chooser(
+            Stage::ChooserLoading,
+            move || {
+                let list = ProfileChooser::enumerate_explicit(&studio)?;
+                Ok(Stage::Chooser(list))
+            },
+            cx,
+        );
     }
     fn choose_profile(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.backend.permitted() || !matches!(self.stage, Stage::Chooser(_)) {
             return;
         }
-        let Stage::Chooser(snapshot) = std::mem::replace(&mut self.stage, Stage::ChooserChoosing) else { return; };
+        let Stage::Chooser(snapshot) = std::mem::replace(&mut self.stage, Stage::ChooserChoosing)
+        else {
+            return;
+        };
         let project = self.backend.project().to_path_buf();
-        self.run_chooser(Stage::ChooserChoosing, move || {
-            let chosen = snapshot.choose(index)?;
-            let (id, stored, selection) = chosen.into_parts();
-            let route = bind_choice_route(id, stored, selection, &project)?;
-            Ok(Stage::Review(route))
-        }, cx);
+        self.run_chooser(
+            Stage::ChooserChoosing,
+            move || {
+                let chosen = snapshot.choose(index)?;
+                let (id, stored, selection) = chosen.into_parts();
+                let route = bind_choice_route(id, stored, selection, &project)?;
+                Ok(Stage::Review(route))
+            },
+            cx,
+        );
     }
     fn return_manual(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.stage, Stage::ChooserLoading | Stage::Chooser(_) | Stage::ChooserChoosing | Stage::ChooserFailed(_)) {
+        if !matches!(
+            self.stage,
+            Stage::ChooserLoading
+                | Stage::Chooser(_)
+                | Stage::ChooserChoosing
+                | Stage::ChooserFailed(_)
+        ) {
             return;
         }
         // No operation scans outside the fixed scope or touches the vault.
@@ -873,8 +901,20 @@ impl Dialog {
         match mode {
             RouteEdit::Back => {}
             RouteEdit::Reopen => {
-                if let Some(id) = route.and_then(|r| r.profile) {
-                    self.profile_id.update(cx, |i, cx| i.set_value(id, w, cx));
+                if let Some(route) = route.as_ref()
+                    && let Some(id) = route.profile.as_deref()
+                {
+                    // The explicit chooser may have reviewed another
+                    // route. Refill only its non-secret fields; do not
+                    // assume previous manual inputs matched this ID.
+                    self.profile_id = input(w, cx, "64 位专用配置 ID", id);
+                    self.provider = input(w, cx, "自定义服务商 ID", &route.provider);
+                    self.model = input(w, cx, "模型 ID", &route.model);
+                    self.endpoint = input(w, cx, "https://example.com/v1", &route.endpoint);
+                    self.context = input(w, cx, "上下文 Token", &route.context.to_string());
+                    self.output = input(w, cx, "最大输出 Token", &route.output.to_string());
+                    self.preset = StrictRoutePreset::Custom;
+                    self.preset_error = false;
                     self.existing = true;
                 }
             }
@@ -926,15 +966,24 @@ fn choose_profile_button(cx: &Context<Dialog>, index: usize) -> Stateful<Div> {
             }
         })
     };
-    button.id(id)
-        .cursor_pointer().rounded(px(8.)).border_1().border_color(rgb(LINE))
-        .bg(white()).text_color(rgb(BLUE)).px_3().py_2().text_size(px(13.))
+    button
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(white())
+        .text_color(rgb(BLUE))
+        .px_3()
+        .py_2()
+        .text_size(px(13.))
         .hover(|d| d.bg(rgb(TINT)))
         .child("审核此配置")
         .on_click(cx.listener(move |s, _, _, cx| s.choose_profile(index, cx)))
 }
 fn chooser_date(seconds: Option<u64>) -> String {
-    seconds.and_then(|n| i64::try_from(n).ok())
+    seconds
+        .and_then(|n| i64::try_from(n).ok())
         .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
         .map(|d| format!("文件系统创建日期（参考）{}", d.format("%Y-%m-%d")))
         .unwrap_or_else(|| "创建日期未知".into())
@@ -1057,9 +1106,21 @@ impl Render for Dialog {
             }
             Stage::ChooserLoading | Stage::ChooserChoosing => {
                 content = content
-                    .child(pill(if matches!(self.stage, Stage::ChooserLoading) {"正在读取本地公开清单"} else {"正在重新核验选中的公开清单"}))
-                    .child(hint("仅后台读取受保护的有限本地元数据；不会核验凭据或启动程序。"))
-                    .child(action(cx,"strict-chooser-back","取消并返回手动输入",false,|s,_,cx|s.return_manual(cx)));
+                    .child(pill(if matches!(self.stage, Stage::ChooserLoading) {
+                        "正在读取本地公开清单"
+                    } else {
+                        "正在重新核验选中的公开清单"
+                    }))
+                    .child(hint(
+                        "仅后台读取受保护的有限本地元数据；不会核验凭据或启动程序。",
+                    ))
+                    .child(action(
+                        cx,
+                        "strict-chooser-back",
+                        "取消并返回手动输入",
+                        false,
+                        |s, _, cx| s.return_manual(cx),
+                    ));
             }
             Stage::Chooser(list) => {
                 content = content
@@ -1071,12 +1132,23 @@ impl Render for Dialog {
                     .when(list.omitted_count() > 0, |d|d.child(hint(format!("已忽略 {} 项不符合受保护清单要求的记录。不会自动修复或迁移。",list.omitted_count()))))
                     .when(list.rows().is_empty(), |d|d.child(hint("未找到通过本地清单检查的专用配置。可返回手动输入或创建新的独立配置。")));
                 for (index, item) in list.rows().iter().enumerate() {
-                    content = content.child(card().w_full().child(row().w_full().justify_between()
-                        .child(col().min_w_0().gap_1()
-                            .child(text(format!("配置 …{}", item.id_suffix())))
-                            .child(hint(chooser_date(item.created_unix_seconds())))
-                            .child(hint(item.status_text())))
-                        .child(choose_profile_button(cx, index).flex_shrink_0())));
+                    content = content.child(
+                        card().w_full().child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(text(format!("配置 …{}", item.id_suffix())))
+                                        .child(hint(chooser_date(item.created_unix_seconds())))
+                                        .child(hint(item.status_text())),
+                                )
+                                .child(choose_profile_button(cx, index).flex_shrink_0()),
+                        ),
+                    );
                 }
             }
             Stage::ChooserFailed(failure) => {
@@ -1280,11 +1352,37 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let canonical = project.path().canonicalize().unwrap();
-        let selection = strict::Selection::new("studio", "test", "https://fixture.example.invalid/v1", 4096, 512).unwrap();
+        let selection = strict::Selection::new(
+            "studio",
+            "test",
+            "https://fixture.example.invalid/v1",
+            4096,
+            512,
+        )
+        .unwrap();
         let id = "a9".repeat(32);
-        assert!(super::bind_choice_route(id.clone(), canonical.clone(), selection.clone(), project.path()).is_ok());
-        assert!(super::bind_choice_route(id.clone(), canonical.clone(), selection.clone(), other.path()).is_err());
-        assert!(super::bind_choice_route("not-a-profile".into(), canonical, selection, project.path()).is_err());
+        assert!(
+            super::bind_choice_route(
+                id.clone(),
+                canonical.clone(),
+                selection.clone(),
+                project.path()
+            )
+            .is_ok()
+        );
+        assert!(
+            super::bind_choice_route(
+                id.clone(),
+                canonical.clone(),
+                selection.clone(),
+                other.path()
+            )
+            .is_err()
+        );
+        assert!(
+            super::bind_choice_route("not-a-profile".into(), canonical, selection, project.path())
+                .is_err()
+        );
     }
     #[test]
     fn explicit_route_and_masked_key_rules() {
