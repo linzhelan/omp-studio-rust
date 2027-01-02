@@ -36,7 +36,7 @@ jobs:
           git -C "$upstream" fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
-          echo '8503d81c7a4810568522429980773f82e1af0b8491b1c1da5992893097cb9852  strict-file-rpc.patch' | (cd "$exp" && sha256sum -c -)
+          echo '87db13857d16d744dbabbb258a23338357222f4dcee7c6adb1a11c787d08973a  strict-file-rpc.patch' | (cd "$exp" && sha256sum -c -)
           git -C "$upstream" apply --check "$exp/strict-file-rpc.patch"
           git -C "$upstream" apply "$exp/strict-file-rpc.patch"
           cd "$upstream"
@@ -112,7 +112,7 @@ jobs:
           git -C $upstream fetch --depth 1 --filter=blob:none --no-tags https://github.com/can1357/oh-my-pi.git 7b1cdd452dae9650787ed1a42058ea1ee646d643
           git -C $upstream checkout --detach FETCH_HEAD
           if ((git -C $upstream rev-parse HEAD) -ne '7b1cdd452dae9650787ed1a42058ea1ee646d643') { throw 'Wrong upstream' }
-          if ((Get-FileHash "$exp/strict-file-rpc.patch").Hash.ToLowerInvariant() -ne '8503d81c7a4810568522429980773f82e1af0b8491b1c1da5992893097cb9852') { throw 'Wrong patch' }
+          if ((Get-FileHash "$exp/strict-file-rpc.patch").Hash.ToLowerInvariant() -ne '87db13857d16d744dbabbb258a23338357222f4dcee7c6adb1a11c787d08973a') { throw 'Wrong patch' }
           git -C $upstream apply --check "$exp/strict-file-rpc.patch"
           git -C $upstream apply "$exp/strict-file-rpc.patch"
           if ((Get-FileHash "$upstream/bun.lock").Hash.ToLowerInvariant() -ne 'abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf') { throw 'Wrong lockfile' }

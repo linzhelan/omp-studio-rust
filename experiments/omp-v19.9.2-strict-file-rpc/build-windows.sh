@@ -13,7 +13,7 @@ template="$(realpath "$4")"
 test "$(git -C "$checkout" rev-parse HEAD)" = 7b1cdd452dae9650787ed1a42058ea1ee646d643
 test "$("$bun" --version)" = 1.5.0
 test "$(sha256sum "$checkout/bun.lock" | cut -d' ' -f1)" = abb7caf6dd0dd51dd43833dba3525477be79224a9d4150e3ef99040ccfb99abf
-test "$(sha256sum "$here/strict-file-rpc.patch" | cut -d' ' -f1)" = 8503d81c7a4810568522429980773f82e1af0b8491b1c1da5992893097cb9852
+test "$(sha256sum "$here/strict-file-rpc.patch" | cut -d' ' -f1)" = 87db13857d16d744dbabbb258a23338357222f4dcee7c6adb1a11c787d08973a
 test "$(sha256sum "$native" | cut -d' ' -f1)" = 08514656ad0887a7f3726446534e8eedbe5fd3fe4db7b03a73a294176555636f
 test "$(sha256sum "$template" | cut -d' ' -f1)" = 19c7f6a954e07af88d7bd7dbdbef6fc8f77a361a2dbd0d11d96f45cb45d0734e
 git -C "$checkout" apply --reverse --check "$here/strict-file-rpc.patch"

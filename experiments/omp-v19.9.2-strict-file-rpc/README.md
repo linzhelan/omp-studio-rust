@@ -1,6 +1,6 @@
 # Experimental strict approval-bound native file RPC
 
-**Not a production GUI credential feature or published runtime.** Pinned OMP v19.9.2 upstream `7b1cdd452dae9650787ed1a42058ea1ee646d643`, unchanged locked public dependencies/official matching native addon and Bun 1.5.0. Apply ONLY `strict-file-rpc.patch` against exact clean upstream. Upstream MIT license included. Combined SHA-256 `8503d81c7a4810568522429980773f82e1af0b8491b1c1da5992893097cb9852`, reverse apply checked. Base successful [restricted no-tools RPC](../omp-v19.9.2-strict-rpc/README.md); independent experiment, no main or release change.
+**Not a production GUI credential feature or published runtime.** Pinned OMP v19.9.2 upstream `7b1cdd452dae9650787ed1a42058ea1ee646d643`, unchanged locked public dependencies/official matching native addon and Bun 1.5.0. Apply ONLY `strict-file-rpc.patch` against exact clean upstream. Upstream MIT license included. Combined SHA-256 `87db13857d16d744dbabbb258a23338357222f4dcee7c6adb1a11c787d08973a`, reverse apply checked. Base successful [restricted no-tools RPC](../omp-v19.9.2-strict-rpc/README.md); independent experiment, no main or release change.
 
 ## Scoped coding capability
 
