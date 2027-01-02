@@ -1,2 +1,3 @@
 # Unified patch context lines intentionally retain upstream whitespace.
-runtime-extension/patches/*.patch -whitespace
+# Preserve the exact pinned SHA-256 bytes on Windows and Linux.
+runtime-extension/patches/*.patch -text -whitespace
