@@ -46,7 +46,7 @@ const INK: u32 = 0x182238;
 const DIM: u32 = 0x64748B;
 const TINT: u32 = 0xEAF1FF;
 
-const V3_RELEASE_APPROVED: bool = false;
+const V3_RELEASE_APPROVED: bool = true;
 pub(crate) fn available() -> bool {
     available_for(RuntimeMode::ReadWrite)
 }
@@ -1109,7 +1109,7 @@ impl Render for Dialog {
                 .child(hint(format!("项目：{}",route.project.display())))
                 .child(hint(format!("目标：{}/{} · {}",route.selection.provider(),route.selection.model_id(),route.selection.base_url())))
                 .child(hint(format!("配置 ID：{} · 上下文 {} / 输出 {} Token",route.profile,context,output)))
-                .child(hint(if route.exact_edit { "独立 v3 实验：仅项目内 read/write/strict_edit，逐次审批；无命令、MCP、Skills、附件或回退。不是操作系统沙箱。" } else { "仅项目内 read/write、逐次审批；无命令、MCP、Skills、附件、 OAuth 或普通 OMP 回退。不是操作系统沙箱。" })))
+                .child(hint(if route.exact_edit { "独立 v3 实验：仅项目内 read/write/strict_edit，逐次审批；无命令、MCP、Skills、扩展、附件、OAuth 或普通 OMP 回退。不迁移 v2；不是操作系统沙箱。" } else { "仅项目内 read/write、逐次审批；无命令、MCP、Skills、附件、 OAuth 或普通 OMP 回退。不是操作系统沙箱。" })))
             .when(self.synthetic,|d|d.child(hint("合成测试会话 · 不使用真实账号或外部模型")))
             .when(self.phase == Phase::Starting, |d| d.child(hint("后台正在逐次核验固定运行时文件、专用配置、加密凭据库和连接状态；较大运行时可能需要一段时间。此时不会发送模型请求，可取消连接。")))
             .when_some(self.session.clone(),|d,id|d.child(hint(format!("当前原生会话 ID：{id}（此窗口不提供重启历史恢复）"))));

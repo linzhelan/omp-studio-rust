@@ -14,7 +14,7 @@ use crate::strict_route_presets::StrictRoutePreset;
 // Windows hosted proof: 5c2b8ed9 / run 53239803159. Runtime build policy,
 // fixed pin, profile status and explicit key consent still all apply.
 const GUI_RELEASE_APPROVED: bool = true;
-const GUI_V3_RELEASE_APPROVED: bool = false;
+const GUI_V3_RELEASE_APPROVED: bool = true;
 type StrictResult<T> = std::result::Result<T, Failure>;
 
 pub(super) fn release_available() -> bool {
@@ -34,7 +34,7 @@ pub(super) fn status_card(cx: &C) -> Div {
     card()
         .child(title("独立严格凭据配置"))
         .child(hint("仅适用于精确审核的专用 OMP 运行时、独立配置和受支持的 OpenAI Chat Completions 接口；不迁移现有凭据，也不自动启用或回退到普通 OMP。"))
-        .child(hint("严格模式当前仅允许项目内文件读取和写入、逐次审批；无 shell、MCP、Skills、扩展或 OAuth。并不是操作系统级沙箱。"))
+        .child(hint("v2 仅允许项目内文件读取和写入、逐次审批；无 shell、MCP、Skills、扩展或 OAuth。并不是操作系统级沙箱。"))
         .child(hint(strict::availability_text()))
         .when(available, |d| {
             d.child(text("Windows x64 可选严格模式（实验预览）").text_color(rgb(GREEN)))
@@ -58,7 +58,7 @@ pub(super) fn status_card(cx: &C) -> Div {
         })
         .when(strict::reviewed_runtime_release_for(RuntimeMode::ExactEditV3).is_some(), |d| {
             d.child(title("独立 v3 精确编辑实验"))
-                .child(hint("独立安装、独立专用配置；不会迁移或替换 v2。只有明确选择才可检查安装。"))
+                .child(hint("仅项目内 read/write/strict_edit、逐次审批；无 shell、MCP、Skills、扩展或 OAuth，不是操作系统沙箱。独立安装及配置，不迁移或替换 v2，不回退普通 OMP；仅明确选择后检查安装。"))
                 .child(btn(cx, "选择 v3 · 检查或安装", I::Settings, |s, _, cx| {
                     strict_install_ui::open_install_for(RuntimeMode::ExactEditV3, home(), s.project.clone(), cx)
                         .map_err(|e| anyhow::anyhow!(e.label()))

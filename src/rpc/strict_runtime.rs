@@ -225,10 +225,11 @@ const fn reviewed_gui_build(reviewed: bool, windows_x64: bool, test_fixture: boo
 }
 const REVIEWED_GUI_PLATFORM: bool = cfg!(all(windows, target_arch = "x86_64"));
 const GUI_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(test));
-// Distinct compile-time install and launch decisions. Neither is enabled.
-const V3_INSTALL_ENABLE: bool = false;
-const V3_GUI_ENABLE: bool = reviewed_gui_build(false, REVIEWED_GUI_PLATFORM, cfg!(test));
-// Reviewed asset identity does not enable application entry.
+// Independently reviewed marker27 exact edit candidate; non-test Windows x64 only.
+// Installation and launch remain distinct compile-time decisions.
+const V3_INSTALL_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(test));
+const V3_GUI_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(test));
+// Reviewed asset identity alone does not enable application entry.
 const REVIEWED_WINDOWS_X64_V3: Option<ReleasePin> = Some(V3_WINDOWS_PIN);
 fn reviewed_pin() -> Result<ReleasePin> {
     reviewed_pin_for(RuntimeMode::ReadWrite)
