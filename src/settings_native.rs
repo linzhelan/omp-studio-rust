@@ -8,6 +8,9 @@ use serde::Deserialize;
 mod auth_posture;
 #[path = "settings_local.rs"]
 mod local_config;
+#[path = "settings_plugins.rs"]
+mod plugin_catalog;
+pub use plugin_catalog::{PluginKind, PluginRow, PluginScope, PluginState, installed_plugins};
 pub use auth_posture::{AuthPosture, EncryptionPreference, enable_preference};
 #[path = "settings_skill.rs"]
 mod skill_update;

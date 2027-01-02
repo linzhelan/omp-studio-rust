@@ -10,7 +10,8 @@ pub(crate) mod probe;
 mod updates;
 use super::*;
 use native::{
-    Auth, Inventory, McpEdit, McpRow, ProviderEdit, ProviderRow, Scope, SkillPreview, SkillRow,
+    Auth, Inventory, McpEdit, McpRow, PluginKind, PluginRow, PluginScope, PluginState, ProviderEdit,
+    ProviderRow, Scope, SkillPreview, SkillRow,
     Transport,
 };
 use std::sync::{
@@ -192,6 +193,10 @@ pub struct Panel {
     skill_update_pending: Option<SkillRow>,
     skill_restore_pending: Option<SkillRow>,
     skill_update_ready: Option<native::PreparedSkillUpdate>,
+    plugin_confirm: Option<(PathBuf, String, PathBuf)>,
+    plugin_report: Option<PluginReport>,
+    plugin_filter: Option<PluginScope>,
+    plugin_status: String,
     probe_pending: Option<native::ModelRow>,
     active_probe: Option<ActiveProbe>,
     probe_result: Option<(String, String, bool)>,
@@ -209,6 +214,13 @@ pub struct Panel {
     auth_login_unresolved: bool,
     runtime_restore_pending: Option<String>,
     pending_runtime_field: Option<String>,
+}
+struct PluginReport {
+    project: PathBuf,
+    runtime: String,
+    agent: PathBuf,
+    at: String,
+    rows: Vec<PluginRow>,
 }
 struct McpRestart {
     index: usize,
@@ -432,6 +444,7 @@ impl Studio {
             return;
         }
         self.settings_panel.catalog_confirm = false;
+        self.settings_panel.plugin_confirm = None;
         self.settings_panel.auth_enable_pending = None;
         self.settings_panel.auth_login_pending = None;
         if !self.project.is_dir() && self.settings_panel.scope != Scope::User {
@@ -447,6 +460,8 @@ impl Studio {
                 .is_some_and(|inv| inv.runtime != self.store.runtime)
         {
             self.clear_skill_context();
+            self.settings_panel.plugin_report = None;
+            self.settings_panel.plugin_status.clear();
         }
         self.settings_panel.busy = true;
         self.settings_panel.attempted = true;
@@ -736,6 +751,7 @@ impl Studio {
         panel.confirm_skill = None;
         panel.skill_update_pending = None;
         panel.skill_restore_pending = None;
+        panel.plugin_confirm = None;
         self.discard_skill_stage();
     }
     fn change_settings_scope(&mut self, scope: Scope, cx: &C) -> Result<()> {
@@ -3088,14 +3104,157 @@ impl Studio {
             move |agent, project| native::apply_skill_update(agent, project, prepared),
         )
     }
+    fn query_installed_plugin_report(&mut self) -> Result<()> {
+        let confirmed = self
+            .settings_panel
+            .plugin_confirm
+            .as_ref()
+            .context("请先明确确认本地 OMP 插件查询")?;
+        ensure!(
+            !self.settings_panel.busy
+                && self.settings_panel.active_mcp.is_none()
+                && self.settings_panel.mcp_restart.is_none(),
+            "请等待其他配置操作完成"
+        );
+        ensure!(!self.project_io_busy(&self.project), "请等待项目后台操作");
+        let inventory = self.settings_panel.inventory.as_ref().context("请先刷新本地 OMP 配置")?;
+        ensure!(
+            inventory.project == self.project
+                && inventory.runtime == self.store.runtime
+                && confirmed.0 == inventory.project
+                && confirmed.1 == inventory.runtime
+                && confirmed.2 == inventory.agent,
+            "项目、Runtime 或配置目录已改变，请刷新和重新确认"
+        );
+        let project = self.project.clone();
+        let runtime = self.store.runtime.clone();
+        let agent = inventory.agent.clone();
+        let p = project.clone();
+        let r = runtime.clone();
+        let a = agent.clone();
+        self.settings_panel.plugin_confirm = None;
+        self.settings_panel.plugin_report = None;
+        self.settings_panel.plugin_status = "正在运行明确请求的本地插件列表命令…".into();
+        self.settings_panel.busy = true;
+        self.job(
+            move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    native::installed_plugins(&runtime, &project, &agent)
+                })).unwrap_or_else(|_| Err(anyhow::anyhow!("插件查询后台操作异常终止")));
+                Ok(result)
+            },
+            move |s, result| {
+                s.settings_panel.busy = false;
+                if s.project != p || s.store.runtime != r
+                    || !s.settings_panel.inventory.as_ref().is_some_and(|i| i.agent == a) {
+                    s.settings_panel.plugin_report = None;
+                    s.settings_panel.plugin_status.clear();
+                    s.settings_panel.attempted = false;
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.settings_panel.plugin_status.clear();
+                        s.settings_panel.plugin_report = Some(PluginReport {
+                            project: p,
+                            runtime: r,
+                            agent: a,
+                            at: data::now(),
+                            rows,
+                        });
+                        s.info("已读取 OMP 本地插件注册信息；未加载或运行插件");
+                    }
+                    Err(error) => {
+                        s.settings_panel.plugin_status = format!("{error:#}");
+                        s.report(Err(error));
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
+    fn plugin_settings_card(&self, cx: &C) -> Div {
+        let state = &self.settings_panel;
+        let report = state.plugin_report.as_ref().filter(|report| {
+            report.project == self.project && report.runtime == self.store.runtime
+                && state.inventory.as_ref().is_some_and(|i| {
+                    i.project == report.project && i.runtime == report.runtime && i.agent == report.agent
+                })
+        });
+        let mut card = card()
+            .child(section_title(
+                "已安装插件 · OMP 原生",
+                "主动查询官方 19.9.2 本地注册信息（包 / 本地链接、全局或项目市场记录），不查询在线市场，不自动启动扩展。配置启用仅表示 OMP 列表报告状态，不代表文件健康或当前会话已加载。",
+            ))
+            .child(settings_row()
+                .child(btn(cx, if report.is_some() { "重新读取原生插件" } else { "读取原生插件" }, I::Redo2, |s, _, _| {
+                    ensure!(!s.settings_panel.busy, "请等待其他配置操作完成");
+                    let inv = s.settings_panel.inventory.as_ref().context("请先刷新本地 OMP 配置")?;
+                    ensure!(inv.project == s.project && inv.runtime == s.store.runtime, "项目或 Runtime 已改变，请刷新");
+                    s.settings_panel.plugin_confirm = Some((inv.project.clone(), inv.runtime.clone(), inv.agent.clone()));
+                    Ok(())
+                }))
+                .child(btn(cx, "官方插件列表", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 插件", &["plugin", "list"], w, cx)))
+                .child(btn(cx, "插件诊断", I::SquareTerminal, |s, w, cx| s.settings_terminal("OMP 诊断", &["plugin", "doctor"], w, cx))));
+        if state.plugin_confirm.as_ref().is_some_and(|(p, r, a)| p == &self.project
+            && r == &self.store.runtime && state.inventory.as_ref().is_some_and(|i| &i.agent == a)) {
+            card = card.child(col().p_3().gap_2().border_1().border_color(rgb(0xe1c68e)).rounded_md()
+                .child(hint("仅对可信的当前 Runtime/项目执行 omp --version 与 omp plugin list --json。OMP 会读取本地配置及插件注册文件，可能产生日志；不安装、更新、启停插件或导入扩展，不查询在线市场。Studio 仅保留安全列表字段，不显示插件路径、设置、凭据默认值或原始输出。"))
+                .child(settings_row()
+                    .child(action(cx, "plugin-query-cancel", "取消", |s, _, _| { s.settings_panel.plugin_confirm = None; Ok(()) }))
+                    .child(action(cx, "plugin-query-confirm", "确认读取本地列表", |s, _, _| s.query_installed_plugin_report()))));
+        }
+        if !state.plugin_status.is_empty() {
+            card = card.child(note(&state.plugin_status, if state.busy { DIM } else { RED }));
+        }
+        if let Some(report) = report {
+            card = card.child(hint(format!(
+                "上次明确查询：{} · 共 {} 条原生记录。状态不是持续监控，外部更改后请重新查询。",
+                report.at, report.rows.len()
+            )))
+            .child(group()
+                .child(tab(cx, "全部插件", state.plugin_filter.is_none(), |s, _, _| { s.settings_panel.plugin_filter = None; Ok(()) }))
+                .child(tab(cx, "全局插件", state.plugin_filter == Some(PluginScope::User), |s, _, _| { s.settings_panel.plugin_filter = Some(PluginScope::User); Ok(()) }))
+                .child(tab(cx, "项目插件", state.plugin_filter == Some(PluginScope::Project), |s, _, _| { s.settings_panel.plugin_filter = Some(PluginScope::Project); Ok(()) })));
+            let matching = report.rows.iter().filter(|row| state.plugin_filter.is_none_or(|scope| scope == row.scope)).collect::<Vec<_>>();
+            for row in matching.iter().take(120) {
+                let mut versions = row.versions.iter().take(5).cloned().collect::<Vec<_>>().join(" · ");
+                if row.versions.len() > 5 {
+                    versions.push_str(&format!(" · 另有 {} 版本", row.versions.len() - 5));
+                }
+                let color = match row.state { PluginState::Enabled => GREEN, PluginState::Disabled => DIM, PluginState::Mixed => RED };
+                let mut item = col().gap_1().flex_1().min_w(px(185.)).child(text(&row.id))
+                    .child(hint(format!("{} · {} · 版本 {} · {} 条记录", row.scope.label(), row.kind.label(), versions, row.record_count)));
+                if row.kind == PluginKind::Package {
+                    item = item.child(hint(match row.feature_count {
+                        Some(n) => format!("OMP 报告选择了 {n} 项特性（此项目生效配置可能含覆盖）"),
+                        None => "特性由 OMP 默认值决定；此项目生效配置可能含覆盖".into(),
+                    }));
+                }
+                if row.shadowed_by_project {
+                    item = item.child(hint("OMP 报告当前项目安装优先；全局记录被覆盖").text_color(rgb(DIM)));
+                }
+                card = card.child(settings_row().py_2().border_b_1().border_color(rgb(LINE))
+                    .child(item).child(text(row.state.label()).text_color(rgb(color)).text_size(px(12.))));
+            }
+            if matching.is_empty() {
+                card = card.child(hint("此查询范围没有 OMP 返回的注册记录。其他来源请使用官方技能 / 插件界面。"));
+            }
+            if matching.len() > 120 {
+                card = card.child(hint("界面仅显示前 120 条；可切换范围，或打开官方插件列表查看完整结果。"));
+            }
+        } else if state.plugin_status.is_empty() {
+            card = card.child(hint("尚未查询。普通设置刷新不会运行 OMP 插件命令。"));
+        }
+        card.child(hint("启停、卸载或升级请使用官方 OMP 管理入口，并核对作用域。现有会话不会因本列表而重启或加载插件。"))
+    }
     fn skills_settings(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let mut list=card().child(section_title("已安装 Skills","仅扫描原生全局/项目技能文件夹，不启动 OMP 或插件发现；其他来源请通过明确打开的 OMP 官方界面管理。目录开启不代表当前会话一定加载。"))
             .child(self.setting_scope(cx))
             .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("skill_search"))).child(btn(cx,"刷新列表",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())})))
-            .child(settings_row().child(btn(cx,"插件列表",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 插件",&["plugin","list"],w,cx)))
-                .child(btn(cx,"插件诊断",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP 诊断",&["plugin","doctor"],w,cx)))
-                .child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
+            .child(settings_row().child(btn(cx,"OMP 官方技能发现",I::SquareTerminal,|s,w,cx|s.settings_terminal("OMP Skills",&["skill","list"],w,cx))));
         if let Some(inv) = state.inventory.as_ref() {
             let q = self.val("skill_search", cx).to_lowercase();
             let rows = inv.skills.iter().filter(|r| {
@@ -3319,7 +3478,7 @@ impl Studio {
                     })
                 },
             ));
-        let mut result = col().gap_4().child(list).child(install);
+        let mut result = col().gap_4().child(self.plugin_settings_card(cx)).child(list).child(install);
         if let Some(pending) = &state.skill_update_pending {
             if let Some(receipt) = &pending.provenance {
                 result=result.child(card().child(title(format!("检查 {} 更新",pending.name)))
@@ -3515,6 +3674,7 @@ impl Studio {
             .child(section.label())
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.settings_panel.section = section;
+                s.settings_panel.plugin_confirm = None;
                 if !s.error {
                     s.status.clear();
                 }
