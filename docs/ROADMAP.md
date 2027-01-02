@@ -99,5 +99,7 @@ cargo build --release --locked
 
 第六轮新增真实 Windows ConPTY（中文输入输出、颜色、选区、尺寸及重启）验收、无 Git 普通目录快照实际 GUI、原生问题修改分支与大图附件实际 GUI/localhost 模型验证；独立版本 Runtime 已通过实际 Linux 官方二进制安装诊断，Windows 真实 fixture 门禁已加入；安全凭据仍处于实验，必须解决完整运行生命周期以后才开放 GUI 真密钥。
 
+第六版 0.1.4 已发布：[下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991)、[Windows CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946565)、[Linux CI](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946512)。真实 Windows 旧版升级保留配置、2 种 compact 尺寸、独立官方 Runtime 安装诊断、全部五项门禁及两份完整下载文件校验已通过。第七轮继续安全官方登录交接、文件/工作树操作和后台提醒，不启用未通过完整凭据安全生命周期验收的方案。
+
 - [x] 第七轮：官方登录按提供商 ID 明确确认，独立系统终端避免 Studio PTY 秘密回显，精确 Runtime 绑定、多账号状态与存储 alias、手动刷新；Linux synthetic 测试和 Windows FFI cross-target check 通过。
 - [ ] 第七轮：真实 Windows 独立 Console synthetic test 的 CI 验收、GPUI 点击回归；官方无明文回退凭据接口/安全 GUI 密钥提示及真实账号 OAuth 仍需授权验证。

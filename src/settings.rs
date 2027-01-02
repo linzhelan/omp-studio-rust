@@ -2058,6 +2058,7 @@ impl Studio {
                 if inv.is_some_and(|i|i.online_catalog) {"本次查询的 OMP 模型目录"}else{"本地配置模型"},
                 if inv.is_some_and(|i|i.online_catalog) {"仅来自本次明确触发的 OMP 查询，可能为缓存目录，不代表实际连接成功。"}else{"只读取 models.yml / models.yaml 中的自定义模型，不启动 OMP、不联系提供商；内置/发现模型须明确查询。"},
             ))
+            .child(settings_row().child(btn(cx,"登录内置服务商 / 管理账号",I::Globe,|s,_,_|{s.settings_panel.select_runtime();s.refresh_settings();Ok(())})))
             .child(settings_row().child(div().flex_1().min_w(px(190.)).child(self.input("model_search"))).child(btn(
                 cx,
                 "刷新本地配置",
@@ -2312,7 +2313,6 @@ impl Studio {
             .child(choice(cx,"auth-none","无认证 / 本地",state.provider_auth==Auth::None,|s,_,_|{s.settings_panel.provider_auth=Auth::None;Ok(())}))
             .when(state.editing_provider.is_some(),|d|d.child(choice(cx,"auth-retain","保留原认证",state.provider_auth==Auth::Retain,|s,_,_|{s.settings_panel.provider_auth=Auth::Retain;Ok(())}))))
             .when(state.provider_auth==Auth::Env,|d|d.child(field(self,"provider_env","API Key 环境变量名（如 MY_PROVIDER_KEY，不填写密钥本身）")))
-            .child(settings_row().child(btn(cx,"登录内置服务商 / 管理账号",I::Globe,|s,_,_|{s.settings_panel.select_runtime();s.refresh_settings();Ok(())})))
             .child(hint("内置服务商请使用独立 OMP 官方登录。自定义服务商可引用您已配置的系统环境变量；Studio 不采集密钥。环境变量不提供隔离：原生 shell、MCP 和扩展可能继承；仅对话模式中主动执行相关原生命令仍可能暴露变量。请只在完全可信配置中使用。"))
             .child(field(self,"provider_model","模型 ID（启用自动发现时可留空）"))
             .child(field(self,"provider_label","模型显示名（可选）"))

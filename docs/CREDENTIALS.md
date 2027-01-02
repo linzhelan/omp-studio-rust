@@ -44,4 +44,24 @@ Studio 的 Runtime 设置现可直接显示本地加密**偏好**及来源，无
 - Linux 仅尝试系统已安装且绝对路径的已知 GNOME Terminal / Konsole / xterm，参数单独传递，无 shell、无 stdout 捕获；启动器结束不代表账号登录完成。若未安装这些终端，或 macOS/其他平台暂未验证自动外部终端打开方式，可明确复制不含密钥的官方登录命令并在个人系统终端手动粘贴，不能粘贴到 Studio 对话。未实现 GUI 输入密钥或 OAuth 回调。
 - 登录窗口进程退出（包括退出码 0）不是已登录、加密成功或远端撤销的证明。Studio 不自动刷新、重试、授权或终止原生登录窗口。取消等待并不取消外部认证；请在独立窗口中按 Ctrl+C/取消授权/关闭，在设置中确认窗口结束，然后主动刷新提供商及实际存储账号。退出失败、超时或手动复制命令同样要求核对。已有 Studio 会话可能需要重新连接。
 
-**验证：** 校验官方 v19.9.2 二进制并在隔离、外部代理关闭的 profile 执行帮助命令：`login --help` 确认 positional provider，`auth --help` 只有 export/import/key，没有安全 secret 模式或可证明的 auth-status 查询。Linux 独立 Rust harness 四项 synthetic 测试通过（确认绑定路径/项目、argv 安全、已知终端 scope/退出观测、停止等待不伪装取消）；Windows GNU Rust 目标 `cargo check --all-targets` 通过真实 Win32 实现及测试代码。在完整 Windows CI 中新增普通测试，构建不涉及 OMP 或外部网络的小型 Console fixture，要求其 stdin/stdout/stderr 均通过 GetConsoleMode、记录精确 argv/cwd 并以 7 退出，验证独立窗口不继承 Studio 输出。此处不声称真实 Windows 窗口测试已通过，待 CI；不做真实 OAuth、不读取任何真实凭据或系统 vault。完整 GPUI 点击集成仍待回归。
+**验证：** 校验官方 v19.9.2 二进制并在隔离、外部代理关闭的 profile 执行帮助命令：`login --help` 确认 positional provider，`auth --help` 只有 export/import/key，没有安全 secret 模式或可证明的 auth-status 查询。Linux 独立 Rust harness 四项 synthetic 测试通过（确认绑定路径/项目、argv 安全、已知终端 scope/退出观测、停止等待不伪装取消）；Windows GNU Rust 目标 `cargo check --all-targets` 通过真实 Win32 实现及测试代码。在完整 Windows CI 中新增普通测试，构建不涉及 OMP 或外部网络的小型 Console fixture，要求其 stdin/stdout/stderr 均通过 GetConsoleMode、记录精确 argv/cwd 并以 7 退出，验证独立窗口不继承 Studio 输出。此处不声称真实 Windows 窗口测试已通过，待 CI；不做真实 OAuth、不读取任何真实凭据或系统 vault。下文记录了 Linux GPUI 点击回归；真实 Windows Console 测试仍以 CI 为准。
+
+### 第七轮实际桌面账号验证（Linux，纯本地 synthetic runtime）
+
+真实集成 debug 构建 SHA-256 `70c47a711189ed7f5cee4806a53ee4f4e8c4cfbeb2f2b4cc50ece29447b43659`，独立 Xvfb 1280×900、临时 HOME/profile/项目、一个路径含空格的假 OMP，外部 HTTP 代理关闭。所有服务商和凭据标识均为合成数据，不访问任何生产授权服务；本机未安装已支持的独立 Linux 系统终端，验收的是明确的手动复制 fallback。
+
+1. Settings → Models → 点击「登录内置服务商 / 管理账号」真实进入 Runtime / 账号，未自动运行账号 RPC。主动点击读取服务商后，合成目录分别正确呈现可登录、存在认证来源、不可用；不可用项没有登录按钮。
+2. 点击指定的 synthetic Codex row「登录此服务商」，确认卡显示准确的 `openai-codex`，独立窗口、运行时联网及 OMP 可能明文回退的具体警告。不支持系统终端时只有「复制官方登录命令」而不是悄悄打开 Studio 内置终端。点击复制后没有启动任何 login 进程、没有 PTY、没有自动刷新账号；必须由用户确认外部窗口结束。测试把非秘密合成命令粘贴到不会执行命令的本地模型搜索框仅用于查看首尾，核验路径空格正确引用且末尾为 `login 'openai-codex'`；随后清除，未执行该命令。
+3. 确认结束后仍无自动 RPC。主动重新读取提供商，点击 Codex 查看指定账号；界面真实显示两个合成凭据：OAuth #41（`example@invalid.test`）和 API Key #42（原始假 API-key 标签已遮蔽），均来自原生 `native-alias` 储存服务商。合成 runtime 日志仅版本检测、两次用户主动 `get_login_providers`、一次 `get_logout_accounts {providerId:openai-codex}`，且各 RPC cwd 均在隔离临时目录；**零 login、logout、prompt、生产 OAuth 请求**。
+
+真实界面曝光一个小易用性改进：旧模型页登录入口位于自定义表单中部，需滚动；后续独立小修改将同一入口前置到模型目录首屏。截图对应本次实际验收构建，不声称新布局已经重新拍摄。
+
+![从模型设置进入账号管理](screenshots/phase7-login-model-entry.png)
+
+![指定提供商和独立系统终端确认](screenshots/phase7-login-provider-confirm.png)
+
+![手动复制后等待用户明确完成或关闭](screenshots/phase7-login-copy-await.png)
+
+![复制命令的实际安全本地文本检查，未执行](screenshots/phase7-login-copy-verify.png)
+
+![账户标识、存储来源及 API Key 标签遮蔽](screenshots/phase7-login-account-rows.png)

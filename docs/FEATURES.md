@@ -1,5 +1,26 @@
 # 功能完成情况
 
+## 当前验收总览（第七轮候选）
+
+以下是现有工作台的**实际可用范围与未完成边界**。已验证分为生产代码自动化、官方 Runtime 本地回环、真实 GPUI 点击和 Windows hosted 实机；不能相互替代。未使用真实商业账号、收费模型或用户设备来测试。独立实验不等于已随正式版本交付。
+
+| 优先级 / 模块 | 已实现、实测依据 | 仍需完善 / 不宣称完成 |
+| --- | --- | --- |
+| P0 Runtime | 固定官方 OMP 随 Windows 包、检测、指定路径、下载校验、独立安装/明确选用/回滚、真实会话恢复、阻断无效审批；实际 Windows Runtime 安装诊断及 Linux GPUI 验证 | 自动更新不会覆盖运行中二进制；复杂异常/外部运行时兼容与崩溃恢复继续覆盖 |
+| P0 AI 对话 | 真实流式消息、思考/工具/审批、Markdown、图片、费用统计、分页/搜索、独立窗口、原生完整/消息节点/修改问题分支；真实官方 OMP localhost 多项 smoke | 未按真实商业账号验证完整输出差异；原生接口不支持的图片分支/复杂表单等不伪造 |
+| P0 输入 | 多行、Enter/Shift+Enter、独立草稿、原生指令/文件/Agent 引用、图片预览、显式压缩、模型能力与动态帧预算；真实拖拽/vision/text-only 验证 | 实际 Windows 中文 IME、粘贴在多平台的完整体验及官方入站 1MiB 推荐上限；大文本引用是截断预览，不是自动全文 |
+| P0 模型和凭据 | 图形服务商与模型配置、环境变量引用、连接测试、收藏/默认模型、账号清单、独立官方登录入口（第七轮）；真实本地模型 | **安全图形密钥录入尚未交付**。Windows 隔离严格加密实验已通过，但官方普通运行时存在明文回退/环境继承；需要完整严格生命周期、用户真实 OAuth/商业模型继续验收 |
+| P0 项目/会话 | 项目分组/收藏/归档/独立草稿/并行运行/原生分支/恢复布局；真实父子会话与原日志保留、后台审批/结束提醒（第七轮实际双会话 GUI） | 应用内通知不等于系统通知，应用关闭后无运行任务 |
+| P0/P1 修改审查与快照 | 普通目录无 Git 的真实审批写入、审查/恢复备份；Git 项目已有修改保护、行级左右 Diff、拒绝不明路径/冲突 | 二进制、超限文本、隐私/排除路径不纳入；外部编辑归因不能保证；Windows 用户真实文件系统边界继续验收 |
+| P1 文件与 Git | 真目录树/全局搜索/多标签编辑/行号/查找替换/校验外部改动、真实 Git 状态/分支/暂存/提交历史/AI 提交说明；第七轮新增结构化工作树与文件操作 | 第七轮实际 Linux 工作树 GUI 与右键操作验收通过；外部编辑器实机待验，Linux 外部默认编辑不盲目运行；无需完整 IDE/LSP |
+| P1 终端 | portable-pty/vt100，多标签/复制选择/动态尺寸/ANSI，真实 Windows ConPTY 中文/色彩/尺寸/退出/重启 | Windows 用户实际 IME/PowerShell 5.1 环境、所有终端应用兼容未覆盖 |
+| P1 Agent Hub | 原生子 Agent 运行状态、实时输出、父子关联与支持范围内的暂停/恢复/补充/停止，官方 localhost 验证 | 不伪造原生未支持的独立任务接口 |
+| P1 MCP 与 Skills | 真配置管理、独立 MCP 测试、当前已运行会话工具/prompt、真实 EOF 重连、全局/项目 Skills 安装/启停/编辑/调用/备份，实际 GUI 与 RPC | MCP 逐服务在线/进程/日志不可从当前 RPC 可靠获取；未测试用户未指定远端服务，插件市场暂缓 |
+| P2 软件体验 | Windows 原生浅色三栏、持久布局、13 类设置、真实用量、快捷键、实际 Windows 安装/卸载/上一版升级、真实固定 Runtime、官方发行校验和更新检测；第七轮保存验证及安全退出交接 | 无物理 Windows 多 DPI/IME 数据；不自动执行未确认的安装器；未宣称硬件 GPU 的低 CPU 或内存 |
+| P2 性能 | 实测 100003 历史的分页/搜索，异步 IO，低空闲 CPU；第七轮聚焦成本证实 Linux 软件 Vulkan 约 2Hz 正常 caret 全场呈现，无重复动画循环证据 | 实际 Windows GPU、启动和设备性能待测；不通过关闭输入动画伪造跑分 |
+
+原版非核心 Web/远程/语音/屏幕共享等按用户范围暂不扩展。后文保留每一轮的详细代码、实机截图、命令和发布链接。
+
 基线审计：Rust `3d411c5`，参考原版 `2cd5449`。以下为源码/既有 README 中可见的基线能力；没有因此声称本轮构建或真机验证通过。审计状态：**已有**＝实现存在待回归；**部分**＝流程存在但有限制；**待实现**＝本轮尚未实现；**暂缓**＝明确不属于本阶段。后续附提交或测试报告。
 
 | 优先 | 模块 | 基线状态 | 现有实现 / 主要差距 |
@@ -222,4 +243,13 @@ Skills 已新增可信 GitHub 来源/commit/指纹、显式暂存与审查、备
 第六轮最终 0.1.4 Linux 源码本地 `cargo fmt --check`、`cargo check --all-targets --locked --offline`、`cargo clippy --all-targets --locked --offline`、`cargo test --locked --offline`（149 passed / 9 ignored / 0 failed）、`cargo build --release --locked --offline` 均退出 0。实际 release 62,493,760 字节，SHA256 `a5a42f086bcefd8699eaf93a8d09f95efdce2358a3331dbe451ac45e8229a0cd`；[真实干净配置首页检测到官方 OMP 19.9.2](phase6-release-home.png)，Linux 软件 Vulkan 原生窗口正常打开和 WM_DELETE_WINDOW 关闭（exit 0，无 panic）。当前整合版七项真实官方 OMP localhost native adapter 测试（指定节点、完整分支、编辑问题分支、只对话、Git AI、MCP、Agent Hub）全部通过，未使用真实账号或商业服务。第六轮 Windows 自动构建及实际升级、Runtime fixture 需查看对应发布 CI。
 
 最终固定校验版 Runtime 的实际官方源码测试：在第六轮 0.1.4 合并后的测试二进制上执行 `official_native_fixture_install_and_diagnose --ignored`，使用经固定 SHA256 核验的真实官方 Linux 394013200 字节 OMP 19.9.2，1 passed（33.68 s），隔离 Runtime --version 实际返回 `omp/19.9.2`，源文件身份和权限未变，新安装槽独立，临时文件按测试边界清理。 实际 Linux GPUI 在官方发行 API 403 限流时明确显示错误，使用已知校验固定版入口核验现有 375.8 MiB 官方文件、明确 data-only 安装、隔离实际版本查询后选用唯一新目录，再明确恢复原 bundled 路径；原文件及管理槽 SHA 一致，原 inode/权限不变，配置切换/上一设置持久化均核对，见 [固定版实机证据](RUNTIME-INSTALL.md)。固定版本不冒充最新发行。
+
+### 0.1.4 第六版实际交付
+
+[正式 Windows 预览下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-7707c991) 对应 `7707c9916bc7e72f0cb6f38852af804d6d52668a`；原始 Windows 运行在 MSI/窗口验证步骤无界等待，安全改为有界控制与独立截图 helper 后重跑（Rust 源码未改变）。实际 [Windows CI 53220946565](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946565) 和 [Linux CI 53220946512](https://github.com/linzhelan/omp-studio-rust/actions/runs/53220946512) 全五项门禁成功。Windows 141 passed/9 ignored、Linux149 passed/9 ignored，0 failed；实际官方 Windows Runtime 安装+隔离版本测试额外 1 passed（23.19s），真实原生窗口96 DPI下 920×685 和 980×700 两种尺寸响应、正常关闭、MSI卸载，1024×720宿主更大窗口跳过。实际已验证旧0.1.3 MSI安装、升级、旧产品不存在（卸载返回1605）、本地合成配置保留、升级版卸载不删除配置。GitHub 公共发行 API 限流403；发布 CI 真实链接可用，独立实际完整下载两份官方文件并流式计算 SHA256，全部与独立下载的清单一致：MSI 204935168 字节 `7ab2e734972edda57955df029bbf3ac21a2314f1c3d01b998b7cb00bfe1b9436`、ZIP 208601208 字节 `7b921759f1392e63c1694bf3ad68d5f3f9375b7fad7cbe2d7a1461747b5768d9`、清单188字节 `bd1ba0800c44629bf87875cd74aaf09a70ffc658e1ddafe718bbb7a3c49187f6`。未声称完成真机多 DPI、中文 IME、商业账号或安全图形密钥全生命周期。
+
 - 第七轮账号入口：用户可在模型页直接跳到账号管理，按官方提供商清单确认选择并独立启动 `omp login <provider>`（Windows 原生独立 Console；Linux 支持已知系统终端，其他平台手动复制命令），不进入 Studio PTY，不捕获秘密或认证输出；实际账号以重新读取官方清单为准，确认单独凭据退出。官方未提供可验证安全的 GUI 密钥保存，存储回退限制保留。Linux synthetic 四项通过，Windows FFI 和测试 cross-target check 通过；真实 Windows Console synthetic test 已加入普通测试，待 CI。详见 [CREDENTIALS.md](CREDENTIALS.md)。
+
+- 第七轮 Linux 真实 GPUI 合成账号验收通过：模型页到账号入口、指定提供商确认、在无支持系统终端时手动复制 exact login <provider> 而不启动 Studio PTY、确认后主动刷新及别名/类型/API Key 标签遮蔽。没有生产 OAuth 或实际凭据；[真实截图](CREDENTIALS.md#第七轮实际桌面账号验证linux纯本地-synthetic-runtime)。
+
+第七轮真实 Linux GPUI 工作树验收：[截图与证据](WORKTREES-GUI-SMOKE.md)。隔离 Git 2.56.1 六个初始实际注册工作树，显示主/当前标记、HEAD/分支/路径；dirty / ignored / locked / 关联 Studio 会话真实拒绝；二次确认移除独立干净未使用的工作树，真实路径及登记消失、分支保留、原项目及旧分支、未发送草稿字节保持；另实际创建新工作树。文件 GUI [五张实测截图](FILE-MENU-GUI-SMOKE.md) 验证两处右键菜单、四次复制路径、引用/附件留在当前未发送草稿、未保存保护，未调用外部程序。后台提醒 [真实双会话](BACKGROUND-NOTICES.md) 实测 offscreen 审批铃铛、返回原生授权、再次切换后实际完成铃铛和已读清除，应用内提醒非系统通知。
