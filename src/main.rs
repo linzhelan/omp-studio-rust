@@ -7,6 +7,7 @@ mod composer_keys;
 mod composer_native_tests;
 mod data;
 mod editor_find;
+mod editor_quote;
 mod entry_fork;
 mod file_actions;
 mod file_tree;
@@ -15,6 +16,7 @@ mod media;
 mod native_fork;
 mod onboarding;
 mod popout;
+mod quote_literal;
 mod rpc;
 mod settings;
 mod terminal_quote;
@@ -150,6 +152,7 @@ struct Studio {
     editor_order: Vec<PathBuf>,
     editor_close_pending: Option<PathBuf>,
     editor_find: editor_find::FindState,
+    editor_quote: Option<editor_quote::Offer>,
     workspace_watch_generation: u64,
     workspace_watch_busy: bool,
     repo: Repo,
@@ -295,6 +298,7 @@ impl Studio {
             editor_order: Vec::new(),
             editor_close_pending: None,
             editor_find: editor_find::FindState::default(),
+            editor_quote: None,
             workspace_watch_generation: 0,
             workspace_watch_busy: false,
             repo: Repo::default(),
@@ -945,6 +949,7 @@ impl Studio {
     }
     fn visit(&mut self, p: PathBuf, w: &mut Window, cx: &mut C) -> Result<()> {
         self.terminal_quote = None;
+        self.editor_quote = None;
         self.check_doc(cx)?;
         ensure!(p.is_dir(), "找不到项目文件夹");
         let p = p.canonicalize()?;
@@ -1028,6 +1033,7 @@ impl Studio {
     }
     fn go(&mut self, p: Page, w: &mut Window, cx: &mut C) -> Result<()> {
         self.terminal_quote = None;
+        self.editor_quote = None;
         if matches!(p, Chat | Files | Git | Shell) && !self.project.is_dir() {
             self.page = Connect;
             self.info("先选择一个本地项目");
@@ -1089,6 +1095,7 @@ impl Studio {
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut C) -> Result<()> {
         self.terminal_quote = None;
+        self.editor_quote = None;
         let session = self.store.sessions.get(i).context("找不到会话")?;
         ensure!(
             !self.project_io_busy(&session.project),
@@ -1549,6 +1556,19 @@ impl Studio {
             .is_some_and(|field| composer_is_composing(field, w, cx))
         {
             return false;
+        }
+        if self.page == Files && self.editor_quote.is_some() {
+            if key.key == "escape" && !key.modifiers.modified() {
+                self.editor_quote = None;
+                self.focus_field("editor", w, cx);
+                return true;
+            }
+            // Preview is not the hidden editor. Never save/close/search its
+            // buffer via a global shortcut while the confirmation is visible.
+            if key.modifiers.secondary() && matches!(key.key.as_str(), "s" | "w" | "f") {
+                self.info("先确认或取消代码选区预览，再操作编辑器");
+                return true;
+            }
         }
         if key.key == "escape" && !key.modifiers.modified() {
             if self.page == Files && self.editor_find.open {

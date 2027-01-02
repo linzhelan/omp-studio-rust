@@ -1,7 +1,7 @@
 //! Literal, Unicode-aware current-draft find/replace. All ranges are UTF-8 bytes
 //! until the single GPUI EntityInputHandler edit boundary (UTF-16).
 use anyhow::{Context as _, Result, ensure};
-use gpui_component::input::Rope;
+use gpui_component::input::{Rope, RopeExt};
 use regex::RegexBuilder;
 use std::{cell::RefCell, ops::Range};
 
@@ -136,35 +136,27 @@ pub fn replaced(text: &str, ranges: &[Range<usize>], replacement: &str) -> Resul
     Ok(out)
 }
 
-pub fn quote(
-    path: &str,
-    first_line: usize,
-    last_line: usize,
-    selected: &str,
-    dirty: bool,
-) -> Result<String> {
-    ensure!(!selected.is_empty(), "请先在编辑器中选择代码");
+/// Derive physical LF line coordinates directly from the already-open Rope.
+/// No prefix string allocation, disk read, or whole-document fallback.
+pub fn selected_lines(text: &Rope, range: &Range<usize>, selected: &str) -> Result<(usize, usize)> {
     ensure!(
-        selected.len() <= MAX_QUOTE_BYTES,
-        "选区超过 32 KB，请缩小选区"
+        range.start < range.end && !selected.is_empty(),
+        "请先选择代码"
     );
-    // Fence must be longer than any backtick run inside the exact user selection.
-    let mut max_run = 0;
-    let mut run = 0;
-    for c in selected.chars() {
-        if c == '`' {
-            run += 1;
-            max_run = max_run.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let fence = "`".repeat((max_run + 1).max(3));
-    let label = serde_json::to_string(path)?;
-    let state = if dirty { "（未保存草稿）" } else { "" };
-    Ok(format!(
-        "文件 {label}，第 {first_line}–{last_line} 行{state}：\n{fence}\n{selected}\n{fence}"
-    ))
+    let start = text.offset_utf16_to_offset(range.start);
+    let end = text.offset_utf16_to_offset(range.end);
+    ensure!(
+        start < end
+            && text.offset_to_offset_utf16(start) == range.start
+            && text.offset_to_offset_utf16(end) == range.end
+            && end - start == selected.len()
+            && text.slice(start..end).to_string() == selected,
+        "选区边界或文本已变化，请重新选择"
+    );
+    let first = text.offset_to_point(start).row + 1;
+    let last = first + selected.bytes().filter(|&b| b == b'\n').count()
+        - usize::from(selected.ends_with('\n'));
+    Ok((first, last))
 }
 
 #[cfg(test)]
@@ -218,12 +210,20 @@ mod tests {
         assert!(state.cache.borrow().is_none());
     }
     #[test]
-    fn quote_contains_exact_selection_and_safe_fence() {
-        let s = quote("a\n.rs", 2, 3, "猫😀\n```\n", true).unwrap();
-        assert!(s.contains("a\\n.rs"));
-        assert!(s.contains("未保存草稿"));
-        assert!(s.contains("````\n猫😀\n```\n\n````"));
-        assert!(quote("x", 1, 1, "", false).is_err());
-        assert!(quote("x", 1, 1, &"a".repeat(MAX_QUOTE_BYTES + 1), false).is_err());
+    fn selection_coordinates_use_actual_utf16_and_lf_without_copying_prefix() {
+        let body = "prefix 😀\r\nfirst 猫\r\nlast 😀\nend";
+        let rope: Rope = body.into();
+        let start = body.find("first").unwrap();
+        let end = body.find("end").unwrap();
+        let range = utf16_range(body, start..end).unwrap();
+        assert_eq!(
+            selected_lines(&rope, &range, &body[start..end]).unwrap(),
+            (2, 3)
+        );
+        let emoji = body.rfind('😀').unwrap();
+        let range = utf16_range(body, emoji..emoji + '😀'.len_utf8()).unwrap();
+        assert_eq!(selected_lines(&rope, &range, "😀").unwrap(), (3, 3));
+        assert!(selected_lines(&rope, &(range.start + 1..range.end), "😀").is_err());
+        assert!(selected_lines(&rope, &range, "other").is_err());
     }
 }
