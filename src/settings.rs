@@ -2026,7 +2026,7 @@ impl Studio {
         }
         card.child(settings_row().child(btn(cx,"刷新本地偏好",I::Redo2,|s,_,_|{s.refresh_settings();Ok(())}))
             .child(btn(cx,"官方凭据说明",I::ExternalLink,|_,_,cx|{cx.open_url("https://github.com/can1357/oh-my-pi/blob/7b1cdd452dae9650787ed1a42058ea1ee646d643/docs/providers.md");Ok(())})))
-            .child(hint("Studio 尚不提供安全的图形化密钥录入。OMP 的官方登录由用户主动打开，仍须确认操作系统凭据库及其存储策略。"))
+            .child(hint("普通 OMP 模式仍不采集 API Key。官方登录由用户主动打开，仍须确认操作系统凭据库及存储策略。如本机通过独立严格配置门禁，可选择下方独立入口；不会迁移普通凭据。"))
             .child(strict_gui::status_card(cx))
     }
     /// Runtime selection is a whole-Studio decision. Do not change the

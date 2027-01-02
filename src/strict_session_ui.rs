@@ -1,7 +1,7 @@
 //! Native restricted-session prototype. This path never constructs a stock
 //! Agent, reads a credential, sends raw RPC, or persists chat into Store.
 //! The worker alone owns the verified runtime, profile lease and Approval.
-#![allow(dead_code)] // release gate remains disabled; settings integration is separate.
+#![allow(dead_code)] // optional preview remains separate from ordinary sessions.
 use crate::composer_keys::{self, ComposerNewline, SendPrompt};
 use crate::rpc::strict_runtime::{
     self as strict, Approval, Event, Failure, Manager, Selection, StrictSession,
@@ -25,7 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RELEASE_APPROVED: bool = false;
+// Independent review of the exact Phase14 native restricted session GUI:
+// source 5c2b8ed9 / actual hosted run 53239803159. The reviewed runtime
+// build/pin/status gates and explicit start consent are still mandatory.
+const RELEASE_APPROVED: bool = true;
 const DISPLAY_TEXT: usize = 64 * 1024;
 const EMPTY_OUTPUT_HINT: &str =
     "模型没有返回内容，自动重试已停止。此轮结束后可手动决定是否再次发送。";

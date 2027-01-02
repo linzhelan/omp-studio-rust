@@ -1,6 +1,8 @@
 use super::*;
 #[test]
 fn production_gate_refuses_before_profile_or_secret_operations() {
+    // The reviewed product build may opt in on Windows x64; the Rust test
+    // executable itself always remains isolated to explicit fixtures.
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("not-yet-created");
     assert!(!production_available());
@@ -9,6 +11,23 @@ fn production_gate_refuses_before_profile_or_secret_operations() {
         Err(Failure::Disabled)
     ));
     assert!(!missing.exists());
+}
+#[test]
+fn reviewed_gui_policy_is_windows_x64_non_test_only() {
+    assert!(reviewed_gui_build(true, true, false));
+    for (reviewed, windows_x64, test_fixture) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        assert!(!reviewed_gui_build(reviewed, windows_x64, test_fixture));
+    }
+    assert!(!GUI_ENABLE);
+    assert!(!production_available());
 }
 #[test]
 fn exact_status_marker_requires_identity_schema_and_os_vault() {

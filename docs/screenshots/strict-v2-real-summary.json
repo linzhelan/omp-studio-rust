@@ -1,0 +1,19 @@
+{
+  "releasedWindowsSha256": "8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f",
+  "actualNativeGui": true,
+  "actualReviewedDownload": true,
+  "actualReviewedInstall": true,
+  "actualStrictImport": true,
+  "actualDedicatedVaultCreation": true,
+  "stockSlotInitiallyAndFinallyEmpty": true,
+  "vaultLossRefused": true,
+  "noStockReplacement": true,
+  "modelRequests": 9,
+  "modelDirectoryRequests": 0,
+  "blockedProxyRequests": 0,
+  "syntheticCredentialScan": "no persisted fake/master",
+  "realUserCredentials": false,
+  "productionGate": false,
+  "restrictedSession": true,
+  "oneEmptyRequestNoRetry": true
+}

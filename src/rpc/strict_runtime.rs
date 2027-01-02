@@ -1,7 +1,8 @@
-//! Future dedicated managed strict runtime. No stock Agent fallback, no UI
-//! capture before GUI approval. The reviewed unsigned experimental Windows
-//! artifact supports no-execution verified installation; the launch/key gate
-//! remains false. All I/O methods are worker operations.
+//! Dedicated experimental managed strict runtime. No stock Agent fallback,
+//! no UI capture before exact native status and explicit consent. The reviewed
+//! unsigned Phase14 Windows x64 artifact supports independently verified
+//! data-only installation and optional restricted GUI sessions.
+//! All I/O methods are worker operations.
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -158,9 +159,16 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     vault_lifecycle_reviewed: true,
     protocol: VaultProtocol::DedicatedV2,
 });
-// Keep secret entry/runtime launch unavailable until the integrated GUI
-// lifecycle and approvals have been independently tested and reviewed.
-const GUI_ENABLE: bool = false;
+// Exact Phase14 Windows x64 release plus integrated native GUI review:
+// source 5c2b8ed935bc564287666bbb5542d62778d5fc06, actual hosted
+// run 53239803159. This is a compile-time release decision, not a user,
+// environment, debug, or moving release override. Test binaries remain
+// fixture-only, and every real use still verifies the fixed pin and vault.
+const fn reviewed_gui_build(reviewed: bool, windows_x64: bool, test_fixture: bool) -> bool {
+    reviewed && windows_x64 && !test_fixture
+}
+const REVIEWED_GUI_PLATFORM: bool = cfg!(all(windows, target_arch = "x86_64"));
+const GUI_ENABLE: bool = reviewed_gui_build(true, REVIEWED_GUI_PLATFORM, cfg!(test));
 fn reviewed_pin() -> Result<ReleasePin> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Failure::Disabled);
@@ -224,7 +232,7 @@ pub(crate) fn production_available() -> bool {
 }
 pub(crate) fn availability_text() -> &'static str {
     if production_available() {
-        "Windows 专用实验严格运行时与 GUI 门禁已获准；每次仍须核验已安装固定指纹和 OS vault。"
+        "Windows x64 可选实验严格运行时与 GUI 已通过审核；每次仍须核验已安装固定指纹、专用配置和 OS vault。"
     } else if reviewed_runtime_release().is_some() {
         "Windows 专用实验运行时已有审核过的固定指纹（未签名），可验证安装；密钥录入及运行仍未启用。"
     } else {
