@@ -103,8 +103,8 @@ pub(crate) fn open_test(
     selection: Selection,
     factory: impl FnOnce() -> StrictResult<StrictSession> + Send + 'static,
     cx: &mut App,
-) -> anyhow::Result<()> {
-    open_inner(
+) -> anyhow::Result<AnyWindowHandle> {
+    let (handle, _) = open_inner(
         Route {
             studio,
             project,
@@ -115,7 +115,7 @@ pub(crate) fn open_test(
         Box::new(factory),
         cx,
     )?;
-    Ok(())
+    Ok(handle)
 }
 fn open_inner(
     route: Route,
@@ -220,7 +220,11 @@ struct Pending {
 fn escape_text(value: &str, exact: bool) -> String {
     let mut out = String::new();
     for c in value.chars() {
-        if c == '\\' && exact {
+        if exact && c == ' ' {
+            out.push('·');
+        } else if exact && c == '·' {
+            out.extend(c.escape_unicode());
+        } else if c == '\\' && exact {
             out.push_str("\\\\");
         } else if c == '\n' {
             if exact {
@@ -363,9 +367,6 @@ fn worker(
                 match session.prompt(&text) {
                     Ok(()) => {
                         busy = true;
-                        if !send_event(tx, UiEvent::PromptAccepted) {
-                            return Ok(());
-                        }
                     }
                     Err(Failure::Input) => {
                         if !send_event(tx, UiEvent::PromptRejected) {
@@ -390,6 +391,11 @@ fn worker(
                 session.abort()?;
                 stopping = Some(Instant::now() + Duration::from_secs(12));
             }
+            Ok(Command::Stop) if !busy && pending.is_none() && stopping.is_none() => {
+                session.close()?;
+                let _ = send_event(tx, UiEvent::Stopped);
+                return Ok(());
+            }
             Ok(Command::Close) if !busy && pending.is_none() && stopping.is_none() => {
                 session.close()?;
                 let _ = send_event(tx, UiEvent::Closed);
@@ -403,6 +409,7 @@ fn worker(
             continue;
         };
         let ui = match e {
+            Event::PromptAccepted => Some(UiEvent::PromptAccepted),
             Event::Approval(approval) => {
                 // A second overlapping approval cannot be uniquely displayed
                 // in this limited prototype. Fail closed, no automatic answer.
@@ -487,6 +494,8 @@ struct Dialog {
     omitted: usize,
     partial: String,
     partial_truncated: bool,
+    #[cfg(test)]
+    stream_events: u64,
     scroll: ScrollHandle,
     follow: bool,
 }
@@ -521,6 +530,8 @@ impl Dialog {
             omitted: 0,
             partial: String::new(),
             partial_truncated: false,
+            #[cfg(test)]
+            stream_events: 0,
             scroll: ScrollHandle::new(),
             follow: true,
         }
@@ -551,7 +562,10 @@ impl Dialog {
         self.review = None;
         self.reviewed_serial = None;
         self.answered_serial = None;
-        self.pending_prompt = None;
+        if let Some(raw) = self.pending_prompt.take() {
+            self.add("未确认的输入（未自动重试）", display_text(&raw));
+            self.error_hint = Some("未收到此提示的正向确认，已保留输入；请勿盲目重复发送。");
+        }
         self.finish_partial(None);
         self.channel = None;
     }
@@ -659,17 +673,30 @@ impl Dialog {
         cx.notify();
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.phase != Phase::Busy || self.answered_serial.is_some() {
+        if !matches!(self.phase, Phase::Sending | Phase::Busy) {
             return;
         }
         if self.command(Command::Stop) {
             self.phase = Phase::Stopping;
             self.review = None;
             self.reviewed_serial = None;
+            self.error_hint = Some("已经递交的审批不能保证撤销；停止后请核对文件。");
         } else {
             self.fail(Failure::Unconfirmed);
         }
         cx.notify();
+    }
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.phase,
+            Phase::Starting | Phase::Sending | Phase::Busy | Phase::Stopping | Phase::Closing
+        ) {
+            self.fail(Failure::Unconfirmed);
+            self.error_hint = Some(
+                "已请求后台断开；之前的操作和进程退出结果均未确认，不会自动重试。请核对项目。",
+            );
+            cx.notify();
+        }
     }
     fn close(&mut self, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
@@ -708,18 +735,26 @@ impl Dialog {
                         self.add("你", display_text(&raw));
                         self.prompt.update(cx, |f, cx| f.set_value("", w, cx));
                     }
-                    // Input clears only after the typed adapter accepted the command.
-                    self.phase = Phase::Busy;
+                    // Positive current prompt response, never pipe-write optimism.
+                    if self.phase == Phase::Sending {
+                        self.phase = Phase::Busy;
+                    }
                 }
                 UiEvent::PromptRejected => {
                     self.pending_prompt = None;
-                    self.phase = Phase::Ready;
+                    if self.phase == Phase::Sending {
+                        self.phase = Phase::Ready;
+                    }
                     self.error_hint = Some("提示不符合严格字面文本规则；未发送。请编辑输入。");
                 }
                 UiEvent::TextStart => {
                     self.finish_partial(None);
                 }
                 UiEvent::TextDelta(text) => {
+                    #[cfg(test)]
+                    {
+                        self.stream_events = self.stream_events.saturating_add(1);
+                    }
                     let room = DISPLAY_TEXT.saturating_sub(self.partial.len());
                     if !self.partial_truncated {
                         self.partial
@@ -732,9 +767,11 @@ impl Dialog {
                 }
                 UiEvent::TextEnd(text) => self.finish_partial(Some(text)),
                 UiEvent::Review(view) => {
-                    self.review = Some(view);
-                    self.reviewed_serial = None;
-                    self.answered_serial = None;
+                    if matches!(self.phase, Phase::Busy | Phase::Sending) {
+                        self.review = Some(view);
+                        self.reviewed_serial = None;
+                        self.answered_serial = None;
+                    }
                 }
                 UiEvent::Answered => {
                     self.review = None;
@@ -750,8 +787,10 @@ impl Dialog {
                 }
                 UiEvent::Settled => {
                     self.finish_partial(None);
-                    self.phase = Phase::Ready;
-                    self.error_hint = None;
+                    if matches!(self.phase, Phase::Busy | Phase::Sending) {
+                        self.phase = Phase::Ready;
+                        self.error_hint = None;
+                    }
                 }
                 UiEvent::Closed => {
                     self.channel = None;
@@ -759,6 +798,9 @@ impl Dialog {
                     break;
                 }
                 UiEvent::Stopped => {
+                    if let Some(raw) = self.pending_prompt.take() {
+                        self.add("未确认的输入（未自动重试）", display_text(&raw));
+                    }
                     self.finish_partial(None);
                     self.channel = None;
                     self.phase = Phase::Closed;
@@ -809,7 +851,20 @@ fn button(
     enabled: bool,
     f: impl Fn(&mut Dialog, &mut Window, &mut Context<Dialog>) + 'static,
 ) -> Stateful<Div> {
-    let b = row()
+    let base = row();
+    #[cfg(all(test, windows))]
+    let base = base.on_children_prepainted(move |bounds, w, _| {
+        if let Some(label) = bounds.first() {
+            let p = label.center();
+            native_button_marker(
+                id,
+                enabled,
+                f32::from(p.x) * w.scale_factor(),
+                f32::from(p.y) * w.scale_factor(),
+            );
+        }
+    });
+    let b = base
         .id(id)
         .px_3()
         .py_2()
@@ -846,7 +901,8 @@ impl Dialog {
         let serial = r.serial;
         let pending = self.answered_serial == Some(serial);
         let write = r.tool == "write";
-        let allow = r.allow && (!write || self.reviewed_serial == Some(serial)) && !pending;
+        let enabled = self.phase == Phase::Busy && !pending;
+        let allow = r.allow && (!write || self.reviewed_serial == Some(serial)) && enabled;
         let mut panel = card()
             .border_color(rgb(0xf59e0b))
             .child(
@@ -873,9 +929,9 @@ impl Dialog {
                 r.bytes
             )));
             if let Some(body) = &r.content {
-                panel=panel.child(div().id(("strict-full-content",serial)).max_h(px(178.)).overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).bg(rgb(0xf6f8fb)).text_size(px(12.)).whitespace_normal().child(if body.is_empty(){"（空文件）".to_owned()}else{body.clone()}))
-                    .child(hint("控制/不可见字符显示为转义；反斜线双写，换行显示为转义标记和实际换行。滚动查看完整内容；现有文件可能被覆写。"))
-                    .child(button(cx,"strict-reviewed",if self.reviewed_serial==Some(serial){"✓ 已核对完整内容（点击取消）"}else{"确认已核对全部写入内容"},false,!pending,move|s,_,cx|s.acknowledge(serial,cx)));
+                panel=panel.child(div().id(("strict-full-content",serial)).max_h(px(178.)).overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).bg(rgb(0xf6f8fb)).font_family(if cfg!(windows){"Consolas"}else{"DejaVu Sans Mono"}).text_size(px(12.)).whitespace_normal().child(if body.is_empty(){"（空文件）".to_owned()}else{body.clone()}))
+                    .child(hint("空格显示 ·（原有 · 会转义）；控制/不可见字符显示为转义；反斜线双写，换行显示为标记及换行。滚动查看完整内容；现有文件可能被覆写。"))
+                    .child(button(cx,"strict-reviewed",if self.reviewed_serial==Some(serial){"✓ 已核对完整内容（点击取消）"}else{"确认已核对全部写入内容"},false,enabled,move|s,_,cx|s.acknowledge(serial,cx)));
             } else {
                 panel = panel.child(hint(
                     "内容超出此原型可完整显示并审核的范围；只可以拒绝，不允许截断后批准。",
@@ -1021,7 +1077,7 @@ impl Render for Dialog {
                             "strict-stop",
                             "停止并断开",
                             false,
-                            self.phase == Phase::Busy && self.answered_serial.is_none(),
+                            matches!(self.phase, Phase::Busy | Phase::Sending),
                             |s, _, cx| s.stop(cx),
                         ))
                         .child(button(
@@ -1031,6 +1087,21 @@ impl Render for Dialog {
                             false,
                             self.phase == Phase::Ready,
                             |s, _, cx| s.close(cx),
+                        ))
+                        .child(button(
+                            cx,
+                            "strict-disconnect",
+                            "取消连接",
+                            false,
+                            matches!(
+                                self.phase,
+                                Phase::Starting
+                                    | Phase::Sending
+                                    | Phase::Busy
+                                    | Phase::Stopping
+                                    | Phase::Closing
+                            ),
+                            |s, _, cx| s.disconnect(cx),
                         )),
                 )
                 .child(hint(
@@ -1214,6 +1285,7 @@ mod native_fixture_tests {
                         let r=d.review.as_ref().unwrap();
                         ensure!(r.tool=="read"&&r.path=="source.txt"&&r.content.is_none()&&r.allow,"actual linked read display mismatch");
                         ensure!(d.prompt.read(cx).value().is_empty(),"accepted prompt not cleared");
+                        ensure!(d.stream_events>0&&d.rows.iter().any(|row|row.title=="OMP"&&row.text=="Fixture stream."),"synthetic real typed message stream not displayed");
                         let serial=r.serial;
                         d.answer(serial+1,true,cx);
                         ensure!(d.answered_serial.is_none(),"wrong review ID consumed");
@@ -1229,7 +1301,7 @@ mod native_fixture_tests {
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
                     let denied=handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<u64>{
                         let r=d.review.as_ref().unwrap();
-                        ensure!(r.tool=="write"&&r.path=="out.txt"&&r.content.as_deref()==Some("synthetic edited")&&r.bytes==16&&r.allow,"actual full write display mismatch");
+                        ensure!(r.tool=="write"&&r.path=="out.txt"&&r.content.as_deref()==Some("synthetic·edited")&&r.bytes==16&&r.allow,"actual full write display mismatch");
                         let serial=r.serial;
                         d.answer(serial,true,cx);
                         ensure!(d.answered_serial.is_none(),"unchecked write review was accepted");
@@ -1260,7 +1332,48 @@ mod native_fixture_tests {
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Closed).await?;
                     drop(fixture.manager().map_err(|e|anyhow::anyhow!(e.label()))?.open_existing(&id,&project,&selection).map_err(|e|anyhow::anyhow!(e.label()))?);
                     ensure!(fixture.imported_once(),"profile not preserved or synthetic credential exposed");
-                    println!("Native strict Studio window: reviewed startup, IME-safe send, linked read approval, denied write, acknowledged exact write, stale review rejection, normal close/profile lease verified.");
+                    // Reopen the same synthetic profile in a new actual window.
+                    // No native resume API: a fresh session gets its own UUID.
+                    let studio=project.parent().unwrap().join("studio");
+                    let scenario=studio.join("strict-managed-v1").join("profiles").join(&id).join("agent").join("fixture-scenario");
+                    std::fs::write(&scenario,"missing-ack")?;
+                    let p=project.clone();let pid=id.clone();let selected=selection.clone();let lease=fixture.clone();
+                    let route=Route{studio:studio.clone(),project:project.clone(),profile:id.clone(),selection:selection.clone()};
+                    let (second,second_dialog)=cx.update(|cx|open_inner(route,true,Box::new(move||lease.manager()?.open_existing(&pid,&p,&selected)?.start_new_session()),cx))??;
+                    handle.update(cx,|_,w,_|w.remove_window())?;
+                    Timer::after(Duration::from_millis(350)).await;
+                    second.update(cx,|_,w,cx|second_dialog.update(cx,|d,cx|d.start(w,cx)))?;
+                    wait_for(second,&second_dialog,cx,|d|d.phase==Phase::Ready).await?;
+                    second.update(cx,|_,w,cx|second_dialog.update(cx,|d,cx|{
+                        d.prompt.update(cx,|input,cx|input.set_value("read unacknowledged",w,cx));
+                        d.submit(w,cx);
+                    }))?;
+                    wait_for(second,&second_dialog,cx,|d|matches!(d.phase,Phase::Failed(_))).await?;
+                    second.update(cx,|_,_,cx|->Result<()>{
+                        let d=second_dialog.read(cx);
+                        ensure!(d.prompt.read(cx).value().as_ref()=="read unacknowledged"&&d.rows.iter().any(|row|row.title=="未确认的输入（未自动重试）")&&!d.rows.iter().any(|row|row.title=="你"),"pipe-write cleared or mislabeled unacknowledged prompt");
+                        Ok(())
+                    })??;
+                    std::fs::remove_file(&scenario)?;
+                    std::fs::remove_file(project.join("out.txt"))?;
+                    let p=project.clone();let pid=id.clone();let selected=selection.clone();let lease=fixture.clone();
+                    let route=Route{studio,project:project.clone(),profile:id.clone(),selection:selection.clone()};
+                    let (third,third_dialog)=cx.update(|cx|open_inner(route,true,Box::new(move||lease.manager()?.open_existing(&pid,&p,&selected)?.start_new_session()),cx))??;
+                    second.update(cx,|_,w,_|w.remove_window())?;
+                    Timer::after(Duration::from_millis(350)).await;
+                    third.update(cx,|_,w,cx|third_dialog.update(cx,|d,cx|d.start(w,cx)))?;
+                    wait_for(third,&third_dialog,cx,|d|d.phase==Phase::Ready).await?;
+                    third.update(cx,|_,w,cx|third_dialog.update(cx,|d,cx|{
+                        d.prompt.update(cx,|input,cx|input.set_value("write stop",w,cx));
+                        d.submit(w,cx);
+                    }))?;
+                    wait_for(third,&third_dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    third.update(cx,|_,_,cx|third_dialog.update(cx,|d,cx|d.stop(cx)))?;
+                    wait_for(third,&third_dialog,cx,|d|d.phase==Phase::Closed).await?;
+                    ensure!(!project.join("out.txt").exists(),"stop while pending mutated file");
+                    ensure!(fixture.imported_once(),"synthetic profile changed during stop or failed receipt");
+                    println!("Native strict Studio window: reviewed startup, IME-safe send, linked read approval, denied write, acknowledged exact write, stale review rejection, normal close/profile lease, unacknowledged draft preserved, stop during pending approval verified.");
+
                     Ok::<(),anyhow::Error>(())
                 }.await;
                 match result{Ok(())=>finished.store(true,Ordering::Release),Err(e)=>eprintln!("{e:#}")}
@@ -1272,4 +1385,352 @@ mod native_fixture_tests {
             "native strict session UI proof failed"
         );
     }
+}
+
+#[cfg(all(test, windows))]
+type ButtonMarker = (bool, f32, f32, Instant);
+#[cfg(all(test, windows))]
+static BUTTON_MARKERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<&'static str, ButtonMarker>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+#[cfg(all(test, windows))]
+fn native_button_marker(id: &'static str, enabled: bool, x: f32, y: f32) {
+    if let Ok(mut markers) = BUTTON_MARKERS.lock() {
+        markers.insert(id, (enabled, x, y, Instant::now()));
+    }
+}
+#[cfg(all(test, windows))]
+async fn native_click(id: &'static str) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, name: *const u16) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    Timer::after(Duration::from_millis(300)).await;
+    let (enabled, x, y, at) = BUTTON_MARKERS
+        .lock()
+        .map_err(|_| anyhow!("button marker lock poisoned"))?
+        .get(id)
+        .copied()
+        .ok_or_else(|| anyhow!("native control not painted: {id}"))?;
+    ensure!(
+        enabled
+            && at.elapsed() < Duration::from_secs(15)
+            && x > 0.
+            && y > 0.
+            && x < 32768.
+            && y < 32768.,
+        "native control marker invalid: {id}"
+    );
+    let title: Vec<u16> = "OMP Studio · 独立严格对话"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let lparam = (u32::from(x.round() as u16) | (u32::from(y.round() as u16) << 16)) as isize;
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        ensure!(!hwnd.is_null(), "native strict session HWND missing");
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        ensure!(
+            pid == std::process::id(),
+            "native strict HWND not owned by probe"
+        );
+        ensure!(
+            PostMessageW(hwnd, 0x0200, 0, lparam) != 0,
+            "native move failed"
+        );
+        ensure!(
+            PostMessageW(hwnd, 0x0201, 1, lparam) != 0,
+            "native click down failed"
+        );
+        ensure!(
+            PostMessageW(hwnd, 0x0202, 0, lparam) != 0,
+            "native click up failed"
+        );
+    }
+    Ok(())
+}
+
+/// The hosted-only integration driver uses the actual root created by the
+/// onboarding receipt's test-only launch link. Credentials and native
+/// Runtime construction remain in the separately guarded fixture factory.
+#[cfg(all(test, windows))]
+pub(crate) async fn verify_hosted_session_window(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    project: PathBuf,
+    revoke: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+    let dialog = handle.update(cx, |root, _, cx| -> anyhow::Result<Entity<Dialog>> {
+        let root = root
+            .downcast::<Root>()
+            .map_err(|_| anyhow!("strict window root mismatch"))?;
+        root.read(cx)
+            .view()
+            .clone()
+            .downcast::<Dialog>()
+            .map_err(|_| anyhow!("strict native dialog mismatch"))
+    })??;
+    async fn wait_for(
+        handle: AnyWindowHandle,
+        dialog: &Entity<Dialog>,
+        cx: &mut AsyncApp,
+        check: impl Fn(&Dialog) -> bool,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(65);
+        loop {
+            Timer::after(Duration::from_millis(120)).await;
+            let (done, phase) = handle.update(cx, |_, _, cx| {
+                let d = dialog.read(cx);
+                (check(d), d.phase)
+            })?;
+            if done {
+                return Ok(());
+            }
+            ensure!(
+                !matches!(phase, Phase::Failed(_)),
+                "strict hosted stage failed: {}",
+                phase.label()
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "strict hosted stage timed out: {}",
+                phase.label()
+            );
+        }
+    }
+    async fn prompt(
+        handle: AnyWindowHandle,
+        dialog: &Entity<Dialog>,
+        cx: &mut AsyncApp,
+        task: &str,
+    ) -> anyhow::Result<()> {
+        let task = task.to_owned();
+        handle.update(cx, |_, w, cx| {
+            dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+                ensure!(d.phase == Phase::Ready, "strict session is not idle");
+                d.prompt.update(cx, |input, cx| {
+                    input.set_value(task, w, cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+                Ok(())
+            })
+        })??;
+        Timer::after(Duration::from_millis(180)).await;
+        handle.update(cx, |_, w, cx| {
+            w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx)
+        })?;
+        Ok(())
+    }
+    Timer::after(Duration::from_millis(350)).await;
+    handle.update(cx, |_, w, cx| {
+        dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+            ensure!(
+                d.synthetic && d.phase == Phase::Review && d.channel.is_none(),
+                "worker ran before explicit session startup"
+            );
+            ensure!(d.route.project == project, "strict route project mismatch");
+            let _ = w;
+            let _ = cx;
+            Ok(())
+        })
+    })??;
+    native_click("strict-start").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready && d.session.is_some()
+    })
+    .await?;
+    println!("actual hosted native strict session startup attested");
+    // Invalid literal command remains in the composer and must never become
+    // a prompt at the synthetic local provider.
+    prompt(handle, &dialog, cx, "@blocked-reference").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready && d.error_hint.is_some()
+    })
+    .await?;
+    handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+        let d = dialog.read(cx);
+        ensure!(
+            d.rows.is_empty() && d.prompt.read(cx).value().as_ref() == "@blocked-reference",
+            "rejected prompt lost draft or entered history"
+        );
+        Ok(())
+    })??;
+    prompt(handle, &dialog, cx, "ADAPTER_TEXT").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready
+            && d.rows
+                .iter()
+                .any(|r| r.title == "OMP" && r.text.contains("Bundled adapter text."))
+    })
+    .await?;
+    handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+        let d = dialog.read(cx);
+        ensure!(
+            d.stream_events > 0,
+            "real strict streaming text delta absent"
+        );
+        ensure!(
+            d.prompt.read(cx).value().is_empty(),
+            "accepted prompt did not clear"
+        );
+        Ok(())
+    })??;
+    println!("actual hosted native strict text delta and final message verified");
+    prompt(handle, &dialog, cx, "ADAPTER_READ").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Busy && d.review.is_some()
+    })
+    .await?;
+    handle.update(cx, |_, _, cx| {
+        dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+            let r = d.review.as_ref().context("missing linked read")?;
+            ensure!(
+                r.tool == "read" && r.path == "source.txt" && r.content.is_none() && r.allow,
+                "read review mismatch"
+            );
+            let serial = r.serial;
+            d.answer(serial + 1, true, cx);
+            ensure!(d.answered_serial.is_none(), "wrong read serial accepted");
+            Ok(())
+        })
+    })??;
+    native_click("strict-approve").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready && d.review.is_none()
+    })
+    .await?;
+    ensure!(std::fs::read_to_string(project.join("source.txt"))? == "Bundled fixture source.");
+    prompt(handle, &dialog, cx, "ADAPTER_DENY").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Busy && d.review.is_some()
+    })
+    .await?;
+    let denied = handle.update(cx, |_, _, cx| {
+        dialog.update(cx, |d, cx| -> anyhow::Result<u64> {
+            let r = d.review.as_ref().context("missing denied write")?;
+            ensure!(
+                r.tool == "write"
+                    && r.path == "denied.txt"
+                    && r.content.as_deref() == Some("Must·not·write·denied.")
+                    && r.allow,
+                "deny review mismatch"
+            );
+            let serial = r.serial;
+            d.answer(serial, true, cx);
+            ensure!(d.answered_serial.is_none(), "unchecked write accepted");
+            Ok(serial)
+        })
+    })??;
+    native_click("strict-deny").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready && d.review.is_none()
+    })
+    .await?;
+    ensure!(
+        !project.join("denied.txt").exists(),
+        "denied write changed file"
+    );
+    prompt(handle, &dialog, cx, "ADAPTER_WRITE").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Busy && d.review.is_some()
+    })
+    .await?;
+    handle.update(cx, |_, _, cx| {
+        dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+            let r = d.review.as_ref().context("missing approved write")?;
+            ensure!(
+                r.tool == "write"
+                    && r.path == "written.txt"
+                    && r.content.as_deref() == Some("Bundled·adapter·write.\\n\n")
+                    && r.bytes == "Bundled adapter write.\n".len()
+                    && r.allow
+                    && r.serial != denied,
+                "exact approved write review mismatch"
+            );
+            let serial = r.serial;
+            d.acknowledge(denied, cx);
+            d.answer(denied, true, cx);
+            ensure!(
+                d.reviewed_serial.is_none() && d.answered_serial.is_none(),
+                "stale decision accepted"
+            );
+            let _ = serial;
+            Ok(())
+        })
+    })??;
+    native_click("strict-reviewed").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
+    })
+    .await?;
+    native_click("strict-approve").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Ready && d.review.is_none()
+    })
+    .await?;
+    ensure!(
+        std::fs::read_to_string(project.join("written.txt"))? == "Bundled adapter write.\n",
+        "approved output mismatch"
+    );
+    println!(
+        "actual hosted native strict linked read, denied write, exact acknowledged write verified"
+    );
+    prompt(handle, &dialog, cx, "ADAPTER_LOSS").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.phase == Phase::Busy && d.review.is_some()
+    })
+    .await?;
+    let revoke_result = cx
+        .background_executor()
+        .spawn(async move { revoke() })
+        .await;
+    revoke_result?;
+    handle.update(cx, |_, _, cx| {
+        dialog.update(cx, |d, cx| -> anyhow::Result<()> {
+            let r = d.review.as_ref().context("missing vault loss write")?;
+            ensure!(
+                r.tool == "write"
+                    && r.path == "lost.txt"
+                    && r.content.as_deref() == Some("Never·write·after·vault·loss."),
+                "loss review mismatch"
+            );
+            let _ = cx;
+            Ok(())
+        })
+    })??;
+    native_click("strict-reviewed").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
+    })
+    .await?;
+    native_click("strict-approve").await?;
+    wait_for(handle, &dialog, cx, |d| {
+        matches!(d.phase, Phase::Ready | Phase::Closed | Phase::Failed(_))
+    })
+    .await?;
+    ensure!(
+        !project.join("lost.txt").exists(),
+        "vault loss permitted file modification"
+    );
+    let ready = handle.update(cx, |_, _, cx| dialog.read(cx).phase == Phase::Ready)?;
+    if ready {
+        prompt(handle, &dialog, cx, "ADAPTER_POST_LOSS").await?;
+        wait_for(handle, &dialog, cx, |d| {
+            matches!(d.phase, Phase::Closed | Phase::Failed(_))
+        })
+        .await?;
+    }
+    ensure!(
+        !project.join("lost.txt").exists(),
+        "post-loss retry mutated file"
+    );
+    println!("actual hosted native strict vault loss/no fallback/no write verified");
+    Ok(())
 }
