@@ -1699,10 +1699,10 @@ index 0000000..5762f60
 +});
 diff --git a/packages/coding-agent/test/studio-strict-loopback.test.ts b/packages/coding-agent/test/studio-strict-loopback.test.ts
 new file mode 100644
-index 0000000..0e7e435
+index 0000000..ba86744
 --- /dev/null
 +++ b/packages/coding-agent/test/studio-strict-loopback.test.ts
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,86 @@
 +/** Real source CLI + loopback chat with a fake sealed API key, no external provider. */
 +import { afterEach, expect, test, vi } from "bun:test";
 +import * as fs from "node:fs";
@@ -1712,6 +1712,7 @@ index 0000000..0e7e435
 +import { bootstrapFreshEncryptedDatabase, importApiKeyRequireEncryption } from "@oh-my-pi/pi-ai/auth/required-encrypted-import";
 +import { activateStrictProfile, STRICT_ID_ENV, resetStrictProfileForTests } from "@oh-my-pi/pi-ai/auth/studio-strict-profile";
 +import { getAgentDir,setAgentDir,postmortem } from "@oh-my-pi/pi-utils";
++import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 +import { AgentStorage } from "../src/session/agent-storage";
 +import { runCli } from "../src/cli";
 +const fake="fake-strict-loopback-api-key-7520";
@@ -1774,8 +1775,18 @@ index 0000000..0e7e435
 +		expect(requests).toEqual(["verified"]);
 +		expect(fs.readFileSync(file).includes(Buffer.from(fake))).toBe(false);
 +	} finally {
-+		vi.restoreAllMocks();AgentStorage.close();process.exitCode=savedExit;process.chdir(savedCwd);setAgentDir(savedDir);
-+		delete process.env[STRICT_ID_ENV];resetStrictProfileForTests();server.stop(true);fs.rmSync(root,{recursive:true,force:true});
++		vi.restoreAllMocks();AgentStorage.close();closeModelCache();process.exitCode=savedExit;process.chdir(savedCwd);setAgentDir(savedDir);
++		delete process.env[STRICT_ID_ENV];resetStrictProfileForTests();server.stop(true);
++		try { fs.rmSync(root,{recursive:true,force:true,maxRetries:12,retryDelay:100}); }
++		catch(error) {
++			// The fixture mocks process-wide quit so the Bun test host survives.
++			// Windows may still hold a cwd/file handle until that host exits.
++			// Only the CI wrapper can clean this *synthetic* runner TMP fixture
++			// after the process exits. All request/storage assertions ran first.
++			if(process.platform!=="win32" || process.env.CI!=="1" ||
++				!["EBUSY","EPERM","ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code??"")) throw error;
++			process.stderr.write("Fixture cleanup deferred until isolated Windows test host exits.\n");
++		}
 +	}
 +},15000);
 diff --git a/packages/coding-agent/test/studio-strict-runtime.test.ts b/packages/coding-agent/test/studio-strict-runtime.test.ts
