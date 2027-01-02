@@ -48,6 +48,7 @@ public static class StrictEntryNative {
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd,int n);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect r);
+ [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd,int attribute,out Rect r,int size);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd,out Rect r);
  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd,ref Point p);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -72,6 +73,41 @@ public static class StrictEntryNative {
  public static uint Owner(IntPtr h){uint pid;GetWindowThreadProcessId(h,out pid);return pid;}
  public static string Title(IntPtr h){var b=new StringBuilder(1024);GetWindowTextW(h,b,b.Capacity);return b.ToString();}
  public static IntPtr[] Windows(uint p,string title){var list=new List<IntPtr>();EnumWindows((h,q)=>{if(IsWindowVisible(h)&&Owner(h)==p&&Title(h)==title)list.Add(h);return true;},IntPtr.Zero);return list.ToArray();}
+
+ // Bounded visual matching of actual reviewed screen crops, no native
+ // app code injection or assumed coordinates. One unique label only.
+ static int Lum(byte[] a,int p){return (29*a[p]+150*a[p+1]+77*a[p+2])>>8;}
+ public static int[] Match(byte[] image,int iw,int ih,int stride,byte[] tpl,int tw,int th,int ts,int minX,int maxX){
+   if(tw<20||th<8||tw>400||th>80||iw<tw||ih<th)return null;
+   var samples=new List<int[]>();
+   var dark=new List<int[]>();
+   for(int y=0;y<th;y+=2)for(int x=0;x<tw;x+=2){
+     int v=Lum(tpl,y*ts+x*4);var q=new[]{x,y,v};samples.Add(q);if(v<165)dark.Add(q);
+   }
+   if(dark.Count<16)return null;
+   var anchors=new List<int[]>();
+   for(int i=0;i<12;i++)anchors.Add(dark[(i*(dark.Count-1))/11]);
+   double best=100000,second=100000;int bx=-1,by=-1;
+   var hits=new List<double[]>();
+   int upperX=Math.Min(iw-tw,maxX-tw), upperY=ih-th-5;
+   for(int y=30;y<=upperY;y++)for(int x=Math.Max(0,minX);x<=upperX;x++){
+     int fail=0;foreach(var q in anchors){if(Math.Abs(Lum(image,(y+q[1])*stride+(x+q[0])*4)-q[2])>38&&++fail>2)break;}
+     if(fail>2)continue;
+     long diff=0;int darkMatches=0;int weight=0;
+     foreach(var q in samples){int d=Math.Abs(Lum(image,(y+q[1])*stride+(x+q[0])*4)-q[2]);int w=q[2]<165?3:1;diff+=d*w;weight+=w;if(q[2]<165&&d<=32)darkMatches++;}
+     if(darkMatches<dark.Count*.94)continue;
+     double score=(double)diff/weight;
+     if(score>8.0)continue;
+     hits.Add(new[]{score,(double)x,(double)y});
+     if(hits.Count>100)return null; // ambiguous or unsuitable crop
+     if(score<best){best=score;bx=x;by=y;}
+   }
+   if(bx<0)return null;
+   foreach(var h in hits){if(Math.Abs(h[1]-bx)>3||Math.Abs(h[2]-by)>3)second=Math.Min(second,h[0]);}
+   if(second<best+1.5)return null;
+   return new[]{bx+tw/2,by+th/2};
+ }
+
  public sealed class ProxyProbe:IDisposable {
    readonly TcpListener listener;readonly Thread thread;int count;volatile bool stop;
    public ProxyProbe(){listener=new TcpListener(IPAddress.Loopback,0);listener.Start();thread=new Thread(Run);thread.IsBackground=true;thread.Start();}
@@ -108,6 +144,17 @@ function Bounds([IntPtr]$Handle){
     if(-not [StrictEntryNative]::GetWindowRect($Handle,[ref]$r)){throw 'Native bounds unavailable'}
     return $r
 }
+function Visible-Bounds([IntPtr]$Handle){
+    $raw=Bounds $Handle
+    $r=New-Object StrictEntryNative+Rect
+    if([StrictEntryNative]::DwmGetWindowAttribute($Handle,9,[ref]$r,16) -ne 0){
+        $client=New-Object StrictEntryNative+Rect;$point=New-Object StrictEntryNative+Point
+        if(-not [StrictEntryNative]::GetClientRect($Handle,[ref]$client) -or -not [StrictEntryNative]::ClientToScreen($Handle,[ref]$point)){throw 'Visible client bounds unavailable'}
+        $r.Left=$point.X;$r.Top=$point.Y;$r.Right=$point.X+$client.Right;$r.Bottom=$point.Y+$client.Bottom
+    }
+    if($r.Left -lt $raw.Left -or $r.Top -lt $raw.Top -or $r.Right -gt $raw.Right -or $r.Bottom -gt $raw.Bottom -or $r.Right -le $r.Left -or $r.Bottom -le $r.Top){throw 'Visible frame bounds outside own captured window'}
+    return $r
+}
 function In-Client([IntPtr]$Handle,[int]$X,[int]$Y){
     $r=New-Object StrictEntryNative+Rect;$p=New-Object StrictEntryNative+Point
     if(-not [StrictEntryNative]::GetClientRect($Handle,[ref]$r) -or -not [StrictEntryNative]::ClientToScreen($Handle,[ref]$p)){return $false}
@@ -115,7 +162,7 @@ function In-Client([IntPtr]$Handle,[int]$X,[int]$Y){
 }
 function Click-Image([IntPtr]$Handle,[int]$AppId,[string]$Title,[object]$Point){
     Assert-Owned $Handle $AppId $Title -Foreground
-    $r=Bounds $Handle;$x=[int]($r.Left+$Point.x);$y=[int]($r.Top+$Point.y)
+    $r=Visible-Bounds $Handle;$x=[int]($r.Left+$Point.x);$y=[int]($r.Top+$Point.y)
     if(-not (In-Client $Handle $x $y)){throw 'Refusing click outside owned client area'}
     if(-not [StrictEntryNative]::SetCursorPos($x,$y)){throw 'Cursor move failed'}
     Start-Sleep -Milliseconds 80;Assert-Owned $Handle $AppId $Title -Foreground
@@ -130,14 +177,38 @@ function Scroll-Owned([IntPtr]$Handle,[int]$AppId,[string]$Title,[int]$Delta){
     Start-Sleep -Milliseconds 350
     if(In-Client $Handle ($r.Left+20) ($r.Top+85)){[void][StrictEntryNative]::SetCursorPos($r.Left+20,$r.Top+85)}
 }
+function Scroll-Nav([IntPtr]$Handle,[int]$AppId,[string]$Title){
+    Assert-Owned $Handle $AppId $Title -Foreground
+    $r=Bounds $Handle
+    # Observed real collapsed-sidebar desktop: category list x92..255,
+    # y105..684 on 1012x708. Scroll only this left pane, never click
+    # an unverified label. Coordinate is inside owned client area.
+    $x=$r.Left+164;$y=$r.Bottom-88
+    if(-not (In-Client $Handle $x $y) -or -not [StrictEntryNative]::SetCursorPos($x,$y)){throw 'Left nav scroll not in owned client'}
+    [StrictEntryNative]::mouse_event(0x0800,0,0,[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-360),0),[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    [void][StrictEntryNative]::SetCursorPos($r.Left+20,$r.Top+85)
+}
 function Capture-Owned([IntPtr]$Handle,[int]$AppId,[string]$Title,[string]$Name){
     Assert-Owned $Handle $AppId $Title -Foreground
-    $dest=Join-Path $output ($Name+'.png');if(Test-Path -LiteralPath $dest){throw 'Screenshot already exists'}
+    $dest=Join-Path $output ($Name+'.png');$rawFile=Join-Path $temp ($Name+'-raw.png');if(Test-Path -LiteralPath $dest){throw 'Screenshot already exists'}
+    $raw=Bounds $Handle;$visible=Visible-Bounds $Handle
     $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=(Get-Command pwsh.exe).Source;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
-    foreach($a in @('-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'windows-ui-capture.ps1'),'-HandleValue',$Handle.ToInt64().ToString(),'-Destination',$dest)){$info.ArgumentList.Add($a)}
+    foreach($a in @('-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'windows-ui-capture.ps1'),'-HandleValue',$Handle.ToInt64().ToString(),'-Destination',$rawFile)){$info.ArgumentList.Add($a)}
     $p=[Diagnostics.Process]::Start($info)
-    try{if(-not $p.WaitForExit(12000)){$p.Kill($true);throw 'Screenshot timed out'};if($p.ExitCode -ne 0 -or -not(Test-Path -LiteralPath $dest)){throw "Screenshot unavailable: $($p.ExitCode)"}}finally{$p.Dispose()}
+    try{if(-not $p.WaitForExit(12000)){$p.Kill($true);throw 'Screenshot timed out'};if($p.ExitCode -ne 0 -or -not(Test-Path -LiteralPath $rawFile)){throw "Screenshot unavailable: $($p.ExitCode)"}}finally{$p.Dispose()}
     Assert-Owned $Handle $AppId $Title -Foreground
+    $after=Bounds $Handle
+    if($after.Left -ne $raw.Left -or $after.Top -ne $raw.Top -or $after.Right -ne $raw.Right -or $after.Bottom -ne $raw.Bottom){throw 'Window bounds changed during capture'}
+    # DWM's visible frame excludes invisible resize borders that can reveal
+    # unrelated desktop strips. Retain only the actual owned visible frame.
+    $full=[Drawing.Bitmap]::new($rawFile)
+    try{
+        $cropRect=[Drawing.Rectangle]::new($visible.Left-$raw.Left,$visible.Top-$raw.Top,$visible.Right-$visible.Left,$visible.Bottom-$visible.Top)
+        if($cropRect.Right -gt $full.Width -or $cropRect.Bottom -gt $full.Height){throw 'Visible screenshot crop outside owned frame'}
+        $crop=$full.Clone($cropRect,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        try{$crop.Save($dest,[Drawing.Imaging.ImageFormat]::Png)}finally{$crop.Dispose()}
+    }finally{$full.Dispose();Remove-Item -LiteralPath $rawFile -Force -ErrorAction SilentlyContinue}
     $bitmap=[Drawing.Bitmap]::new($dest)
     try{
         if($bitmap.Width -lt 480 -or $bitmap.Height -lt 400){throw 'Unexpected screenshot dimensions'}
@@ -202,8 +273,65 @@ function Find-Text([object]$OCR,[string]$Exact,[int]$MinX,[int]$MaxX,[switch]$En
 }
 # Actual screenshot matching will be added only from a rendered discovery
 # capture if local OCR is unavailable. Never guess a click coordinate.
-function Find-Template([string]$Image,[string]$File,[int]$MinX,[int]$MaxX){return $null}
+$templateHashes=@{}
+function Load-VisualPixels([string]$Path){
+    $original=[Drawing.Bitmap]::new($Path)
+    $bitmap=[Drawing.Bitmap]::new($original.Width,$original.Height,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try{
+        $g=[Drawing.Graphics]::FromImage($bitmap)
+        try{$g.DrawImageUnscaled($original,0,0)}finally{$g.Dispose()}
+        $rect=[Drawing.Rectangle]::new(0,0,$bitmap.Width,$bitmap.Height)
+        $data=$bitmap.LockBits($rect,[Drawing.Imaging.ImageLockMode]::ReadOnly,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        try{
+            if($data.Stride -lt $bitmap.Width*4){throw 'Unsupported screenshot row layout'}
+            $pixels=[byte[]]::new($data.Stride*$bitmap.Height)
+            [Runtime.InteropServices.Marshal]::Copy($data.Scan0,$pixels,0,$pixels.Length)
+            return @{pixels=$pixels;width=$bitmap.Width;height=$bitmap.Height;stride=$data.Stride}
+        }finally{$bitmap.UnlockBits($data)}
+    }finally{$bitmap.Dispose();$original.Dispose()}
+}
+function Find-Template([string]$Image,[string]$File,[int]$MinX,[int]$MaxX){
+    # Pixel crops are reviewed from actual native hosted captures, only for
+    # the measured 96 DPI. OCR may independently support other render scales.
+    if($dpi -ne 96 -or -not $templateHashes.ContainsKey($File)){return $null}
+    $path=Join-Path $TemplateDir $File
+    if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+    if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $templateHashes[$File]){throw 'Observed template fingerprint mismatch'}
+    $a=Load-VisualPixels $Image;$b=Load-VisualPixels $path
+    $hit=[StrictEntryNative]::Match($a.pixels,$a.width,$a.height,$a.stride,$b.pixels,$b.width,$b.height,$b.stride,$MinX,$MaxX)
+    if($null -eq $hit){return $null}
+    return @{x=[int]$hit[0];y=[int]$hit[1];mode='reviewed-native-pixel-template'}
+}
+
+
+$watchers=@()
+$watchSources=@()
+function Start-OwnedWatch([string]$Path,[string]$Scope) {
+    $watch=[IO.FileSystemWatcher]::new($Path)
+    $watch.IncludeSubdirectories=$false
+    $watch.NotifyFilter=[IO.NotifyFilters]::FileName -bor [IO.NotifyFilters]::DirectoryName
+    foreach($kind in @('Created','Renamed','Error')){
+        $key='strict-entry-watch-'+$Scope+'-'+$kind+'-'+[Guid]::NewGuid().ToString('N')
+        Register-ObjectEvent -InputObject $watch -EventName $kind -SourceIdentifier $key|Out-Null
+        $script:watchSources+=@{id=$key;scope=$Scope;kind=$kind}
+    }
+    $watch.EnableRaisingEvents=$true
+    $script:watchers+=$watch
+}
+function Assert-NoTransientState{
+    foreach($row in $watchSources){
+        foreach($event in @(Get-Event -SourceIdentifier $row.id -ErrorAction SilentlyContinue)){
+            if($row.kind -eq 'Error'){throw 'Owned directory observation failed'}
+            $name=$event.SourceEventArgs.Name
+            if($row.scope -eq 'studio' -and ($name -in @('strict-managed-v1','strict-managed-v2','updates') -or $name -like '.strict-download-*')){throw 'Observed transient managed/download creation'}
+            if($row.scope -eq 'agent' -and ($name -like 'agent.db*' -or $name -eq 'sessions')){throw 'Observed transient native database/session creation'}
+            if($row.scope -eq 'project' -and $name -eq '.omp'){throw 'Observed transient project OMP configuration creation'}
+        }
+    }
+}
+
 function Assert-NoManagedState{
+    Assert-NoTransientState
     if([StrictEntryNative]::ScopedVaultCount("sh.omp.studio.strict/profile-v2:*") -ne 0 -or [StrictEntryNative]::ScopedVaultCount("sh.omp.agent/credential-key*") -ne 0){throw 'Unexpected scoped OMP vault target; no value was read or deleted'}
     foreach($n in @('strict-managed-v1','strict-managed-v2','updates')){
         if(Test-Path -LiteralPath (Join-Path $studio $n)){throw "Unexpected managed/download directory: $n"}
@@ -225,6 +353,7 @@ try{
         $rule=Get-NetFirewallRule -Name $id
         if($rule.Action -ne "Block" -or $rule.Enabled -ne "True"){throw 'Exact outbound firewall fence not active'}
     }
+    Start-OwnedWatch $studio "studio";Start-OwnedWatch $agent "agent";Start-OwnedWatch $project "project"
     $probe=[StrictEntryNative+ProxyProbe]::new()
     $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$exe;$psi.WorkingDirectory=$bundle;$psi.UseShellExecute=$false;$psi.Environment.Clear()
     foreach($n in @('SystemRoot','WINDIR','COMSPEC','PATH','PATHEXT','OS','PROCESSOR_ARCHITECTURE','PROCESSOR_IDENTIFIER')){
@@ -244,13 +373,20 @@ try{
     Write-Host "STRICT_ENTRY: local OCR available=$($ocr.available), language=$($ocr.language)"
     $nav=Find-Text $ocr 'Runtime / 账号' 55 310 -EnglishRuntime
     if(-not $nav){$nav=Find-Template $general 'runtime-nav.png' 55 310}
-    if(-not $nav){throw 'Runtime navigation label not uniquely verified; retained screenshot, no blind click'}
+    for($attempt=1;-not $nav -and $attempt -le 3;$attempt++){
+        Scroll-Nav $main $process.Id $mainTitle
+        $navFrame=Capture-Owned $main $process.Id $mainTitle ('settings-nav-scroll-'+$attempt)
+        $navOcr=Get-Ocr $navFrame
+        $nav=Find-Text $navOcr 'Runtime / 账号' 55 310 -EnglishRuntime
+        if(-not $nav){$nav=Find-Template $navFrame 'runtime-nav.png' 55 310}
+    }
+    if(-not $nav){throw 'Runtime navigation label not uniquely verified; retained screenshots, no blind click'}
     Click-Image $main $process.Id $mainTitle $nav;Start-Sleep -Milliseconds 900
     $top=Capture-Owned $main $process.Id $mainTitle 'runtime-top'
     $found=$null
     for($i=0;$i -le 14;$i++){
         if($i -eq 0){$frame=$top}else{Scroll-Owned $main $process.Id $mainTitle (-240);$frame=Capture-Owned $main $process.Id $mainTitle ('runtime-scroll-'+$i.ToString('00'))}
-        $text=Get-Ocr $frame
+        $text=if($ocr.available -and $ocr.language -like "zh*"){Get-Ocr $frame}else{@{available=$false;language="none";lines=@()}}
         if(-not $gateObserved){
             $label=if($ExpectedGate -eq 'Disabled'){'尚未启用图形化密钥录入与严格会话'}else{'GUI 门禁已获准'}
             if(Find-Text $text $label 240 $w){$gateObserved=$true;Copy-Item -LiteralPath $frame -Destination (Join-Path $output 'strict-gate-settings.png')}
@@ -276,7 +412,8 @@ try{
         if([StrictEntryNative]::IsWindowVisible($dialog)){throw 'Strict entry did not close'}
     }
     Focus-Owned $main $process.Id $mainTitle
-    if(-not $process.CloseMainWindow() -or -not $process.WaitForExit(30000) -or $process.ExitCode -ne 0){throw 'Packaged app normal exit failed'}
+    if(-not [StrictEntryNative]::PostMessageW($main,0x0010,[UIntPtr]::Zero,[IntPtr]::Zero) -or -not $process.WaitForExit(30000) -or $process.ExitCode -ne 0){throw 'Packaged app normal exit failed'}
+    Start-Sleep -Milliseconds 300
     Assert-NoManagedState
     if($probe.Count -ne 0){throw 'Observed unexpected proxy attempt'}
     $result=@{entry_opened=$entryObserved;expected_gate=$ExpectedGate;visible_gate_notice_verified_by_ocr=$gateObserved;profile_runtime_download_absent=$true;dedicated_vault_target_count=0;stock_vault_target_count=0;synthetic_project_and_bundled_runtime_unchanged=$true;ambient_proxy_attempts=$probe.Count;exact_outbound_firewall_fence=$true;normal_exit=$true;dpi=$dpi;package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;bundled_runtime_sha256=$runtimeSha}
@@ -286,6 +423,8 @@ try{
 }finally{
     if($process){$process.Refresh();if(-not $process.HasExited){$process.Kill($true);[void]$process.WaitForExit(3000)};$process.Dispose()}
     if($probe){$probe.Dispose()}
+    foreach($row in $watchSources){Unregister-Event -SourceIdentifier $row.id -ErrorAction SilentlyContinue;Get-Event -SourceIdentifier $row.id -ErrorAction SilentlyContinue|Remove-Event -ErrorAction SilentlyContinue}
+    foreach($watch in $watchers){$watch.Dispose()}
     foreach($id in $rules){Remove-NetFirewallRule -Name $id -ErrorAction SilentlyContinue}
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
