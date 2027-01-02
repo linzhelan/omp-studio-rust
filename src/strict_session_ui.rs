@@ -946,7 +946,7 @@ impl Dialog {
                     "strict-deny",
                     "拒绝",
                     false,
-                    !pending,
+                    enabled,
                     move |s, _, cx| s.answer(serial, false, cx),
                 ))
                 .child(button(
@@ -1012,6 +1012,9 @@ impl Render for Dialog {
                     .child(div().whitespace_normal().child(self.partial.clone())),
             );
         }
+        if let Some(review) = self.review_card(cx) {
+            history = history.child(review);
+        }
         body = body
             .child(
                 row()
@@ -1045,12 +1048,29 @@ impl Render for Dialog {
                     .overflow_y_scroll()
                     .child(history),
             );
-        if let Some(review) = self.review_card(cx) {
-            body = body.child(review);
+        if self.review.is_some() {
+            body = body.child(
+                row()
+                    .justify_between()
+                    .child(hint("等待一次性文件审批 · 不会自动允许").text_color(rgb(0xb45309)))
+                    .child(button(
+                        cx,
+                        "strict-approval-jump",
+                        "查看审批",
+                        false,
+                        true,
+                        |s, _, cx| {
+                            s.scroll.scroll_to_bottom();
+                            cx.notify();
+                        },
+                    )),
+            );
         }
         if let Some(error) = self.error_hint {
             body = body.child(hint(error).text_color(rgb(0xdc2626)));
         }
+        let show_input = matches!(self.phase, Phase::Ready | Phase::Sending)
+            || !self.prompt.read(cx).value().is_empty();
         body = body.child(
             col()
                 .key_context("StudioPrompt")
@@ -1060,7 +1080,9 @@ impl Render for Dialog {
                         composer_keys::newline(&s.prompt, w, cx);
                     }
                 }))
-                .child(Input::new(&self.prompt).disabled(self.phase != Phase::Ready))
+                .when(show_input, |d| {
+                    d.child(Input::new(&self.prompt).disabled(self.phase != Phase::Ready))
+                })
                 .child(
                     row()
                         .flex_wrap()
@@ -1146,6 +1168,7 @@ mod tests {
             "你好\\u{d}\\n\n\\u{9}\\\\\\u{202e}"
         );
         assert_eq!(display_text("example\\path"), "example\\path");
+        assert_eq!(escape_text(" a· ", true), "·a\\u{b7}·");
         assert!(display_text(&"界".repeat(30000)).contains("显示截短"));
         assert!(
             matches!(message_event(json!({"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"stream"}})),Some(UiEvent::TextDelta(t)) if t=="stream")
@@ -1260,6 +1283,8 @@ mod native_fixture_tests {
                         Ok(())
                     }))??;
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Ready&&d.session.is_some()).await?;
+                    handle.update(cx,|_,w,_|w.activate_window())?;
+                    Timer::after(Duration::from_millis(650)).await;
                     handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|->Result<()>{
                         let field=d.prompt.clone();
                         field.update(cx,|input,cx|{
@@ -1271,16 +1296,19 @@ mod native_fixture_tests {
                         cx.notify();Ok(())
                     }))??;
                     Timer::after(Duration::from_millis(180)).await;
+                    handle.update(cx,|_,w,cx|->Result<()>{ensure!(composer_keys::is_composing(&dialog.read(cx).prompt.clone(),w,cx),"synthetic marked range lost before key dispatch");Ok(())})??;
                     handle.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("enter").unwrap(),cx))?;
                     Timer::after(Duration::from_millis(180)).await;
                     handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|->Result<()>{
-                        ensure!(d.phase==Phase::Ready&&d.rows.is_empty()&&composer_keys::is_composing(&d.prompt,w,cx),"marked keyboard send");
+                        ensure!(d.phase==Phase::Ready&&d.rows.is_empty(),"marked keyboard send unexpectedly changed session");
+                        ensure!(composer_keys::is_composing(&d.prompt,w,cx),"marked range lost after keyboard dispatch");
                         d.prompt.update(cx,|input,cx|{EntityInputHandler::replace_text_in_range(input,None,"read source",w,cx);input.focus(w,cx);});
                         cx.notify();Ok(())
                     }))??;
                     Timer::after(Duration::from_millis(150)).await;
                     handle.update(cx,|_,w,cx|w.dispatch_keystroke(Keystroke::parse("enter").unwrap(),cx))?;
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    Timer::after(Duration::from_millis(650)).await;
                     handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<()>{
                         let r=d.review.as_ref().unwrap();
                         ensure!(r.tool=="read"&&r.path=="source.txt"&&r.content.is_none()&&r.allow,"actual linked read display mismatch");
@@ -1299,6 +1327,13 @@ mod native_fixture_tests {
                         d.submit(w,cx);
                     }))?;
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    Timer::after(Duration::from_millis(650)).await;
+                    handle.update(cx,|_,w,_|w.resize(gpui::size(gpui::px(620.),gpui::px(600.))))?;
+                    Timer::after(Duration::from_millis(650)).await;
+                    handle.update(cx,|_,w,cx|dialog.update(cx,|d,cx|{d.scroll.scroll_to_bottom();cx.notify();let _=w;}))?;
+                    Timer::after(Duration::from_millis(600)).await;
+                    handle.update(cx,|_,w,_|w.resize(gpui::size(gpui::px(860.),gpui::px(740.))))?;
+                    Timer::after(Duration::from_millis(500)).await;
                     let denied=handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<u64>{
                         let r=d.review.as_ref().unwrap();
                         ensure!(r.tool=="write"&&r.path=="out.txt"&&r.content.as_deref()==Some("synthetic·edited")&&r.bytes==16&&r.allow,"actual full write display mismatch");
@@ -1315,6 +1350,7 @@ mod native_fixture_tests {
                         d.submit(w,cx);
                     }))?;
                     wait_for(handle,&dialog,cx,|d|d.phase==Phase::Busy&&d.review.is_some()).await?;
+                    Timer::after(Duration::from_millis(650)).await;
                     handle.update(cx,|_,_,cx|dialog.update(cx,|d,cx|->Result<()>{
                         let serial=d.review.as_ref().unwrap().serial;
                         ensure!(serial!=denied,"replayed UI approval serial");
@@ -1601,6 +1637,7 @@ pub(crate) async fn verify_hosted_session_window(
             Ok(())
         })
     })??;
+    native_click("strict-approval-jump").await?;
     native_click("strict-approve").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.phase == Phase::Ready && d.review.is_none()
@@ -1628,6 +1665,7 @@ pub(crate) async fn verify_hosted_session_window(
             Ok(serial)
         })
     })??;
+    native_click("strict-approval-jump").await?;
     native_click("strict-deny").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.phase == Phase::Ready && d.review.is_none()
@@ -1665,11 +1703,13 @@ pub(crate) async fn verify_hosted_session_window(
             Ok(())
         })
     })??;
+    native_click("strict-approval-jump").await?;
     native_click("strict-reviewed").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
     })
     .await?;
+    native_click("strict-approval-jump").await?;
     native_click("strict-approve").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.phase == Phase::Ready && d.review.is_none()
@@ -1705,11 +1745,13 @@ pub(crate) async fn verify_hosted_session_window(
             Ok(())
         })
     })??;
+    native_click("strict-approval-jump").await?;
     native_click("strict-reviewed").await?;
     wait_for(handle, &dialog, cx, |d| {
         d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
     })
     .await?;
+    native_click("strict-approval-jump").await?;
     native_click("strict-approve").await?;
     wait_for(handle, &dialog, cx, |d| {
         matches!(d.phase, Phase::Ready | Phase::Closed | Phase::Failed(_))
