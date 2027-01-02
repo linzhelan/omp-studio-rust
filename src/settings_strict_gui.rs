@@ -6,7 +6,7 @@
 use super::*;
 use crate::rpc::strict_runtime::{
     self as strict, BootstrapReview, Failure, ImportEntry, ImportReview, Manager, ProfileChooser,
-    Selection,
+    RuntimeMode, Selection,
 };
 use crate::strict_route_presets::StrictRoutePreset;
 
@@ -14,10 +14,18 @@ use crate::strict_route_presets::StrictRoutePreset;
 // Windows hosted proof: 5c2b8ed9 / run 53239803159. Runtime build policy,
 // fixed pin, profile status and explicit key consent still all apply.
 const GUI_RELEASE_APPROVED: bool = true;
+const GUI_V3_RELEASE_APPROVED: bool = false;
 type StrictResult<T> = std::result::Result<T, Failure>;
 
 pub(super) fn release_available() -> bool {
-    GUI_RELEASE_APPROVED && strict::production_available()
+    release_available_for(RuntimeMode::ReadWrite)
+}
+pub(super) fn release_available_for(mode: RuntimeMode) -> bool {
+    let approved = match mode {
+        RuntimeMode::ReadWrite => GUI_RELEASE_APPROVED,
+        RuntimeMode::ExactEditV3 => GUI_V3_RELEASE_APPROVED,
+    };
+    approved && strict::production_available_for(mode)
 }
 
 pub(super) fn status_card(cx: &C) -> Div {
@@ -48,15 +56,38 @@ pub(super) fn status_card(cx: &C) -> Div {
         .when(!reviewed, |d| {
             d.child(hint("此平台没有获准的独立安装入口；不会接受任意运行时路径。继续使用现有官方登录或环境变量名配置。"))
         })
+        .when(strict::reviewed_runtime_release_for(RuntimeMode::ExactEditV3).is_some(), |d| {
+            d.child(title("独立 v3 精确编辑实验"))
+                .child(hint("独立安装、独立专用配置；不会迁移或替换 v2。只有明确选择才可检查安装。"))
+                .child(btn(cx, "选择 v3 · 检查或安装", I::Settings, |s, _, cx| {
+                    strict_install_ui::open_install_for(RuntimeMode::ExactEditV3, home(), s.project.clone(), cx)
+                        .map_err(|e| anyhow::anyhow!(e.label()))
+                }))
+        })
 }
 
 pub(super) fn open_production(studio: PathBuf, project: PathBuf, cx: &mut App) -> StrictResult<()> {
+    open_production_for(RuntimeMode::ReadWrite, studio, project, cx)
+}
+pub(super) fn open_production_for(
+    mode: RuntimeMode,
+    studio: PathBuf,
+    project: PathBuf,
+    cx: &mut App,
+) -> StrictResult<()> {
     // Even if an adapter pin is later added, the GUI requires its own deliberate
     // release approval. Environment or UI preferences cannot enable this path.
-    if !release_available() {
+    if !release_available_for(mode) {
         return Err(Failure::Disabled);
     }
-    open_window(Backend::Production { studio, project }, cx)
+    open_window(
+        Backend::Production {
+            studio,
+            project,
+            mode,
+        },
+        cx,
+    )
 }
 
 #[derive(Clone)]
@@ -64,6 +95,7 @@ enum Backend {
     Production {
         studio: PathBuf,
         project: PathBuf,
+        mode: RuntimeMode,
     },
     #[cfg(all(test, unix))]
     Fixture(std::sync::Arc<strict::GuiFixture>),
@@ -71,13 +103,22 @@ enum Backend {
     WindowsFixture(std::sync::Arc<strict::WindowsGuiFixture>),
 }
 impl Backend {
+    fn mode(&self) -> RuntimeMode {
+        match self {
+            Self::Production { mode, .. } => *mode,
+            #[cfg(all(test, unix))]
+            Self::Fixture(_) => RuntimeMode::ReadWrite,
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) => fixture.release().mode(),
+        }
+    }
     fn manager(&self) -> StrictResult<Manager> {
         match self {
-            Self::Production { studio, .. } => {
-                if !release_available() {
+            Self::Production { studio, mode, .. } => {
+                if !release_available_for(*mode) {
                     return Err(Failure::Disabled);
                 }
-                Manager::production(studio)
+                Manager::production_for(studio, *mode)
             }
             #[cfg(all(test, unix))]
             Self::Fixture(fixture) => fixture.manager(),
@@ -96,7 +137,7 @@ impl Backend {
     }
     fn permitted(&self) -> bool {
         match self {
-            Self::Production { .. } => release_available(),
+            Self::Production { mode, .. } => release_available_for(*mode),
             #[cfg(all(test, unix))]
             Self::Fixture(_) => true,
             #[cfg(all(test, windows))]
@@ -149,14 +190,22 @@ impl Backend {
         }
         Ok(())
     }
-    fn chooser_home(&self) -> Option<PathBuf> {
+    fn chooser_available(&self) -> bool {
         match self {
-            Self::Production { studio, .. } if release_available() => Some(studio.clone()),
+            Self::Production { mode, .. } => release_available_for(*mode),
             #[cfg(all(test, windows))]
-            Self::WindowsFixture(fixture) if fixture.uses_dedicated_vault() => {
-                Some(fixture.studio().to_path_buf())
+            Self::WindowsFixture(fixture) => fixture.uses_dedicated_vault(),
+            _ => false,
+        }
+    }
+    fn list_profiles(&self) -> StrictResult<ProfileChooser> {
+        match self {
+            Self::Production { studio, mode, .. } if release_available_for(*mode) => {
+                ProfileChooser::enumerate_explicit_for(studio, *mode)
             }
-            _ => None,
+            #[cfg(all(test, windows))]
+            Self::WindowsFixture(fixture) => fixture.choose_profiles(),
+            _ => Err(Failure::Disabled),
         }
     }
     fn report_stage(&self, _stage: &Stage, _preset_error: bool) {
@@ -521,14 +570,15 @@ impl Dialog {
         {
             return;
         }
-        let Some(studio) = self.backend.chooser_home() else {
+        if !self.backend.chooser_available() {
             return;
-        };
+        }
+        let backend = self.backend.clone();
         self.preset_error = false;
         self.run_chooser(
             Stage::ChooserLoading,
             move || {
-                let list = ProfileChooser::enumerate_explicit(&studio)?;
+                let list = backend.list_profiles()?;
                 Ok(Stage::Chooser(list))
             },
             cx,
@@ -724,8 +774,8 @@ impl Dialog {
             return false;
         }
         match &self.backend {
-            Backend::Production { .. } => {
-                release_available() && crate::strict_session_ui::available()
+            Backend::Production { mode, .. } => {
+                release_available_for(*mode) && crate::strict_session_ui::available_for(*mode)
             }
             #[cfg(all(test, unix))]
             Backend::Fixture(_) => false,
@@ -748,13 +798,15 @@ impl Dialog {
         // the same exact profile. No key buffer or current Profile is passed.
         self.stage = Stage::Cancelled(Some(route.clone()));
         match &self.backend {
-            Backend::Production { studio, .. } => {
-                if !release_available() || !crate::strict_session_ui::available() {
+            Backend::Production { studio, mode, .. } => {
+                if !release_available_for(*mode) || !crate::strict_session_ui::available_for(*mode)
+                {
                     self.stage = Stage::Failed(Some(route), Failure::Disabled);
                     cx.notify();
                     return;
                 }
-                if crate::strict_session_ui::open(
+                if crate::strict_session_ui::open_for_mode(
+                    *mode,
                     studio.clone(),
                     route.project.clone(),
                     id,
@@ -785,6 +837,7 @@ impl Dialog {
                     route.project.clone(),
                     id,
                     route.selection.clone(),
+                    fixture.edit_flow(),
                     move || {
                         factory.start_session(&factory_id, &reviewed.project, &reviewed.selection)
                     },
@@ -1038,16 +1091,17 @@ fn mask_element() -> Div {
     });
     element
 }
-fn route_card(route: &Route) -> Div {
+fn route_card(route: &Route, mode: RuntimeMode) -> Div {
     card()
         .gap_2()
         .child(title("只为此专用配置授权"))
+        .child(hint(mode.label()))
         .child(hint(format!("项目：{}", route.project.display())).whitespace_normal())
         .child(hint(format!("服务商与模型：{}", route.model_key())).whitespace_normal())
         .child(hint(format!("Base URL：{}", route.endpoint)).whitespace_normal())
         .child(hint(format!("上下文 {} Token · 最大输出 {} Token", route.context, route.output)))
         .child(hint(format!("专用配置 ID：{}", route.profile.as_deref().unwrap_or("待规划创建"))).whitespace_normal())
-        .child(hint("OpenAI Chat Completions；只允许项目内文件读取/写入并逐次审批，无 shell、MCP、Skills、扩展、OAuth 或普通 OMP 回退。"))
+        .child(hint(if mode == RuntimeMode::ExactEditV3 { "OpenAI Chat Completions；只允许项目内 read/write/strict_edit 并逐次审批，需完整核对原文、新文与 SHA；无普通 OMP 回退。" } else { "OpenAI Chat Completions；只允许项目内文件读取/写入并逐次审批，无 shell、MCP、Skills、扩展、OAuth 或普通 OMP 回退。" }))
 }
 
 impl Render for Dialog {
@@ -1059,7 +1113,10 @@ impl Render for Dialog {
             .bg(white())
             .p_5()
             .gap_3()
-            .child(title("独立严格配置 · 实验原型"));
+            .child(title("独立严格配置 · 实验原型"))
+            .when(self.backend.mode() == RuntimeMode::ExactEditV3, |d| {
+                d.child(pill("v3 精确编辑 · 独立配置范围，不迁移 v2"))
+            });
         if !self.handoff {
             self.backend.report_stage(&self.stage, self.preset_error);
         }
@@ -1074,7 +1131,7 @@ impl Render for Dialog {
         let mut content = col().gap_3().min_w_0().w_full();
         if !matches!(self.stage, Stage::Failed(_, Failure::RouteContainsSecret)) {
             if let Some(route) = self.stage.route() {
-                content = content.child(route_card(route));
+                content = content.child(route_card(route, self.backend.mode()));
             }
         }
         match &self.stage {
@@ -1086,7 +1143,7 @@ impl Render for Dialog {
                         .child(action(cx,"strict-new","创建新专用配置",!self.existing,|s,_,cx|{s.existing=false;cx.notify();}))
                         .child(action(cx,"strict-existing","打开已有专用配置",self.existing,|s,_,cx|{s.existing=true;cx.notify();})))
                     .when(self.existing,|d|d
-                        .when(self.backend.chooser_home().is_some(), |d|d.child(action(cx,"strict-browse-profiles","浏览本地专用配置",true,|s,_,cx|s.browse_profiles(cx)))
+                        .when(self.backend.chooser_available(), |d|d.child(action(cx,"strict-browse-profiles","浏览本地专用配置",true,|s,_,cx|s.browse_profiles(cx)))
                             .child(hint("只读取受保护的公开清单；不读取密钥，不检查系统凭据，不启动运行时或联网。")))
                         .child(hint("也可手动输入已知 64 位专用配置 ID，并审核相同项目、服务商、模型与地址。"))
                         .child(Input::new(&self.profile_id).w_full()))
@@ -1125,6 +1182,7 @@ impl Render for Dialog {
             Stage::Chooser(list) => {
                 content = content
                     .child(title("已有专用配置"))
+                    .child(hint(format!("当前范围：{}；不会扫描或迁移其他模式。", self.backend.mode().label())))
                     .child(hint("此列表只显示本地清单身份后缀和可用的参考日期。不是账号登录、凭据或模型连接证明；只有选中一行后才会显示公开路由供审核。"))
                     .child(row().gap_2()
                         .child(action(cx,"strict-chooser-refresh","重新读取本地清单",false,|s,_,cx|s.browse_profiles(cx)))
@@ -1318,6 +1376,32 @@ mod tests {
     #[cfg(all(unix, target_os = "linux"))]
     use crate::{Application, Duration, StudioAssets, Theme, ThemeMode, Timer};
     use std::path::Path;
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual unsigned Phase16 candidate and disposable hosted synthetic vault only"]
+    fn native_windows_v3_edit_fixture() {
+        use crate::{Application, StudioAssets, Theme, ThemeMode};
+        use gpui::prelude::*;
+        let fixture = std::sync::Arc::new(strict::WindowsGuiFixture::new_for_edit_session());
+        let verify = fixture.clone();
+        Application::new().with_assets(StudioAssets).run(move |cx| {
+            gpui_component::init(cx);
+            crate::composer_keys::bind(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            super::super::strict_install_ui::open_install_fixture(fixture, cx).unwrap();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+        assert!(
+            verify.import_and_session_verified(),
+            "actual v3 edit fixture proof missing"
+        );
+    }
     #[test]
     fn release_gate_and_strict_profile_id() {
         assert!(!release_available());

@@ -1,6 +1,7 @@
 use super::super::{
-    APPROVED_WINDOWS_X64, Manifest, ROOT_NAME, ROOT_NAME_V2, ReleasePin, RouteFiles, Selection,
-    VaultProtocol, private_new, private_new_for, production_available,
+    APPROVED_WINDOWS_X64, Manager, Manifest, ROOT_NAME, ROOT_NAME_V2, ROOT_NAME_V3, ReleasePin,
+    RouteFiles, RuntimeMode, Selection, VaultProtocol, install_with_pin, private_new,
+    private_new_for, production_available,
 };
 use super::{MAX_SCAN, ProfileChooser};
 use std::{
@@ -36,7 +37,14 @@ fn route(label: &str) -> Selection {
     .unwrap()
 }
 fn make_profile(profiles: &Path, id: &str, selection: Selection) -> (PathBuf, Manifest) {
-    let p = pin();
+    make_profile_for(profiles, id, selection, pin())
+}
+fn make_profile_for(
+    profiles: &Path,
+    id: &str,
+    selection: Selection,
+    p: ReleasePin,
+) -> (PathBuf, Manifest) {
     let root = profiles.join(id);
     private_new_for(&root, p.protocol).unwrap();
     for name in [
@@ -58,7 +66,7 @@ fn make_profile(profiles: &Path, id: &str, selection: Selection) -> (PathBuf, Ma
         .unwrap()
         .join("not-yet-existing-project");
     let manifest = Manifest {
-        schema: p.protocol.manifest_schema(),
+        schema: p.manifest_schema(),
         id: id.to_owned(),
         release: p.release.to_owned(),
         source_commit: p.source_commit.to_owned(),
@@ -316,4 +324,87 @@ fn broad_existing_acl_is_omitted_and_unsafe_parent_is_refused_without_rewriting(
     assert!(ProfileChooser::with_pin(&studio, pin()).is_err());
     assert!(strict_acl::verify_directory(&profiles, true).is_err());
     assert!(!studio.join(ROOT_NAME_V2).join("runtime").exists());
+}
+
+#[test]
+fn v3_separate_scope_schema_chooser_and_cross_mode_existing_refusal() {
+    use sha2::{Digest, Sha256};
+    let (_tmp, studio, v2_profiles) = root();
+    let v3_base = studio.join(ROOT_NAME_V3);
+    private_new_for(&v3_base, pin().protocol).unwrap();
+    let v3_profiles = v3_base.join("profiles");
+    private_new_for(&v3_profiles, pin().protocol).unwrap();
+    let bytes2 = b"isolated-v2-test-data";
+    let bytes3 = b"isolated-v3-test-data";
+    let v2 = ReleasePin {
+        file_name: "v2-fixture.exe",
+        size: bytes2.len() as u64,
+        sha256: Sha256::digest(bytes2).into(),
+        ..pin()
+    };
+    let v3 = ReleasePin {
+        mode: RuntimeMode::ExactEditV3,
+        file_name: "v3-fixture.exe",
+        release: "synthetic-v3-only",
+        source_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        size: bytes3.len() as u64,
+        sha256: Sha256::digest(bytes3).into(),
+        ..v2
+    };
+    assert_ne!(v2.scope_root(), v3.scope_root());
+    assert_eq!(v2.manifest_schema(), 3);
+    assert_eq!(v3.manifest_schema(), 4);
+    assert_eq!(v2.protocol, v3.protocol); // same native vault status only.
+    let id2 = "a".repeat(64);
+    let id3 = "b".repeat(64);
+    let (_r2, m2) = make_profile_for(&v2_profiles, &id2, route("v2-route"), v2);
+    let (_r3, m3) = make_profile_for(&v3_profiles, &id3, route("v3-route"), v3);
+    let (_copied2, _) =
+        make_profile_for(&v3_profiles, &"c".repeat(64), route("wrong-v2-in-v3"), v2);
+    let (_copied3, _) =
+        make_profile_for(&v2_profiles, &"d".repeat(64), route("wrong-v3-in-v2"), v3);
+    let c2 = ProfileChooser::with_pin(&studio, v2).unwrap();
+    let c3 = ProfileChooser::with_pin(&studio, v3).unwrap();
+    assert_eq!(c2.rows().len(), 1);
+    assert_eq!(c3.rows().len(), 1);
+    assert_eq!(c2.choose(0).unwrap().profile_id(), id2);
+    assert_eq!(c3.choose(0).unwrap().profile_id(), id3);
+    assert_eq!(c2.omitted_count(), 1);
+    assert_eq!(c3.omitted_count(), 1);
+    assert!(ProfileChooser::enumerate_explicit_for(&studio, RuntimeMode::ExactEditV3).is_err());
+    let parent = studio.parent().unwrap();
+    let source2 = parent.join("candidate2.exe");
+    let source3 = parent.join("candidate3.exe");
+    fs::write(&source2, bytes2).unwrap();
+    fs::write(&source3, bytes3).unwrap();
+    install_with_pin(&studio, &source2, v2).unwrap();
+    install_with_pin(&studio, &source3, v3).unwrap();
+    let project = parent.join("valid-project");
+    private_new(&project).unwrap();
+    // Both installations are data-only fixtures. The wrong ID cannot be
+    // found in the mode-specific scope and is refused before native status.
+    assert!(
+        Manager::at(&studio, v2)
+            .unwrap()
+            .open_existing(&id3, &project, &m3.selection)
+            .is_err()
+    );
+    assert!(
+        Manager::at(&studio, v3)
+            .unwrap()
+            .open_existing(&id2, &project, &m2.selection)
+            .is_err()
+    );
+    assert!(Manager::production_for(&studio, RuntimeMode::ExactEditV3).is_err());
+    assert!(!super::super::production_available_for(
+        RuntimeMode::ExactEditV3
+    ));
+    assert_eq!(
+        fs::read(v2_profiles.join(id2).join("agent").join("agent.db")).unwrap(),
+        b"synthetic DB marker"
+    );
+    assert_eq!(
+        fs::read(v3_profiles.join(id3).join("agent").join("agent.db")).unwrap(),
+        b"synthetic DB marker"
+    );
 }

@@ -2,8 +2,9 @@
 //! No executable access, subprocess, vault/status, profile lock, DB bytes,
 //! project traversal, migration, or permission repair. UI calls on click only.
 use super::{
-    Failure, Manifest, ReleasePin, Result, RouteFiles, Selection, VaultProtocol, canonical_dir,
-    child_path, overlaps, plain, private_existing_for, reviewed_pin, sensitive_if_exists, valid_id,
+    Failure, Manifest, ReleasePin, Result, RouteFiles, RuntimeMode, Selection, VaultProtocol,
+    canonical_dir, child_path, install_pin_for, overlaps, plain, private_existing_for,
+    sensitive_if_exists, valid_id,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -192,7 +193,7 @@ fn exists_plain_dir(path: &Path) -> Result<bool> {
 impl Scope {
     fn open(studio: &Path, pin: ReleasePin) -> Result<Option<Self>> {
         let root = DirectoryRead::open(studio, false, pin)?;
-        let base = studio.join(pin.protocol.root_name());
+        let base = studio.join(pin.scope_root());
         if !exists_plain_dir(&base)? {
             return Ok(None);
         }
@@ -340,7 +341,7 @@ fn read_candidate(scope: &Scope, id: &str, pin: ReleasePin) -> Result<Candidate>
     let raw = public_read(&root.path.join("manifest.json"), pin)?;
     let hash = Sha256::digest(raw.bytes.as_slice()).into();
     let manifest: Manifest = serde_json::from_slice(&raw.bytes).map_err(|_| Failure::Profile)?;
-    if manifest.schema != pin.protocol.manifest_schema()
+    if manifest.schema != pin.manifest_schema()
         || manifest.id != id
         || manifest.release != pin.release
         || manifest.source_commit != pin.source_commit
@@ -421,9 +422,12 @@ impl ProfileChooser {
     /// Explicit user click only, on a worker. Install-reviewed Windows v2
     /// metadata gate, independent of the disabled run/key GUI gate.
     pub(crate) fn enumerate_explicit(studio_home: &Path) -> Result<Self> {
-        Self::with_pin(studio_home, reviewed_pin()?)
+        Self::enumerate_explicit_for(studio_home, RuntimeMode::ReadWrite)
     }
-    fn with_pin(studio_home: &Path, pin: ReleasePin) -> Result<Self> {
+    pub(crate) fn enumerate_explicit_for(studio_home: &Path, mode: RuntimeMode) -> Result<Self> {
+        Self::with_pin(studio_home, install_pin_for(mode)?)
+    }
+    pub(super) fn with_pin(studio_home: &Path, pin: ReleasePin) -> Result<Self> {
         if pin.protocol != VaultProtocol::DedicatedV2 {
             return Err(Failure::Disabled);
         }
