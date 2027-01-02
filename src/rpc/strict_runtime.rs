@@ -24,12 +24,18 @@ pub(crate) use wire::{Approval, Event, StrictSession};
 
 const PROFILE_ENV: &str = "OMP_STUDIO_STRICT_PROFILE_ID";
 const ROOT_NAME: &str = "strict-managed-v1";
+const ROOT_NAME_V2: &str = "strict-managed-v2";
+#[cfg(windows)]
+#[path = "strict_acl.rs"]
+mod strict_acl;
 const MAX_OUTPUT: usize = 8192;
 const MAX_SECRET: usize = 8192;
 const MAX_IMPORT: usize = 16384;
 const TIMEOUT: Duration = Duration::from_secs(45);
-const BOOT_OK: &[u8] =
+const BOOT_OK_V1: &[u8] =
     b"Fresh empty encrypted-ready credential database initialized; no vault key was changed.";
+const BOOT_OK_V2: &[u8] =
+    b"Fresh dedicated encrypted-ready credential database and OS vault slot initialized; no stock vault key was changed.";
 const IMPORT_OK: &[u8] = b"Encrypted API key imported; no credential migration was performed.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +44,7 @@ pub(crate) enum Failure {
     Identity,
     Profile,
     Input,
+    RouteContainsSecret,
     Capability,
     Refused,
     Launch,
@@ -51,6 +58,9 @@ impl Failure {
             Self::Identity => "严格运行时文件身份或固定指纹不一致；未使用其他运行时。",
             Self::Profile => "专用配置目录、项目或身份未通过核验；没有迁移或回退。",
             Self::Input => "输入不符合严格字面密钥或模型标识限制。",
+            Self::RouteContainsSecret => {
+                "拒绝导入：密钥与已审查的公开模型、服务商或地址重合。请清除误填字段并重新创建专用配置；未发送密钥，也未删除原配置。如果密钥已经暴露，请考虑轮换。"
+            }
             Self::Capability => "严格能力或已存在的 OS vault 未核验；未发送密钥或提示。",
             Self::Refused => "严格运行时拒绝请求；不会自动重试或回退。",
             Self::Launch => "无法安全启动或约束严格运行时。",
@@ -61,15 +71,68 @@ impl Failure {
 }
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultProtocol {
+    ExistingStockV1,
+    DedicatedV2,
+}
+impl VaultProtocol {
+    fn root_name(self) -> &'static str {
+        match self {
+            Self::ExistingStockV1 => ROOT_NAME,
+            Self::DedicatedV2 => ROOT_NAME_V2,
+        }
+    }
+    fn capability_version(self) -> u8 {
+        match self {
+            Self::ExistingStockV1 => 1,
+            Self::DedicatedV2 => 2,
+        }
+    }
+    fn key_storage(self) -> &'static str {
+        match self {
+            Self::ExistingStockV1 => "existing_os_vault_verified",
+            Self::DedicatedV2 => "dedicated_os_vault_verified",
+        }
+    }
+    fn manifest_schema(self) -> u8 {
+        match self {
+            Self::ExistingStockV1 => 2,
+            Self::DedicatedV2 => 3,
+        }
+    }
+    fn boot_ok(self) -> &'static [u8] {
+        match self {
+            Self::ExistingStockV1 => BOOT_OK_V1,
+            Self::DedicatedV2 => BOOT_OK_V2,
+        }
+    }
+    fn bootstrap_args(self, id: &str) -> Vec<OsString> {
+        let mut args = vec![
+            "auth".into(),
+            "bootstrap".into(),
+            "--require-encryption".into(),
+            "--studio-strict-id".into(),
+            id.into(),
+        ];
+        if self == Self::DedicatedV2 {
+            args.push("--create-dedicated-vault".into());
+        }
+        args
+    }
+}
 #[derive(Clone, Copy)]
 struct ReleasePin {
     release: &'static str,
     source_commit: &'static str,
     file_name: &'static str,
+    asset_name: &'static str,
+    release_url: &'static str,
     size: u64,
     sha256: [u8; 32],
     published_provenance_reviewed: bool,
     vault_lifecycle_reviewed: bool,
+    protocol: VaultProtocol,
 }
 // Deliberately reviewed experimental, UNSIGNED prerelease; only these exact
 // bytes are eligible. Build run 53229361748, adapter run 53230014323,
@@ -79,6 +142,8 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     release: "experimental-omp-v19.9.2-strict-phase11",
     source_commit: "798ec2505c4da92381bef82c838e3a9551330c8e",
     file_name: "omp-windows-x64.exe",
+    asset_name: "omp-windows-x64.exe",
+    release_url: "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase11",
     size: 394653184,
     sha256: [
         0xd6, 0x07, 0xda, 0xef, 0x7e, 0x1e, 0xcc, 0x34, 0x32, 0x2c, 0x16, 0x02, 0xf0, 0xf1, 0x50,
@@ -87,6 +152,7 @@ const APPROVED_WINDOWS_X64: Option<ReleasePin> = Some(ReleasePin {
     ],
     published_provenance_reviewed: true,
     vault_lifecycle_reviewed: true,
+    protocol: VaultProtocol::ExistingStockV1,
 });
 // Keep secret entry/runtime launch unavailable until the integrated GUI
 // lifecycle and approvals have been independently tested and reviewed.
@@ -112,7 +178,17 @@ impl RuntimeRelease {
         self.0.release
     }
     pub(crate) fn file_name(self) -> &'static str {
+        self.0.asset_name
+    }
+    pub(crate) fn installed_file_name(self) -> &'static str {
         self.0.file_name
+    }
+    pub(crate) fn managed_destination_label(self) -> String {
+        format!(
+            "{}/runtime/{}",
+            self.0.protocol.root_name(),
+            self.0.file_name
+        )
     }
     pub(crate) fn size(self) -> u64 {
         self.0.size
@@ -129,7 +205,7 @@ impl RuntimeRelease {
         self.0.source_commit
     }
     pub(crate) fn release_url(self) -> &'static str {
-        "https://github.com/linzhelan/omp-studio-rust/releases/tag/experimental-omp-v19.9.2-strict-phase11"
+        self.0.release_url
     }
 }
 pub(crate) fn reviewed_runtime_release() -> Option<RuntimeRelease> {
@@ -253,6 +329,56 @@ fn private_dir(path: &Path) -> Result<()> {
         Err(_) => Err(Failure::Profile),
     }
 }
+// Only newly scoped v2 paths receive the new protected Windows DACL.
+// Existing v1 or user-created directories are never repaired or rewritten.
+fn private_new_for(path: &Path, protocol: VaultProtocol) -> Result<()> {
+    #[cfg(windows)]
+    if protocol == VaultProtocol::DedicatedV2 {
+        strict_acl::create_private_directory(path)?;
+        return private_existing(path);
+    }
+    let _ = protocol;
+    private_new(path)
+}
+fn private_existing_for(path: &Path, protocol: VaultProtocol, host_created: bool) -> Result<()> {
+    private_existing(path)?;
+    #[cfg(windows)]
+    if protocol == VaultProtocol::DedicatedV2 {
+        strict_acl::verify_directory(path, host_created)?;
+    }
+    let _ = (protocol, host_created);
+    Ok(())
+}
+fn private_dir_for(path: &Path, protocol: VaultProtocol) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => private_existing_for(path, protocol, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => private_new_for(path, protocol),
+        Err(_) => Err(Failure::Profile),
+    }
+}
+fn sensitive_if_exists(path: &Path, protocol: VaultProtocol) -> Result<()> {
+    #[cfg(windows)]
+    if protocol == VaultProtocol::DedicatedV2 {
+        match fs::symlink_metadata(path) {
+            Ok(_) => strict_acl::verify_file(path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Failure::Profile),
+        }
+    }
+    let _ = (path, protocol);
+    Ok(())
+}
+fn under_private_dir(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+            .starts_with(PathBuf::from(root.to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
 fn overlaps(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -320,9 +446,11 @@ impl Runtime {
         {
             return Err(Failure::Identity);
         }
+        private_existing_for(base, pin.protocol, true)?;
         let dir = base.join("runtime");
-        private_existing(&dir)?;
+        private_existing_for(&dir, pin.protocol, true)?;
         let path = dir.join(pin.file_name);
+        sensitive_if_exists(&path, pin.protocol)?;
         let mut lock = scoped_file(&path)?;
         if hash_file(&mut lock, pin.size)? != pin.sha256 {
             return Err(Failure::Identity);
@@ -331,7 +459,10 @@ impl Runtime {
     }
     fn recheck(&mut self) -> Result<()> {
         let parent = self.path.parent().ok_or(Failure::Identity)?;
-        private_existing(parent)?;
+        let base = parent.parent().ok_or(Failure::Identity)?;
+        private_existing_for(base, self.pin.protocol, true)?;
+        private_existing_for(parent, self.pin.protocol, true)?;
+        sensitive_if_exists(&self.path, self.pin.protocol)?;
         let mut current = scoped_file(&self.path)?;
         if hash_file(&mut current, self.pin.size)? != self.pin.sha256
             || hash_file(&mut self.lock, self.pin.size)? != self.pin.sha256
@@ -345,11 +476,11 @@ impl Runtime {
 fn installed_with_pin(studio_home: &Path, pin: ReleasePin) -> RuntimeInstallState {
     let result = (|| -> Result<RuntimeInstallState> {
         let studio = canonical_dir(studio_home)?;
-        let base = studio.join(ROOT_NAME);
+        let base = studio.join(pin.protocol.root_name());
         let dir = base.join("runtime");
         for p in [&base, &dir] {
             match fs::symlink_metadata(p) {
-                Ok(_) => private_existing(p)?,
+                Ok(_) => private_existing_for(p, pin.protocol, true)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(RuntimeInstallState::Missing);
                 }
@@ -385,10 +516,10 @@ fn install_with_pin(
         RuntimeInstallState::Rejected => return Err(Failure::Identity),
         RuntimeInstallState::Missing => {}
     }
-    let base = studio.join(ROOT_NAME);
-    private_dir(&base)?;
+    let base = studio.join(pin.protocol.root_name());
+    private_dir_for(&base, pin.protocol)?;
     let dir = base.join("runtime");
-    private_dir(&dir)?;
+    private_dir_for(&dir, pin.protocol)?;
     let target = dir.join(pin.file_name);
     input
         .seek(SeekFrom::Start(0))
@@ -409,8 +540,8 @@ fn install_with_pin(
         .as_file()
         .sync_all()
         .map_err(|_| Failure::Identity)?;
-    private_existing(&base)?;
-    private_existing(&dir)?;
+    private_existing_for(&base, pin.protocol, true)?;
+    private_existing_for(&dir, pin.protocol, true)?;
     let outcome = match temporary.persist_noclobber(&target) {
         Ok(file) => {
             drop(file);
@@ -545,14 +676,14 @@ impl Selection {
     fn wire(&self) -> String {
         format!("{}/{}", self.provider, self.model)
     }
+    pub(crate) fn base_url(&self) -> &str {
+        &self.endpoint
+    }
     pub(crate) fn provider(&self) -> &str {
         &self.provider
     }
     pub(crate) fn model_id(&self) -> &str {
         &self.model
-    }
-    pub(crate) fn base_url(&self) -> &str {
-        &self.endpoint
     }
     pub(crate) fn model_limits(&self) -> (u32, u32) {
         (self.context_window, self.max_tokens)
@@ -570,6 +701,46 @@ impl Selection {
         }
         Ok(())
     }
+}
+/// Defense in depth: detect the typed key if it already appears in an
+/// explicitly reviewed public route. No copy/format/log of the secret.
+/// URL normalization lowercases host names; compare ASCII case-insensitively
+/// as well to catch accidental key text in the normalized public endpoint.
+/// Unknown future keys cannot be recognized before they are entered.
+fn public_route_contains_secret(selection: &Selection, key: &[u8]) -> bool {
+    if key.len() < 8 {
+        return false;
+    }
+    for value in [&selection.provider, &selection.model, &selection.endpoint] {
+        if value
+            .as_bytes()
+            .windows(key.len())
+            .any(|window| window.eq_ignore_ascii_case(key))
+        {
+            return true;
+        }
+    }
+    // modelRoles.default serializes provider/model. Check the virtual wire
+    // string too without allocating another copy of possibly mistaken text.
+    let provider = selection.provider.as_bytes();
+    let model = selection.model.as_bytes();
+    let total = provider.len() + 1 + model.len();
+    if key.len() > total {
+        return false;
+    }
+    (0..=total - key.len()).any(|start| {
+        key.iter().enumerate().all(|(offset, want)| {
+            let i = start + offset;
+            let actual = if i < provider.len() {
+                provider[i]
+            } else if i == provider.len() {
+                b'/'
+            } else {
+                model[i - provider.len() - 1]
+            };
+            actual.eq_ignore_ascii_case(want)
+        })
+    })
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -672,6 +843,8 @@ struct Manifest {
     project: PathBuf,
 }
 struct Layout {
+    protocol: VaultProtocol,
+    session_journal: Option<PathBuf>,
     root: PathBuf,
     agent: PathBuf,
     home: PathBuf,
@@ -686,8 +859,10 @@ struct Layout {
     fixture_proxy_port: Option<u16>,
 }
 impl Layout {
-    fn at(root: PathBuf) -> Self {
+    fn at(root: PathBuf, protocol: VaultProtocol) -> Self {
         Self {
+            protocol,
+            session_journal: None,
             agent: root.join("agent"),
             home: root.join("home"),
             config: root.join("config"),
@@ -714,7 +889,52 @@ impl Layout {
             &self.natives,
             &self.sterile,
         ] {
-            private_existing(path)?;
+            private_existing_for(path, self.protocol, true)?;
+        }
+        // The native get_state validated the exact new journal destination.
+        // Recheck its known directory ancestor chain/DACL without traversing
+        // unrelated history or reading any journal bytes.
+        if self.protocol == VaultProtocol::DedicatedV2 {
+            if let Some(file) = &self.session_journal {
+                let sessions = child_path(
+                    &self
+                        .agent
+                        .join("sessions")
+                        .canonicalize()
+                        .map_err(|_| Failure::Profile)?,
+                )?;
+                let mut current = child_path(
+                    &file
+                        .parent()
+                        .ok_or(Failure::Profile)?
+                        .canonicalize()
+                        .map_err(|_| Failure::Profile)?,
+                )?;
+                if !under_private_dir(&current, &sessions) {
+                    return Err(Failure::Profile);
+                }
+                loop {
+                    private_existing_for(&current, self.protocol, false)?;
+                    if under_private_dir(&sessions, &current) {
+                        break;
+                    }
+                    current = current.parent().ok_or(Failure::Profile)?.to_owned();
+                }
+                sensitive_if_exists(file, self.protocol)?;
+            }
+        }
+        // Database and mutable sidecars are native-created under the protected
+        // agent directory. Verify their actual DACL before sensitive operations.
+        for file in [
+            self.agent.join("agent.db"),
+            self.agent.join("agent.db-wal"),
+            self.agent.join("agent.db-shm"),
+            self.agent.join("models.yml"),
+            self.agent.join("config.yml"),
+            self.root.join("manifest.json"),
+            self.root.join("studio.lock"),
+        ] {
+            sensitive_if_exists(&file, self.protocol)?;
         }
         Ok(())
     }
@@ -743,13 +963,13 @@ impl Layout {
             .map_err(|_| Failure::Profile)?
         {
             let config = self.home.join(".omp");
-            private_existing(&config)?;
+            private_existing_for(&config, self.protocol, false)?;
             no_overlay(&config, true)?;
         }
         Ok(())
     }
     fn create(&self) -> Result<()> {
-        private_new(&self.root)?;
+        private_new_for(&self.root, self.protocol)?;
         for path in [
             &self.agent,
             &self.home,
@@ -760,7 +980,7 @@ impl Layout {
             &self.natives,
             &self.sterile,
         ] {
-            private_new(path)?;
+            private_new_for(path, self.protocol)?;
         }
         Ok(())
     }
@@ -869,8 +1089,8 @@ impl Manager {
     }
     fn at(studio_home: &Path, pin: ReleasePin) -> Result<Self> {
         let studio = canonical_dir(studio_home)?;
-        let base = studio.join(ROOT_NAME);
-        private_existing(&base)?;
+        let base = studio.join(pin.protocol.root_name());
+        private_existing_for(&base, pin.protocol, true)?;
         let runtime = Runtime::verify(&base, pin)?;
         Ok(Self {
             studio,
@@ -887,10 +1107,11 @@ impl Manager {
         let p = check_project(project, &self.studio)?;
         let route = RouteFiles::new(&selection)?.fingerprint;
         let id = fresh_id();
+        let schema = self.runtime.pin.protocol.manifest_schema();
         Ok(BootstrapReview {
             manager: self,
             manifest: Manifest {
-                schema: 2,
+                schema,
                 id,
                 release: String::new(),
                 source_commit: String::new(),
@@ -916,8 +1137,8 @@ impl Manager {
         reviewed.validate()?;
         let project = check_project(project, &self.studio)?;
         let profiles = self.base.join("profiles");
-        private_existing(&profiles)?;
-        let mut layout = Layout::at(profiles.join(id));
+        private_existing_for(&profiles, self.runtime.pin.protocol, true)?;
+        let mut layout = Layout::at(profiles.join(id), self.runtime.pin.protocol);
         layout.verify_dirs()?;
         let lock = acquire_lock(&layout.root)?;
         let path = layout.root.join("manifest.json");
@@ -932,7 +1153,7 @@ impl Manager {
             return Err(Failure::Profile);
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Failure::Profile)?;
-        if manifest.schema != 2
+        if manifest.schema != self.runtime.pin.protocol.manifest_schema()
             || manifest.id != id
             || manifest.release != self.runtime.pin.release
             || manifest.source_commit != self.runtime.pin.source_commit
@@ -966,6 +1187,9 @@ impl BootstrapReview {
     pub(crate) fn profile_id(&self) -> &str {
         &self.manifest.id
     }
+    pub(crate) fn creates_dedicated_vault(&self) -> bool {
+        self.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2
+    }
     pub(crate) fn model(&self) -> String {
         self.manifest.selection.wire()
     }
@@ -981,8 +1205,12 @@ impl BootstrapReview {
         self.manager.runtime.recheck()?;
         check_project(&self.manifest.project, &self.manager.studio)?;
         let profiles = self.manager.base.join("profiles");
-        private_dir(&profiles)?;
-        let layout = Layout::at(profiles.join(&self.manifest.id));
+        private_existing_for(&self.manager.base, self.manager.runtime.pin.protocol, true)?;
+        private_dir_for(&profiles, self.manager.runtime.pin.protocol)?;
+        let layout = Layout::at(
+            profiles.join(&self.manifest.id),
+            self.manager.runtime.pin.protocol,
+        );
         layout.create()?;
         let lock = acquire_lock(&layout.root)?;
         let mut profile = Profile {
@@ -991,15 +1219,13 @@ impl BootstrapReview {
             manifest: self.manifest,
             _lock: lock,
         };
-        let args = vec![
-            "auth".into(),
-            "bootstrap".into(),
-            "--require-encryption".into(),
-            "--studio-strict-id".into(),
-            profile.manifest.id.clone().into(),
-        ];
+        let protocol = profile.manager.runtime.pin.protocol;
+        let args = protocol.bootstrap_args(&profile.manifest.id);
         let result = profile.one_shot(&args, false, None)?;
-        if !result.success || !result.stdout.is_empty() || strip_line(&result.stderr) != BOOT_OK {
+        if !result.success
+            || !result.stdout.is_empty()
+            || strip_line(&result.stderr) != protocol.boot_ok()
+        {
             return Err(Failure::Unconfirmed);
         }
         let route = RouteFiles::new(&profile.manifest.selection)?;
@@ -1051,7 +1277,11 @@ impl Profile {
         if !res.success || !res.stderr.is_empty() {
             return Err(Failure::Capability);
         }
-        verify_status(&res.stdout, &self.manifest.id)
+        verify_status(
+            &res.stdout,
+            &self.manifest.id,
+            self.manager.runtime.pin.protocol,
+        )
     }
     pub(crate) fn review_import(mut self) -> Result<ImportReview> {
         self.verify_status()?;
@@ -1141,6 +1371,13 @@ impl Profile {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+            // Child-only permissions for native-created profile directories on Unix.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
         }
         #[cfg(windows)]
         {
@@ -1207,7 +1444,7 @@ fn strip_line(bytes: &[u8]) -> &[u8] {
         .or_else(|| bytes.strip_suffix(b"\n"))
         .unwrap_or(bytes)
 }
-fn verify_status(bytes: &[u8], id: &str) -> Result<()> {
+fn verify_status(bytes: &[u8], id: &str, protocol: VaultProtocol) -> Result<()> {
     let line = strip_line(bytes);
     if !bytes.ends_with(b"\n")
         || line.len() > MAX_OUTPUT
@@ -1218,10 +1455,10 @@ fn verify_status(bytes: &[u8], id: &str) -> Result<()> {
     }
     let s: Status = serde_json::from_slice(line).map_err(|_| Failure::Capability)?;
     if s.kind != "studio_strict_status"
-        || s.capability_version != 1
+        || s.capability_version != protocol.capability_version()
         || s.profile_id != id
         || s.status != "ready_for_encrypted_import"
-        || s.key_storage != "existing_os_vault_verified"
+        || s.key_storage != protocol.key_storage()
         || !s.capabilities.strict_import
         || s.capabilities.rpc_modes != ["readonly_text", "approved_file_read_write"]
     {
@@ -1233,6 +1470,9 @@ pub(crate) struct ImportReview {
     profile: Profile,
 }
 impl ImportReview {
+    pub(crate) fn uses_dedicated_vault(&self) -> bool {
+        self.profile.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2
+    }
     pub(crate) fn provider(&self) -> &str {
         &self.profile.manifest.selection.provider
     }
@@ -1291,6 +1531,10 @@ impl ImportEntry {
     /// Single-use; failure never retries. Preflight immediately before the
     /// secret enters a pipe; no key in argv, env, state, manifest or errors.
     pub(crate) fn submit(mut self) -> Result<Profile> {
+        if public_route_contains_secret(&self.profile.manifest.selection, &self.key[..self.len]) {
+            self.clear();
+            return Err(Failure::RouteContainsSecret);
+        }
         self.profile.verify_status()?;
         let key = std::str::from_utf8(&self.key[..self.len]).map_err(|_| Failure::Input)?;
         let document = KeyDocument::encode(&self.profile.manifest.selection.provider, key)?;
@@ -1623,7 +1867,7 @@ impl GuiFixture {
             let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
                 return false;
             };
-            let layout = Layout::at(root.clone());
+            let layout = Layout::at(root.clone(), self.pin.protocol);
             let Ok(db) = fs::read_to_string(layout.agent.join("agent.db")) else {
                 return false;
             };
@@ -1826,6 +2070,52 @@ impl WindowsGuiFixture {
             self.denied
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+    pub(crate) fn expect_dedicated_profile(&self, id: &str) -> Result<()> {
+        if self.pin.protocol != VaultProtocol::DedicatedV2
+            || id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Failure::Capability);
+        }
+        self.signal_dedicated_fixture("/fixture/expect-profile", id)
+    }
+    pub(crate) fn verify_dedicated_master(&self) -> Result<()> {
+        if self.pin.protocol != VaultProtocol::DedicatedV2 {
+            return Err(Failure::Capability);
+        }
+        self.signal_dedicated_fixture("/fixture/verify-master", "")
+    }
+    fn signal_dedicated_fixture(&self, route: &str, body: &str) -> Result<()> {
+        if !disposable_hosted() {
+            return Err(Failure::Disabled);
+        }
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+            .map_err(|_| Failure::Capability)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| Failure::Capability)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| Failure::Capability)?;
+        write!(
+            stream,
+            "POST {route} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .map_err(|_| Failure::Capability)?;
+        let mut response = String::new();
+        stream
+            .take(4096)
+            .read_to_string(&mut response)
+            .map_err(|_| Failure::Capability)?;
+        if !(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")) {
+            return Err(Failure::Capability);
+        }
+        Ok(())
     }
     pub(crate) fn session_flow(&self) -> bool {
         self.session_flow

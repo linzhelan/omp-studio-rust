@@ -321,7 +321,7 @@ impl Render for InstallDialog {
             .child(hint(format!("文件：{} · {:.1} MiB（{} 字节）",self.release.file_name(),self.release.size() as f64/1048576.,self.release.size())))
             .child(hint(format!("SHA-256：{}",self.release.sha256())).whitespace_normal())
             .child(hint(format!("源提交：{}",self.release.source_commit())).whitespace_normal())
-            .child(hint("仅复制到 Studio 自己的 strict-managed-v1/runtime 专用目录；不执行文件，不读取凭据或系统 vault，不改动普通 OMP、工作台 Runtime 或历史数据库。")));
+            .child(hint(format!("仅复制到 Studio 专用目录：{}。不执行文件，不读取凭据或系统 vault，不改动普通 OMP、工作台 Runtime 或历史数据库。",self.release.managed_destination_label()))));
         if !self.same_release() {
             return root.child(text("已审核发布不再匹配，不能安装。").text_color(rgb(RED)));
         }
@@ -349,7 +349,7 @@ impl Render for InstallDialog {
             Stage::Review(source)=>content=content.child(card()
                 .child(title("确认仅复制并校验？"))
                 .child(hint(format!("选中文件：{}",source.display())).whitespace_normal())
-                .child(hint(format!("独立目标：strict-managed-v1/runtime/{}",self.release.file_name())).whitespace_normal())
+                .child(hint(format!("独立目标：{}",self.release.managed_destination_label())).whitespace_normal())
                 .child(hint("只有固定大小与 SHA-256 完全匹配才可安装；不覆盖其他文件、不启动程序、不登录、不新建普通账号配置。已开始的复制完成后关闭窗口不会撤销。"))
                 .child(row().flex_wrap().gap_2()
                     .child(action(cx,"strict-install-confirm","确认仅复制并校验",true,|s,_,cx|s.install(cx)))

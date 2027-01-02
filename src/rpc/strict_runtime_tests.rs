@@ -17,8 +17,22 @@ fn exact_status_marker_requires_identity_schema_and_os_vault() {
         "status":"ready_for_encrypted_import","keyStorage":"existing_os_vault_verified",
         "capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}});
     let encode = |v: &serde_json::Value| format!("{v}\n");
-    assert!(verify_status(encode(&good).as_bytes(), &id).is_ok());
-    assert!(verify_status(good.to_string().as_bytes(), &id).is_err());
+    assert!(
+        verify_status(
+            encode(&good).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_status(
+            good.to_string().as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
     for (key, value) in [
         ("profileId", serde_json::json!("other")),
         ("keyStorage", serde_json::json!("plain")),
@@ -31,11 +45,20 @@ fn exact_status_marker_requires_identity_schema_and_os_vault() {
     ] {
         let mut bad = good.clone();
         bad[key] = value;
-        assert!(verify_status(encode(&bad).as_bytes(), &id).is_err());
+        assert!(
+            verify_status(encode(&bad).as_bytes(), &id, VaultProtocol::ExistingStockV1).is_err()
+        );
     }
     let mut extra = good;
     extra["secret"] = serde_json::json!("not-a-marker");
-    assert!(verify_status(encode(&extra).as_bytes(), &id).is_err());
+    assert!(
+        verify_status(
+            encode(&extra).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
 }
 
 fn fixture_selection() -> Selection {
@@ -125,17 +148,24 @@ assert os.environ.get("OMP_PROFILE") is None
 assert all(key not in str(v) for v in [a, list(os.environ.values())])
 def emit(v): print(json.dumps(v), flush=True)
 if a[:2] == ["auth", "bootstrap"]:
-    assert len(a)==5 and a[2:4]==["--require-encryption","--studio-strict-id"]
+    assert len(a) in (5,6) and a[2:4]==["--require-encryption","--studio-strict-id"]
+    dedicated = a[5:] == ["--create-dedicated-vault"]
+    assert len(a)==5 or dedicated
     assert profile is None and len(a[4])==64 and not db.exists()
     db.write_text(a[4])
-    print("Fresh empty encrypted-ready credential database initialized; no vault key was changed.",file=sys.stderr)
+    if dedicated:(agent/"fixture-dedicated-v2").write_text("marker only")
+    print("Fresh dedicated encrypted-ready credential database and OS vault slot initialized; no stock vault key was changed." if dedicated else "Fresh empty encrypted-ready credential database initialized; no vault key was changed.",file=sys.stderr)
     sys.exit(0)
 assert profile is not None and db.read_text().startswith(profile)
+dedicated=(agent/"fixture-dedicated-v2").exists()
+version=2 if dedicated else 1
+storage="dedicated_os_vault_verified" if dedicated else "existing_os_vault_verified"
+if scenario=="stock-status":version,storage=1,"existing_os_vault_verified"
 if a == ["auth","studio-strict-status","--require-encryption"]:
     assert sys.stdin.read()==""
-    emit({"type":"studio_strict_status","capabilityVersion":1,"profileId":profile,
+    emit({"type":"studio_strict_status","capabilityVersion":version,"profileId":profile,
           "status":"unavailable_vault" if scenario=="vault-loss" else "ready_for_encrypted_import",
-          "keyStorage":"existing_os_vault_verified",
+          "keyStorage":storage,
           "capabilities":{"strictImport":True,"rpcModes":["readonly_text","approved_file_read_write"]}})
     sys.exit(0)
 if a == ["auth","import","--require-encryption","-"]:
@@ -157,11 +187,12 @@ assert len(provider["models"])==1 and provider["models"][0]["id"]=="test"
 sessions=agent/"sessions"
 sessions.mkdir(exist_ok=True)
 ready={"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,
-       "supportsBashExcludeFromContext":False,"studioStrict":{"capabilityVersion":1,"profileId":profile,
+       "supportsBashExcludeFromContext":False,"studioStrict":{"capabilityVersion":version,"profileId":profile,
        "mode":"approved_file_read_write","provider":"studio","modelId":"test","sessionId":session,
-       "activeTools":["read","write"],"keyStorage":"existing_os_vault_verified"}}
+       "activeTools":["read","write"],"keyStorage":storage}}
 if scenario=="stock-ready":ready.pop("studioStrict")
 if scenario=="wrong-ready":ready["studioStrict"]["profileId"]="b"*64
+if scenario=="v1-ready":ready["studioStrict"].update({"capabilityVersion":1,"keyStorage":"existing_os_vault_verified"})
 emit(ready)
 pending=None
 counter=0
@@ -222,15 +253,21 @@ for line in sys.stdin:
 "#;
 #[cfg(unix)]
 pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
+    fixture_for_protocol(VaultProtocol::ExistingStockV1)
+}
+#[cfg(unix)]
+fn fixture_for_protocol(
+    protocol: VaultProtocol,
+) -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let studio = root.join("studio");
     private_new(&studio).unwrap();
-    let base = studio.join(ROOT_NAME);
-    private_new(&base).unwrap();
+    let base = studio.join(protocol.root_name());
+    private_new_for(&base, protocol).unwrap();
     let runtime = base.join("runtime");
-    private_new(&runtime).unwrap();
+    private_new_for(&runtime, protocol).unwrap();
     let executable = runtime.join("fake-omp");
     fs::write(&executable, FAKE).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -238,10 +275,13 @@ pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, ReleasePin) {
         release: "synthetic-only",
         source_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         file_name: "fake-omp",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: FAKE.len() as u64,
         sha256: Sha256::digest(FAKE.as_bytes()).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol,
     };
     let project = root.join("project");
     private_new(&project).unwrap();
@@ -256,7 +296,7 @@ fn new_profile(studio: &Path, project: &Path, pin: ReleasePin) -> Profile {
         .unwrap();
     assert!(
         !studio
-            .join(ROOT_NAME)
+            .join(pin.protocol.root_name())
             .join("profiles")
             .join(review.profile_id())
             .exists()
@@ -469,6 +509,16 @@ fn refuses_modified_runtime_overlay_and_nonmanaged_profile() {
 #[test]
 #[ignore = "requires guarded hosted-only bundled artifact/vault fixture"]
 fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_windows_adapter(false)
+}
+#[cfg(windows)]
+#[test]
+#[ignore = "requires separately reviewed hosted-only v2 bundled artifact and isolated vault fixture"]
+fn actual_bundled_windows_dedicated_v2_adapter_read_write_and_vault_loss() {
+    run_actual_bundled_windows_adapter(true)
+}
+#[cfg(windows)]
+fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
     use std::net::{SocketAddr, TcpStream};
     assert!(disposable_hosted(), "fresh hosted Windows runner required");
     assert!(
@@ -506,30 +556,83 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
-    let pin = reviewed_pin().expect("reviewed Windows release");
-    assert_eq!(pin.sha256, digest);
-    assert_eq!(pin.size, size);
-    let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
-        .canonicalize()
+    let pin = if dedicated_v2 {
+        let source_commit =
+            std::env::var("OMP_STRICT_FIXTURE_COMMIT").expect("exact v2 fixture source identity");
+        assert!(source_commit.len() == 40 && source_commit.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Test-only provenance passed by checked wrapper; never selectable by the
+        // production Manager or exposed as an approved release pin.
+        let pin = ReleasePin {
+            release: "hosted-experimental-dedicated-v2-only",
+            source_commit: Box::leak(source_commit.into_boxed_str()),
+            file_name: "omp-dedicated-v2-fixture.exe",
+            asset_name: "synthetic-test-file",
+            release_url: "",
+            size,
+            sha256: digest,
+            published_provenance_reviewed: false,
+            vault_lifecycle_reviewed: false,
+            protocol: VaultProtocol::DedicatedV2,
+        };
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            install_with_pin(&studio, &selected, pin).unwrap(),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            installed_with_pin(&studio, pin),
+            RuntimeInstallState::Verified
+        );
+        println!("actual v2 fixture PE exact bytes installed, not production pin");
+        pin
+    } else {
+        let pin = reviewed_pin().expect("reviewed Windows release");
+        assert_eq!(pin.sha256, digest);
+        assert_eq!(pin.size, size);
+        let selected = PathBuf::from(std::env::var("OMP_STRICT_FIXTURE_RELEASE_FILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(selected.starts_with(&temp));
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Missing
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            Manager::installed_state(&studio),
+            RuntimeInstallState::Verified
+        );
+        assert_eq!(
+            Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
+            RuntimeInstallOutcome::AlreadyVerified
+        );
+        println!("actual reviewed Windows release verified installed without stock replacement");
+        pin
+    };
+    // Only localhost test fixture signals; no master or model key travels
+    // through these control requests. They report ownership/absence booleans.
+    fn signal(port: u16, path: &str, payload: &str) {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
         .unwrap();
-    assert!(selected.starts_with(&temp));
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Missing
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("exact reviewed install"),
-        RuntimeInstallOutcome::Installed
-    );
-    assert_eq!(
-        Manager::installed_state(&studio),
-        RuntimeInstallState::Verified
-    );
-    assert_eq!(
-        Manager::install_verified(&studio, &selected).expect("safe repeated verified install"),
-        RuntimeInstallOutcome::AlreadyVerified
-    );
-    println!("actual reviewed Windows release verified installed without stock replacement");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
+    }
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(
@@ -544,9 +647,17 @@ fn actual_bundled_windows_adapter_read_write_and_vault_loss() {
             .expect("explicit loopback route"),
         )
         .expect("dedicated profile review");
+    assert_eq!(review.creates_dedicated_vault(), dedicated_v2);
+    if dedicated_v2 {
+        signal(port, "/fixture/expect-profile", review.profile_id());
+    }
     let profile = review
         .confirm_bootstrap()
         .expect("bundled encrypted bootstrap and exact status");
+    if dedicated_v2 {
+        signal(port, "/fixture/verify-master", "");
+        println!("actual v2 dedicated master created natively without stock provisioning");
+    }
     println!("actual strict adapter bootstrap/status verified");
     let mut entry = profile
         .review_import()
@@ -765,10 +876,13 @@ fn install_verifies_before_creating_and_never_overwrites() {
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::ExistingStockV1,
     };
     assert_eq!(
         installed_with_pin(&studio, pin),
@@ -824,10 +938,13 @@ fn install_rejects_symlink_source_and_destination() {
         release: "synthetic-install-only",
         source_commit: "1111111111111111111111111111111111111111",
         file_name: "omp-strict.exe",
+        asset_name: "synthetic-test-file",
+        release_url: "",
         size: bytes.len() as u64,
         sha256: Sha256::digest(bytes).into(),
         published_provenance_reviewed: false,
         vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::ExistingStockV1,
     };
     assert!(install_with_pin(&studio, &source_link, pin).is_err());
     let base = studio.join(ROOT_NAME);
@@ -838,6 +955,183 @@ fn install_rejects_symlink_source_and_destination() {
     );
     assert!(install_with_pin(&studio, &input, pin).is_err());
     assert!(!root.join("runtime").exists());
+}
+
+#[test]
+fn versioned_vault_status_and_bootstrap_are_exact() {
+    let id = "a".repeat(64);
+    let protocol = VaultProtocol::DedicatedV2;
+    let argv = protocol.bootstrap_args(&id);
+    assert_eq!(argv.len(), 6);
+    assert_eq!(argv[5], "--create-dedicated-vault");
+    assert_ne!(protocol.boot_ok(), VaultProtocol::ExistingStockV1.boot_ok());
+    let good = serde_json::json!({"type":"studio_strict_status","capabilityVersion":2,"profileId":id,
+        "status":"ready_for_encrypted_import","keyStorage":"dedicated_os_vault_verified",
+        "capabilities":{"strictImport":true,"rpcModes":["readonly_text","approved_file_read_write"]}});
+    let encode = |v: &serde_json::Value| format!("{v}\n");
+    assert!(verify_status(encode(&good).as_bytes(), &id, protocol).is_ok());
+    assert!(
+        verify_status(
+            encode(&good).as_bytes(),
+            &id,
+            VaultProtocol::ExistingStockV1
+        )
+        .is_err()
+    );
+    let mut crossed = good.clone();
+    crossed["keyStorage"] = serde_json::json!("existing_os_vault_verified");
+    assert!(verify_status(encode(&crossed).as_bytes(), &id, protocol).is_err());
+    crossed["capabilityVersion"] = serde_json::json!(1);
+    assert!(verify_status(encode(&crossed).as_bytes(), &id, protocol).is_err());
+}
+#[cfg(unix)]
+#[test]
+#[ignore = "explicit local Python3 synthetic process only; not OS vault proof"]
+fn dedicated_v2_protocol_refuses_v1_markers_and_manifest() {
+    let (_tmp, studio, project, pin) = fixture_for_protocol(VaultProtocol::DedicatedV2);
+    let v1pin = ReleasePin {
+        protocol: VaultProtocol::ExistingStockV1,
+        ..pin
+    };
+    let review = Manager::at(&studio, pin)
+        .unwrap()
+        .plan_fresh(&project, fixture_selection())
+        .unwrap();
+    assert!(review.creates_dedicated_vault());
+    let profile = review.confirm_bootstrap().unwrap();
+    assert_eq!(profile.manifest.schema, 3);
+    let id = profile.manifest.id.clone();
+    let path = profile.layout.agent.clone();
+    drop(profile);
+    assert!(Manager::at(&studio, v1pin).is_err());
+    let manifest_path = studio
+        .join(ROOT_NAME_V2)
+        .join("profiles")
+        .join(&id)
+        .join("manifest.json");
+    let original = fs::read(&manifest_path).unwrap();
+    let mut modified: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    modified["schema"] = serde_json::json!(2);
+    fs::write(&manifest_path, serde_json::to_vec(&modified).unwrap()).unwrap();
+    assert!(matches!(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection()),
+        Err(Failure::Profile)
+    ));
+    fs::write(&manifest_path, original).unwrap();
+    fs::write(path.join("fixture-scenario"), "stock-status").unwrap();
+    assert!(matches!(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection()),
+        Err(Failure::Capability)
+    ));
+    fs::remove_file(path.join("fixture-scenario")).unwrap();
+    let profile = import(
+        Manager::at(&studio, pin)
+            .unwrap()
+            .open_existing(&id, &project, &fixture_selection())
+            .unwrap(),
+    );
+    fs::write(path.join("fixture-scenario"), "v1-ready").unwrap();
+    assert!(matches!(
+        profile.start_new_session(),
+        Err(Failure::Capability)
+    ));
+    fs::remove_file(path.join("fixture-scenario")).unwrap();
+    let profile = Manager::at(&studio, pin)
+        .unwrap()
+        .open_existing(&id, &project, &fixture_selection())
+        .unwrap();
+    let mut session = profile.start_new_session().unwrap();
+    session.prompt("write a synthetic fixture").unwrap();
+    let approval = next_approval(&mut session);
+    assert_eq!(approval.tool(), "write");
+    session.answer(approval, false).unwrap();
+    next_settle(&mut session);
+    assert!(!project.join("out.txt").exists());
+    session.close().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn dedicated_v2_protects_new_acl_from_broad_parent_and_rejects_existing_broad_acl() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let studio = root.join("synthetic-broad-parent");
+    strict_acl::create_broad_test_directory(&studio).unwrap();
+    let pin = ReleasePin {
+        release: "synthetic-acl-only",
+        source_commit: "1111111111111111111111111111111111111111",
+        file_name: "omp-dedicated-v2-fixture.exe",
+        asset_name: "test.exe",
+        release_url: "",
+        size: 12,
+        sha256: Sha256::digest(b"fixture-test").into(),
+        published_provenance_reviewed: false,
+        vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::DedicatedV2,
+    };
+    let source = root.join("fixture-selected.exe");
+    fs::write(&source, b"fixture-test").unwrap();
+    assert_eq!(
+        installed_with_pin(&studio, pin),
+        RuntimeInstallState::Missing
+    );
+    assert_eq!(
+        install_with_pin(&studio, &source, pin).unwrap(),
+        RuntimeInstallOutcome::Installed
+    );
+    let base = studio.join(ROOT_NAME_V2);
+    strict_acl::verify_directory(&base, true).unwrap();
+    strict_acl::verify_directory(&base.join("runtime"), true).unwrap();
+    strict_acl::verify_file(&base.join("runtime").join(pin.file_name)).unwrap();
+    let profiles = base.join("profiles");
+    private_dir_for(&profiles, pin.protocol).unwrap();
+    let id = "a".repeat(64);
+    let mut layout = Layout::at(profiles.join(id), pin.protocol);
+    layout.create().unwrap();
+    layout.verify_dirs().unwrap();
+    let native_dir = layout.home.join(".omp");
+    fs::create_dir(&native_dir).unwrap();
+    strict_acl::verify_directory(&native_dir, false).unwrap();
+    let inherited_db = layout.agent.join("agent.db");
+    fs::write(&inherited_db, b"synthetic no credentials").unwrap();
+    strict_acl::verify_file(&inherited_db).unwrap();
+    layout.verify_dirs().unwrap();
+    // Journal files must be inside the scoped native session directory
+    // chain and inherit the same two-principal ACL.
+    let sessions = layout.agent.join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let good = sessions.join("native-session");
+    fs::create_dir(&good).unwrap();
+    let journal = good.join("fixture.jsonl");
+    fs::write(&journal, b"synthetic no message data").unwrap();
+    layout.session_journal = Some(journal);
+    layout.verify_dirs().unwrap();
+    let broad = sessions.join("unexpected-broad");
+    strict_acl::create_broad_test_directory(&broad).unwrap();
+    layout.session_journal = Some(broad.join("fixture.jsonl"));
+    assert!(layout.verify_dirs().is_err());
+    assert!(strict_acl::verify_directory(&broad, false).is_err());
+    // Broad existing v2 root rejected; no overwrite, permission repair, or
+    // stock root creation. Repeat check must still reject unchanged DACL.
+    let other = root.join("other");
+    private_new(&other).unwrap();
+    let unsafe_base = other.join(ROOT_NAME_V2);
+    strict_acl::create_broad_test_directory(&unsafe_base).unwrap();
+    let preserve = unsafe_base.join("existing-marker");
+    fs::write(&preserve, b"do not rewrite").unwrap();
+    assert_eq!(
+        installed_with_pin(&other, pin),
+        RuntimeInstallState::Rejected
+    );
+    assert!(install_with_pin(&other, &source, pin).is_err());
+    assert!(strict_acl::verify_directory(&unsafe_base, true).is_err());
+    assert_eq!(fs::read(&preserve).unwrap(), b"do not rewrite");
+    assert!(!unsafe_base.join("runtime").exists());
+    assert!(!other.join(ROOT_NAME).exists());
 }
 
 #[cfg(unix)]
@@ -880,4 +1174,98 @@ fn strict_prompt_receipt_and_decided_call_cannot_be_replayed() {
         assert!(session.prompt("cannot replay").is_err());
         assert!(!project.join("out.txt").exists());
     }
+}
+
+#[test]
+fn actual_masked_key_must_not_appear_in_public_route() {
+    let key = b"secret-fixture-key";
+    for route in [
+        Selection::new(
+            "secret-fixture-key",
+            "test",
+            "https://example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "prefix-secret-fixture-key",
+            "https://example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "test",
+            "https://example.invalid/v1/secret-fixture-key",
+            131072,
+            1024,
+        )
+        .unwrap(),
+        Selection::new(
+            "studio",
+            "test",
+            "https://SECRET-FIXTURE-KEY.example.invalid/v1",
+            131072,
+            1024,
+        )
+        .unwrap(),
+    ] {
+        assert!(public_route_contains_secret(&route, key));
+    }
+    let combined = Selection::new(
+        "provider-secret",
+        "fixture-key",
+        "https://example.invalid/v1",
+        131072,
+        1024,
+    )
+    .unwrap();
+    assert!(public_route_contains_secret(
+        &combined,
+        b"secret/fixture-key"
+    ));
+    assert!(!public_route_contains_secret(&fixture_selection(), key));
+    assert!(
+        !Failure::RouteContainsSecret
+            .label()
+            .contains("secret-fixture-key")
+    );
+}
+#[cfg(unix)]
+#[test]
+#[ignore = "synthetic local profile subprocess only; no real key/vault"]
+fn masked_key_in_existing_public_route_refused_before_subprocess_and_no_rewrite() {
+    let (_tmp, studio, project, pin) = fixture_for_protocol(VaultProtocol::DedicatedV2);
+    let key = "synthetic-fixture-KEY-not-real";
+    let route = Selection::new(
+        "studio",
+        "test",
+        &format!("https://example.invalid/v1/{key}"),
+        131072,
+        1024,
+    )
+    .unwrap();
+    let profile = Manager::at(&studio, pin)
+        .unwrap()
+        .plan_fresh(&project, route)
+        .unwrap()
+        .confirm_bootstrap()
+        .unwrap();
+    let agent = profile.layout.agent.clone();
+    let original = fs::read(agent.join("models.yml")).unwrap();
+    let mut entry = profile.review_import().unwrap().confirm();
+    assert!(entry.push(key));
+    // If the host accidentally spawned a fresh status subprocess first,
+    // the synthetic vault loss would give Capability instead of RouteContainsSecret.
+    fs::write(agent.join("fixture-scenario"), "vault-loss").unwrap();
+    assert!(matches!(entry.submit(), Err(Failure::RouteContainsSecret)));
+    assert!(
+        !fs::read_to_string(agent.join("agent.db"))
+            .unwrap()
+            .contains("imported")
+    );
+    assert_eq!(fs::read(agent.join("models.yml")).unwrap(), original);
 }

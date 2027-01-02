@@ -1,7 +1,7 @@
 //! Restricted future strict rpc-ui transport. The normal Agent's arbitrary
 //! command surface is deliberately not reused. Actual OMP phase9 lacks the
 //! positive ready marker required here; no packaged runtime is approved.
-use super::{Failure, Process, Profile, Result, TIMEOUT, child_path};
+use super::{Failure, Process, Profile, Result, TIMEOUT, VaultProtocol, child_path};
 use serde::Deserialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -74,14 +74,15 @@ fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
     }
     let cap: ReadyMarker =
         serde_json::from_value(frame["studioStrict"].clone()).map_err(|_| Failure::Capability)?;
-    if cap.capability_version != 1
+    let protocol = profile.manager.runtime.pin.protocol;
+    if cap.capability_version != protocol.capability_version()
         || cap.profile_id != profile.manifest.id
         || cap.mode != "approved_file_read_write"
         || cap.provider != profile.manifest.selection.provider
         || cap.model_id != profile.manifest.selection.model
         || cap.session_id != session
         || !tools_match(&cap.active_tools)
-        || cap.key_storage != "existing_os_vault_verified"
+        || cap.key_storage != protocol.key_storage()
     {
         return Err(Failure::Capability);
     }
@@ -92,7 +93,7 @@ fn ready(frame: &V, profile: &Profile, session: &str) -> Result<usize> {
         .map(|n| n.min(PHYSICAL_LIMIT))
         .ok_or(Failure::Capability)
 }
-fn state(frame: &V, profile: &Profile, session: &str) -> Result<()> {
+fn state(frame: &V, profile: &mut Profile, session: &str) -> Result<()> {
     let d = &frame["data"];
     let names: Option<Vec<String>> = d["dumpTools"].as_array().map(|a| {
         a.iter()
@@ -153,6 +154,10 @@ fn state(frame: &V, profile: &Profile, session: &str) -> Result<()> {
     match std::fs::symlink_metadata(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(Failure::Protocol),
+    }
+    if profile.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2 {
+        profile.layout.session_journal = Some(file);
+        profile.layout.verify_dirs()?;
     }
     Ok(())
 }
@@ -424,7 +429,7 @@ pub(super) fn launch(mut profile: Profile) -> Result<StrictSession> {
     let state_id = a.id()?;
     a.write(json!({"type":"get_state","id":state_id}))?;
     let r = a.await_response(deadline, &state_id)?;
-    state(&r, &a._profile, &a.session_id)?;
+    state(&r, &mut a._profile, &a.session_id)?;
     Ok(a)
 }
 impl StrictSession {
@@ -697,6 +702,9 @@ impl StrictSession {
                 {
                     return Err(Failure::Protocol);
                 }
+                if self._profile.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2 {
+                    self._profile.layout.verify_dirs()?;
+                }
                 if v["status"] == "aborted" {
                     self.busy = None;
                     self.prompt_accepted = false;
@@ -717,6 +725,9 @@ impl StrictSession {
             }
             Some("session_settled") => {
                 if self.pending_settle && self.calls.is_empty() && self.approvals.is_empty() {
+                    if self._profile.manager.runtime.pin.protocol == VaultProtocol::DedicatedV2 {
+                        self._profile.layout.verify_dirs()?;
+                    }
                     self.busy = None;
                     self.prompt_accepted = false;
                     self.pending_settle = false;

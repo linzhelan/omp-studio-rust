@@ -119,6 +119,24 @@ impl Backend {
             Self::WindowsFixture(fixture) => fixture.endpoint(),
         }
     }
+    fn verify_fixture_before_bootstrap(&self, _permit: &BootstrapReview) -> StrictResult<()> {
+        #[cfg(all(test, windows))]
+        if let Self::WindowsFixture(fixture) = self {
+            if _permit.creates_dedicated_vault() {
+                fixture.expect_dedicated_profile(_permit.profile_id())?;
+            }
+        }
+        Ok(())
+    }
+    fn verify_fixture_after_bootstrap(&self, _dedicated: bool) -> StrictResult<()> {
+        #[cfg(all(test, windows))]
+        if let Self::WindowsFixture(fixture) = self {
+            if _dedicated {
+                fixture.verify_dedicated_master()?;
+            }
+        }
+        Ok(())
+    }
     fn report_stage(&self, _stage: &Stage) {
         #[cfg(all(test, windows))]
         if let Self::WindowsFixture(fixture) = self {
@@ -276,12 +294,15 @@ fn preflight(backend: Backend, route: Route) -> Stage {
         })(),
     )
 }
-fn bootstrap(route: Route, permit: BootstrapReview) -> Stage {
+fn bootstrap(backend: Backend, route: Route, permit: BootstrapReview) -> Stage {
     let keep = route.clone();
     failed(
         keep,
         (|| {
+            backend.verify_fixture_before_bootstrap(&permit)?;
+            let dedicated = permit.creates_dedicated_vault();
             let profile = permit.confirm_bootstrap()?;
+            backend.verify_fixture_after_bootstrap(dedicated)?;
             let review = profile.review_import()?;
             let mut route = route;
             route.bind_import(&review)?;
@@ -458,10 +479,11 @@ impl Dialog {
         else {
             return;
         };
+        let backend = self.backend.clone();
         self.run(
             route.clone(),
             "正在创建独立加密配置并核验无秘密状态",
-            move || bootstrap(route, permit),
+            move || bootstrap(backend, route, permit),
             cx,
         );
     }
@@ -654,6 +676,23 @@ impl Dialog {
         self.stage = Stage::Cancelled(route);
         cx.notify();
     }
+    fn clear_exposed_route(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.stage, Stage::Failed(_, Failure::RouteContainsSecret)) {
+            return;
+        }
+        // Replace ordinary input entities, not merely their text, so a
+        // previous mistaken public field is not recoverable through undo.
+        // This does not erase disk or rotate the user's existing key.
+        self.provider = input(w, cx, "自定义服务商 ID", "");
+        self.model = input(w, cx, "模型 ID", "");
+        self.endpoint = input(w, cx, "https://example.com/v1", "");
+        self.context = input(w, cx, "上下文 Token", "");
+        self.output = input(w, cx, "最大输出 Token", "");
+        self.profile_id = input(w, cx, "64 位专用配置 ID", "");
+        self.existing = false;
+        self.stage = Stage::Form;
+        cx.notify();
+    }
     fn edit_route(&mut self, mode: RouteEdit, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.stage, Stage::Busy(..) | Stage::Entry(..)) {
             return;
@@ -759,8 +798,10 @@ impl Render for Dialog {
             return body.child(text("尚未启用；不会采集秘密或启动运行时。"));
         }
         let mut content = col().gap_3().min_w_0();
-        if let Some(route) = self.stage.route() {
-            content = content.child(route_card(route));
+        if !matches!(self.stage, Stage::Failed(_, Failure::RouteContainsSecret)) {
+            if let Some(route) = self.stage.route() {
+                content = content.child(route_card(route));
+            }
         }
         match &self.stage {
             Stage::Form => {
@@ -786,15 +827,19 @@ impl Render for Dialog {
                         .child(action(cx,"strict-preflight","确认并核验专用配置",true,|s,_,cx|s.confirm_route(cx)))
                         .child(action(cx,"strict-edit","返回修改",false,|s,w,cx|s.edit_route(RouteEdit::Back,w,cx))));
             }
-            Stage::Bootstrap(_, _) => {
+            Stage::Bootstrap(_, permit) => {
                 content=content.child(pill(if self.backend.real_fixture() {"已核验真实固定 Windows 实验 OMP（合成凭据测试）"} else if self.backend.synthetic() {"已核验固定合成进程（非真实凭据库）"} else {"已核验固定专用运行时"}))
-                    .child(hint("确认后仅创建一个新的专用加密配置；不迁移、清除或覆盖既有数据库。若创建结果无法确认，保留该配置 ID，勿盲目重试。"))
+                    .child(hint(if permit.creates_dedicated_vault() {
+                        "确认后仅创建此专用配置的独立加密数据库与唯一系统凭据库主密钥；由经审核的专用运行时内部生成，无需输入主密钥。不会读取、迁移或改动普通 OMP 凭据槽。若创建结果无法确认，保留该专用配置 ID，勿盲目重试。"
+                    } else {
+                        "确认后仅创建一个新的专用加密配置；此旧版协议需要现有系统凭据库，不迁移、清除或覆盖既有数据库。若创建结果无法确认，保留该配置 ID，勿盲目重试。"
+                    }))
                     .child(row().flex_wrap().gap_2()
                         .child(action(cx,"strict-create","确认创建独立加密配置",true,|s,_,cx|s.confirm_create(cx)))
                         .child(action(cx,"strict-cancel-plan","取消",false,|s,_,cx|s.cancel(cx))));
             }
-            Stage::Import(_, _) => {
-                content=content.child(pill(if self.backend.real_fixture() {"真实严格状态通过：hosted 合成 OS vault 与已封存库已核验"} else if self.backend.synthetic() {"合成严格状态标记通过 · 非真实 OS vault"} else {"严格状态已核验：现有 OS vault 与已封存凭据库"}))
+            Stage::Import(_, permit) => {
+                content=content.child(pill(if self.backend.real_fixture() {"真实严格状态通过：hosted 合成 OS vault 与已封存库已核验"} else if self.backend.synthetic() {"合成严格状态标记通过 · 非真实 OS vault"} else if permit.uses_dedicated_vault() {"严格状态已核验：本专用配置独立 OS vault 与已封存凭据库"} else {"严格状态已核验：现有 OS vault 与已封存凭据库"}))
                     .child(hint("此操作只针对上述专用配置，可能替换其中该服务商的一个已封存 API Key。已发生的写入不能通过关闭窗口撤销。"))
                     .child(hint("不会读取或显示既有密钥，不迁移普通凭据库，不回退到普通导入。"))
                     .child(row().flex_wrap().gap_2()
@@ -834,6 +879,12 @@ impl Render for Dialog {
                     .when(self.can_launch_session(),|d|d
                         .child(hint("独立严格对话使用上述精确专用配置，不读取或注入明文，不切换普通会话。进入后仍须逐次审批文件操作。"))
                         .child(action(cx,"strict-launch-session","打开独立严格对话（须确认启动）",true,|s,w,cx|s.launch_session(w,cx))));
+            }
+            Stage::Failed(_, Failure::RouteContainsSecret) => {
+                content = content
+                    .child(text(Failure::RouteContainsSecret.label()).text_color(rgb(RED)))
+                    .child(hint("密钥可能误填到了公开的服务商、模型或 URL 字段。为避免再次显示，暂不展示配置内容。请考虑撤销或轮换可能泄露的密钥，再用非秘密字段新建配置。已保存的旧配置不会自动删除或修改。"))
+                    .child(action(cx,"strict-clear-exposed-route","清空表单并创建新配置（不删除旧配置）",false,|s,w,cx|s.clear_exposed_route(w,cx)));
             }
             Stage::Failed(_, failure) => {
                 content=content.child(text(failure.label()).text_color(rgb(RED)))
