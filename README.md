@@ -170,3 +170,9 @@ python3 scripts/rpc-smoke.py /path/to/omp
 0.1.6 已通过完整 Windows/Linux 构建门禁及真实 MSI 安装、升级、卸载，并完成两份官方发行下载 SHA256 验证。真实账号和用户设备验收仍未完成；实验性严格凭据 Runtime 不随本版自动安装。
 
 [Windows 0.1.5 发布版实测性能与复现脚本](docs/WINDOWS-PERFORMANCE.md)：4 vCPU hosted 单次实测首个可见窗口约 217 ms（并非完整渲染耗时），空闲工作集约 52 MiB；无 AI 模型运行，不能等同于用户设备或复杂任务性能。
+
+### 0.1.6 Windows 发布版真实原生首页
+
+![Windows 原生工作台实际 0.1.6](docs/windows-016-home.png)
+
+[实际 Windows 性能复测](docs/WINDOWS-PERFORMANCE.md)：精确校验的正式下载版在独立 hosted VM 首个可见窗口 184 ms、约 52 MiB 空闲工作集（不含模型请求；不等于最终帧渲染或用户设备性能）。
