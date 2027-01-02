@@ -490,58 +490,162 @@ impl Studio {
                 "查找仅针对当前草稿。替换可用 Ctrl+Z 撤销，Ctrl+S 才会保存。",
             ))
     }
-    fn quote_editor_selection(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
-        ensure!(
-            matches!(self.doc_view, EditorView::Edit),
-            "请切换到编辑视图"
-        );
+    fn editor_quote_scope(&self) -> Result<editor_quote::Scope> {
         ensure!(self.save_enabled, "历史记录目前只读");
         let doc = self.doc.as_ref().context("请先打开文件")?;
+        ensure!(doc.root == self.project, "项目已改变，请重新选择");
         let relative = doc
             .path
             .strip_prefix(&self.project)
-            .context("只能引用项目内的文件")?
-            .to_str()
-            .context("路径不是 UTF-8")?
+            .context("只能引用该项目内的文件")?
             .to_owned();
-        if let Some(i) = self.session {
-            let session = self.store.sessions.get(i).context("当前会话不存在")?;
-            ensure!(
-                !session.deleted && !session.archived && session.project == self.project,
-                "请先选择该项目下可编辑的会话"
-            );
+        let i = self
+            .session
+            .context("先打开当前项目中的可编辑会话，再选择代码")?;
+        let session = self.store.sessions.get(i).context("当前会话不存在")?;
+        ensure!(
+            !session.deleted && !session.archived && session.project == self.project,
+            "先打开当前项目中的可编辑会话"
+        );
+        let field = self.fields.get("editor").context("编辑器已关闭")?;
+        let watch = self.doc_watch.as_ref().context("编辑器状态不完整")?;
+        ensure!(
+            watch.path == doc.path && watch.root == doc.root,
+            "文件监视状态已改变"
+        );
+        let revision = watch.revision;
+        Ok(editor_quote::Scope {
+            project: self.project.clone(),
+            relative,
+            revision,
+            field: field.entity_id().as_u64(),
+            session_index: i,
+            session_id: session.id.clone(),
+        })
+    }
+    pub(super) fn discard_stale_editor_quote(&mut self) {
+        if self.editor_quote.as_ref().is_some_and(|offer| {
+            self.page != Files
+                || !matches!(self.doc_view, EditorView::Edit)
+                || self
+                    .editor_quote_scope()
+                    .map_or(true, |scope| scope != offer.scope)
+        }) {
+            self.editor_quote = None;
         }
-        let dirty = self.active_dirty(cx);
-        let (range, selected) = self
+    }
+    fn captured_editor_selection(
+        &self,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<editor_quote::Selection> {
+        ensure!(
+            self.page == Files && matches!(self.doc_view, EditorView::Edit),
+            "请切换到文件编辑视图"
+        );
+        let (utf16, text) = self
             .selected_editor_text(w, cx)?
-            .context("请先在编辑器中选择代码")?;
-        let prefix = self.fields["editor"]
-            .update(cx, |state, cx| {
-                gpui::EntityInputHandler::text_for_range(state, 0..range.start, &mut None, w, cx)
-            })
-            .context("无法确定选区位置")?;
-        let start = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let end = start + selected.bytes().filter(|&b| b == b'\n').count()
-            - usize::from(selected.ends_with('\n'));
-        let quote = editor_find::quote(&relative, start, end, &selected, dirty)?;
-        let old = if self.session.is_some() {
-            self.val("prompt", cx)
-        } else {
-            String::new()
-        };
-        let next = if old.is_empty() {
-            quote
-        } else {
-            format!("{old}\n\n{quote}")
-        };
-        ensure!(next.len() < 900_000, "对话草稿过长，请先拆分");
+            .context("请先在编辑器中选择代码；不会引用整个文件")?;
+        ensure!(
+            text.len() <= editor_find::MAX_QUOTE_BYTES,
+            "选区超过 32 KB，请缩小选区"
+        );
+        let field = self.fields.get("editor").context("编辑器已关闭")?;
+        let (first_line, last_line) =
+            editor_find::selected_lines(field.read(cx).text(), &utf16, &text)?;
+        Ok(editor_quote::Selection {
+            utf16,
+            first_line,
+            last_line,
+            text,
+            dirty: self.active_dirty(cx),
+        })
+    }
+    fn quote_editor_selection(
+        &mut self,
+        expected_field: Option<u64>,
+        expected_revision: Option<uuid::Uuid>,
+        w: &mut Window,
+        cx: &mut C,
+    ) -> Result<()> {
+        ensure!(self.editor_quote.is_none(), "请先确认或取消当前预览");
+        ensure!(
+            !composer_is_composing(&self.fields["prompt"], w, cx),
+            "请先完成对话输入法组合"
+        );
+        let scope = self.editor_quote_scope()?;
+        ensure!(
+            expected_field == Some(scope.field) && expected_revision == Some(scope.revision),
+            "编辑器标签已改变，请重新选择代码"
+        );
+        let selected = self.captured_editor_selection(w, cx)?;
+        self.editor_quote = Some(editor_quote::Offer::new(scope, selected)?);
+        // The editor InputState remains untouched. Hiding the file page gives
+        // the complete preview enough room and avoids accidental edits.
+        w.focus(&self.workbench_focus);
+        Ok(())
+    }
+    fn cancel_editor_quote(&mut self, id: uuid::Uuid, w: &mut Window, cx: &mut C) -> Result<()> {
+        ensure!(
+            self.editor_quote
+                .as_ref()
+                .is_some_and(|offer| offer.id == id),
+            "预览已关闭或改变"
+        );
+        self.editor_quote = None;
+        self.focus_field("editor", w, cx);
+        Ok(())
+    }
+    fn confirm_editor_quote(&mut self, id: uuid::Uuid, w: &mut Window, cx: &mut C) -> Result<()> {
+        let scope = self.editor_quote_scope()?;
+        ensure!(
+            !composer_is_composing(&self.fields["prompt"], w, cx),
+            "请先完成对话输入法组合"
+        );
+        let selected = self.captured_editor_selection(w, cx)?;
+        let offer = self.editor_quote.as_ref().context("预览已关闭")?;
+        ensure!(offer.id == id, "预览已改变，请重新选择");
+        // Verify scope, raw selected bytes, UTF-16 range, line metadata and
+        // original dirty label against the still-open editor, not the disk.
+        let next = offer.append(&scope, &selected, &self.val("prompt", cx))?;
+        self.editor_quote = None;
         self.go(Chat, w, cx)?;
-        ensure!(self.page == Chat && self.session.is_some(), "请先选择会话");
+        ensure!(
+            self.page == Chat && self.editor_quote_scope()? == scope,
+            "会话已改变，未修改草稿"
+        );
+        self.show_picker = false;
+        self.reset_chat_panel(w, cx);
         self.set("prompt", next, w, cx);
         self.keep_draft(cx);
         self.focus_field("prompt", w, cx);
-        self.info("已将选区追加到对话草稿；尚未发送");
+        self.info("已将选中代码追加到当前对话草稿，原文件与未保存编辑均未更改；尚未发送");
         Ok(())
+    }
+    fn editor_quote_view(&self, offer: &editor_quote::Offer, cx: &C) -> Div {
+        let id = offer.id;
+        let target = self
+            .store
+            .sessions
+            .get(offer.scope.session_index)
+            .filter(|s| s.id == offer.scope.session_id)
+            .map(|s| s.title.as_str())
+            .unwrap_or("会话已改变");
+        col().flex_1().min_h_0().gap_3()
+            .child(title("引用选中的代码 · 先预览"))
+            .child(hint(format!("目标会话：{target} · 仅选区 {} 字节", offer.selected_bytes)))
+            .child(card().p_3().border_color(rgb(0xd5982c))
+                .child(text("代码可能包含密钥、Token、密码、私有路径或其它敏感内容。请完整检查预览；有敏感内容请取消并缩小选区。"))
+                .child(hint("仅引用已打开编辑器中的选区；不会重新读取磁盘、保存文件或上传。确认后仅追加当前会话的普通本地草稿，之后主动发送才会交给 OMP / 模型。")))
+            .when(offer.transformed, |d| d.child(hint("为避免 OMP 自动展开引用或不可见控制符混淆，ASCII @ 及非排版控制字符已转换为可见字面转义；代码的正常换行和制表符保留。").text_color(rgb(BLUE))))
+            .child(div().id("editor-quote-preview")
+                .flex_1().min_h_0().min_w_0().overflow_scroll()
+                .bg(rgb(GRAY)).rounded(px(8.)).p_3()
+                .child(mono(offer.preview()).whitespace_nowrap()))
+            .child(row().flex_wrap()
+                .child(btn(cx,"取消，不修改草稿",I::Close,move |s,w,cx|s.cancel_editor_quote(id,w,cx)))
+                .child(spacer())
+                .child(primary_btn(cx,"确认追加到草稿（不发送）",I::Check,move |s,w,cx|s.confirm_editor_quote(id,w,cx))))
     }
 
     pub fn dirty_documents(&self, cx: &App) -> Vec<PathBuf> {
@@ -568,6 +672,7 @@ impl Studio {
             .is_some_and(|doc| self.document_dirty(&doc.path, cx))
     }
     pub fn clear_editor_tabs(&mut self) {
+        self.editor_quote = None;
         self.doc = None;
         self.doc_watch = None;
         self.doc_view = EditorView::Edit;
@@ -1110,6 +1215,12 @@ impl Studio {
     }
 
     pub fn file_page(&self, cx: &C) -> Div {
+        if let Some(offer) = self.editor_quote.as_ref().filter(|offer| {
+            self.editor_quote_scope()
+                .is_ok_and(|scope| scope == offer.scope)
+        }) {
+            return self.editor_quote_view(offer, cx);
+        }
         let mut tree = scroll_list("tree").gap_1();
         let query = self.val("filter", cx);
         let searching = self.content_search || !query.trim().is_empty();
@@ -1405,9 +1516,14 @@ impl Studio {
                 row()
                     .flex_wrap()
                     .when(matches!(self.doc_view, EditorView::Edit), |d| {
-                        d.child(btn(cx, "选区引用到对话", I::Plus, |s, w, cx| {
-                            s.quote_editor_selection(w, cx)
-                        }))
+                        let field = self.fields.get("editor").map(|f| f.entity_id().as_u64());
+                        let revision = self.doc_watch.as_ref().map(|w| w.revision);
+                        d.child(btn(
+                            cx,
+                            "选区引用到对话 · 先预览",
+                            I::Plus,
+                            move |s, w, cx| s.quote_editor_selection(field, revision, w, cx),
+                        ))
                     })
                     .child(btn(cx, "附到对话", I::Plus, |s, w, cx| {
                         ensure!(!s.active_dirty(cx), "先保存当前文件再附到对话");
