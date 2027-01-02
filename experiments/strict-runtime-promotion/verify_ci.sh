@@ -13,10 +13,12 @@ adapter_proof=UNAPPROVED
 adapter_proof_digest=UNAPPROVED
 adapter_proof_bytes=UNAPPROVED
 # Separate exact fingerprint-compatible vendor fixture; reviewed pins later.
-vendor_run=UNAPPROVED
-vendor_head=UNAPPROVED
-vendor_linux_job=UNAPPROVED
-vendor_windows_job=UNAPPROVED
+vendor_run=53236756429
+vendor_head=92f554d5bc1191faf2ad817834f88a722517427b
+vendor_tree=be29ec8cb5fb2cef4d1e3db93e819c192ebef17f
+vendor_workflow_blob=e9683f81c58283a072839c72a25bfa9ed642fb9c
+vendor_linux_job=164862443140
+vendor_windows_job=164862442942
 if [[ ! "$vendor_run" =~ ^[0-9]+$ || ! "$vendor_head" =~ ^[a-f0-9]{40}$ || ! "$vendor_linux_job" =~ ^[0-9]+$ || ! "$vendor_windows_job" =~ ^[0-9]+$ ]]; then
   echo "Promotion disabled: independently reviewed exact vendor fixture proof not pinned." >&2; exit 1
 fi
@@ -32,10 +34,28 @@ jobs="$(gh api "repos/$repo/actions/runs/$run/jobs?per_page=100")"
 jq -e '
  .total_count==5 and ([.jobs[] | {id,name,conclusion,status}] | sort_by(.id))==
  ([{id:164860745209,name:"cross-build"},{id:164860745571,name:"linux-build"},{id:164861199505,name:"windows-native"},{id:164861186954,name:"linux-positive"},{id:164861678276,name:"windows-positive"}] | map(.+{status:"completed",conclusion:"success"}) |sort_by(.id))' <<<"$jobs" >/dev/null
+vendorSource="$(gh api "repos/$repo/git/commits/$vendor_head")"
+jq -e --arg head "$vendor_head" --arg tree "$vendor_tree" '.sha==$head and .tree.sha==$tree' <<<"$vendorSource" >/dev/null
+vendorFile="$(gh api "repos/$repo/contents/.github/workflows/experimental-phase14-vendor-compat-proof.yml?ref=$vendor_head")"
+jq -e --arg blob "$vendor_workflow_blob" '.sha==$blob and .type=="file"' <<<"$vendorFile" >/dev/null
 vendor="$(gh api "repos/$repo/actions/runs/$vendor_run")"
-jq -e --arg head "$vendor_head" '.head_sha==$head and .conclusion=="success" and .status=="completed"' <<<"$vendor" >/dev/null
+jq -e --arg head "$vendor_head" '.head_sha==$head and .head_branch=="phase14-vendor-compat-proof" and .conclusion=="success" and .status=="completed"' <<<"$vendor" >/dev/null
 vendorJobs="$(gh api "repos/$repo/actions/runs/$vendor_run/jobs?per_page=100")"
-jq -e --argjson linux "$vendor_linux_job" --argjson win "$vendor_windows_job" '[.jobs[]|select((.id==$linux or .id==$win) and .status=="completed" and .conclusion=="success")]|length==2' <<<"$vendorJobs" >/dev/null
+jq -e --argjson linux "$vendor_linux_job" --argjson win "$vendor_windows_job" '.total_count==2 and ([.jobs[]|select(((.id==$linux and .name=="linux-vendor") or (.id==$win and .name=="windows-vendor")) and .status=="completed" and .conclusion=="success")]|length==2)' <<<"$vendorJobs" >/dev/null
+# Actual job logs (no proof artifact emitted) are checked without printing.
+# Exact immutable workflow blob pins retained native artifact IDs and hashes.
+vendorLog="$(mktemp)"
+trap 'rm -f -- "$vendorLog"' EXIT
+for job in "$vendor_linux_job" "$vendor_windows_job"; do
+ gh api "repos/$repo/actions/jobs/$job/logs" > "$vendorLog"
+ if [[ "$job" == "$vendor_linux_job" ]];then vdig=e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c;else vdig=303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d;fi
+ grep -Fq "SHA256 digest of downloaded artifact is $vdig" "$vendorLog"
+ test "$(grep -Fc 'PASS vendor-compatible ' "$vendorLog")" = 3
+ grep -Fq 'PASS: all 3 OpenAI-compatible vendor-route scenarios on exact bundled native executable; synthetic endpoints only, no real providers or keys.' "$vendorLog"
+ for provider in deepseek openrouter gemini-compat;do grep -F "PASS vendor-compatible $provider " "$vendorLog" | grep -Fq 'zero directory/proxy attempts; requests=["text","read","read-result","write","write-result","deny","deny-result","restart"]';done
+done
+rm -f -- "$vendorLog"
+trap - EXIT
 adapter="$(gh api "repos/$repo/actions/runs/$adapter_run")"
 jq -e --arg head "$adapter_head" '.head_sha==$head and .head_branch=="phase14-strict-adapter-e2e" and .conclusion=="success" and .status=="completed" and (.event=="push" or .event=="workflow_dispatch")' <<<"$adapter" >/dev/null
 aj="$(gh api "repos/$repo/actions/jobs/$adapter_job")"
@@ -77,5 +97,5 @@ CHECK
 printf 'Verified immutable build run %s and reviewed adapter run %s job %s.\n' "$run" "$adapter_run" "$adapter_job"
 
 if [[ -n "${PROMOTION_EVIDENCE_OUT:-}" ]]; then
-  jq -n --arg tree "$tree" --argjson adapterProof "$adapter_proof" --argjson adapterProofBytes "$adapter_proof_bytes" --arg adapterProofDigest "$adapter_proof_digest" --arg head "$head" --arg adapterHead "$adapter_head" --arg adapterName "$adapter_job_name" --argjson run "$run" --argjson vendorRun "$vendor_run" --arg vendorHead "$vendor_head" --argjson vendorLinux "$vendor_linux_job" --argjson vendorWindows "$vendor_windows_job" --argjson adapterRun "$adapter_run" --argjson adapterJob "$adapter_job" --argjson jobs "$(jq '[.jobs[]|{id,name,status,conclusion}]' <<<"$jobs")"    '{verifiedBuild:{runId:$run,headSha:$head,sourceTreeSha:$tree,jobs:$jobs,artifacts:[{id:18440353844,archiveSha256:"303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d"},{id:18439299031,archiveSha256:"e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c"}]},reviewedAdapter:{runId:$adapterRun,jobId:$adapterJob,name:$adapterName,headSha:$adapterHead,proofArtifactId:$adapterProof,proofArchiveBytes:$adapterProofBytes,proofArchiveSha256:$adapterProofDigest,testedExecutableSha256:"8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f"},reviewedVendorFixture:{runId:$vendorRun,headSha:$vendorHead,linuxJobId:$vendorLinux,windowsJobId:$vendorWindows},signed:false,attested:false}' > "$PROMOTION_EVIDENCE_OUT"
+  jq -n --arg tree "$tree" --argjson adapterProof "$adapter_proof" --argjson adapterProofBytes "$adapter_proof_bytes" --arg adapterProofDigest "$adapter_proof_digest" --arg head "$head" --arg adapterHead "$adapter_head" --arg adapterName "$adapter_job_name" --argjson run "$run" --argjson vendorRun "$vendor_run" --arg vendorHead "$vendor_head" --arg vendorTree "$vendor_tree" --arg vendorWorkflowBlob "$vendor_workflow_blob" --argjson vendorLinux "$vendor_linux_job" --argjson vendorWindows "$vendor_windows_job" --argjson adapterRun "$adapter_run" --argjson adapterJob "$adapter_job" --argjson jobs "$(jq '[.jobs[]|{id,name,status,conclusion}]' <<<"$jobs")"    '{verifiedBuild:{runId:$run,headSha:$head,sourceTreeSha:$tree,jobs:$jobs,artifacts:[{id:18440353844,archiveSha256:"303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d"},{id:18439299031,archiveSha256:"e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c"}]},reviewedAdapter:{runId:$adapterRun,jobId:$adapterJob,name:$adapterName,headSha:$adapterHead,proofArtifactId:$adapterProof,proofArchiveBytes:$adapterProofBytes,proofArchiveSha256:$adapterProofDigest,testedExecutableSha256:"8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f"},reviewedVendorFixture:{runId:$vendorRun,headSha:$vendorHead,sourceTreeSha:$vendorTree,workflowBlobSha:$vendorWorkflowBlob,linuxJobId:$vendorLinux,windowsJobId:$vendorWindows,evidenceCommit:"3aa6f1f78ec627e5059c4fe96a3d3cee00657286"},signed:false,attested:false}' > "$PROMOTION_EVIDENCE_OUT"
 fi
