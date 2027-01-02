@@ -1,7 +1,15 @@
 //! Opt-in native full Studio test. Requires an explicitly created empty
 //! fixture root and matching OMP_STUDIO_HOME/PI_CODING_AGENT_DIR. Never uses
 //! the normal application profile, a model, or a real Runtime.
-use super::*;
+// Avoid importing gpui's procedural #[test] macro: this is a standard
+// Rust test which starts a full native application, not TestAppContext.
+use super::{Store, Studio, StudioAssets, composer_is_composing, composer_keys, home, popout};
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    AnyWindowHandle, Application, Bounds, Keystroke, Timer, TitlebarOptions, WindowBounds,
+    WindowOptions, prelude::*, px, size,
+};
+use gpui_component::{Root, Theme, ThemeMode};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -10,6 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use std::{path::PathBuf, time::Duration};
 
 #[test]
 #[ignore = "run only in a fresh isolated GUI test profile"]
