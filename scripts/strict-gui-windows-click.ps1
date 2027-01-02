@@ -47,6 +47,8 @@ public static class StrictGuiNative {
  [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode)] public static extern IntPtr SendText(IntPtr h,uint msg,UIntPtr w,string value,uint flags,uint timeout,out UIntPtr result);
  [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",CharSet=CharSet.Unicode)] public static extern IntPtr ReadText(IntPtr h,uint msg,UIntPtr w,StringBuilder value,uint flags,uint timeout,out UIntPtr result);
  [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW")] public static extern IntPtr SendControl(IntPtr h,uint msg,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern short VkKeyScanW(char ch);
+ [DllImport("user32.dll")] public static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
 '@
@@ -171,6 +173,33 @@ function Get-Children([IntPtr]$h){
     [StrictGuiNative]::EnumChildWindows($h,$callback,[IntPtr]::Zero)|Out-Null
     return $script:strictChildren.ToArray()
 }
+# Native keyboard events, not clipboard or SendKeys. The actual masked GPUI
+# field receives one key-down/character at a time from this test-only desktop.
+function Press-Key([byte]$Vk) {
+    [StrictGuiNative]::keybd_event($Vk,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 25
+    [StrictGuiNative]::keybd_event($Vk,0,2,[UIntPtr]::Zero)
+}
+function Press-Ctrl([byte]$Vk) {
+    [StrictGuiNative]::keybd_event(0x11,0,0,[UIntPtr]::Zero)
+    try { Press-Key $Vk } finally {
+        [StrictGuiNative]::keybd_event(0x11,0,2,[UIntPtr]::Zero)
+    }
+}
+function Send-TestAscii([string]$Text) {
+    foreach ($ch in $Text.ToCharArray()) {
+        $mapped=[StrictGuiNative]::VkKeyScanW($ch)
+        if ($mapped -eq -1 -or (($mapped -shr 8) -band 0xFE) -ne 0) {
+            throw 'Unexpected synthetic ASCII keyboard mapping'
+        }
+        $shift=((($mapped -shr 8) -band 1) -eq 1)
+        if ($shift){[StrictGuiNative]::keybd_event(0x10,0,0,[UIntPtr]::Zero)}
+        try { Press-Key ([byte]($mapped -band 0xFF)) } finally {
+            if ($shift){[StrictGuiNative]::keybd_event(0x10,0,2,[UIntPtr]::Zero)}
+        }
+        Start-Sleep -Milliseconds 25
+    }
+}
 function Choose-Exact-File([IntPtr]$h) {
     $until=(Get-Date).AddSeconds(35)
     while ((Get-Date) -lt $until) {
@@ -262,13 +291,13 @@ try {
     # This is a disposable runner clipboard and a deliberately nonsecret
     # sentinel. The fake test key is typed only via native keyboard events.
     [System.Windows.Forms.Clipboard]::SetText('strict-gui-clipboard-sentinel')
-    [System.Windows.Forms.SendKeys]::SendWait('^v')
+    Press-Ctrl 0x56
     Wait-Stage 'config_key_entry' 10 0
     $synthetic='synthetic-bundled-adapter-key-not-real'
-    [System.Windows.Forms.SendKeys]::SendWait($synthetic)
+    Send-TestAscii $synthetic
     Wait-Stage 'config_key_entry' 30 $synthetic.Length
-    [System.Windows.Forms.SendKeys]::SendWait('^c')
-    [System.Windows.Forms.SendKeys]::SendWait('^z')
+    Press-Ctrl 0x43
+    Press-Ctrl 0x5A
     if ([System.Windows.Forms.Clipboard]::GetText() -ne 'strict-gui-clipboard-sentinel') {throw 'Masked editor changed test clipboard'}
     Wait-Stage 'config_key_entry' 10 $synthetic.Length
     Capture '10-actual-masked-key.png'
