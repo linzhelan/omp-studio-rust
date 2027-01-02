@@ -1,0 +1,32 @@
+name: Experimental optimized strict GUI source gates
+on:
+  push:
+    branches: [phase14-strict-gui-direct-test-prep]
+    paths: ["src/rpc/strict_runtime.rs", "src/rpc/strict_runtime_tests.rs", "src/rpc/strict_wire.rs", "src/strict_session_ui.rs", "src/settings_strict_gui.rs", "src/settings_strict_install_ui.rs", "src/strict_route_presets.rs", "src/strict_download.rs", "src/rpc/strict_lease.rs", ".github/workflows/strict-gui-optimized-source-check.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: strict-gui-optimized-prep-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/phase14-strict-gui-direct-test-prep'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - run: cargo +stable fmt --check
+      - run: cargo +stable check --all-targets --locked
+      - run: cargo +stable test --locked strict

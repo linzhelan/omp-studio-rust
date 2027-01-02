@@ -560,6 +560,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
+    let install_started = Instant::now();
     let pin = if dedicated_v2 {
         let source_commit =
             std::env::var("OMP_STRICT_FIXTURE_COMMIT").expect("exact v2 fixture source identity");
@@ -619,6 +620,10 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         println!("actual reviewed Windows release verified installed without stock replacement");
         pin
     };
+    println!(
+        "hosted fixture verified install phase ms={}",
+        install_started.elapsed().as_millis()
+    );
     // Only localhost test fixture signals; no master or model key travels
     // through these control requests. They report ownership/absence booleans.
     fn signal(port: u16, path: &str, payload: &str) {
@@ -637,6 +642,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
     }
+    let bootstrap_started = Instant::now();
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(
@@ -662,7 +668,11 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         signal(port, "/fixture/verify-master", "");
         println!("actual v2 dedicated master created natively without stock provisioning");
     }
-    println!("actual strict adapter bootstrap/status verified");
+    println!(
+        "actual strict adapter bootstrap/status verified; phase ms={}",
+        bootstrap_started.elapsed().as_millis()
+    );
+    let import_started = Instant::now();
     let mut entry = profile
         .review_import()
         .expect("exact preflight before review")
@@ -671,14 +681,21 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
     let mut profile = entry
         .submit()
         .expect("actual strict stdin encrypted import");
-    println!("actual strict adapter import verified");
+    println!(
+        "actual strict adapter import verified; phase ms={}",
+        import_started.elapsed().as_millis()
+    );
+    let start_started = Instant::now();
     profile
         .install_bundled_fixture_proxy(port, proxy_port)
         .expect("hosted-only closed-loopback proxy");
     let mut session = profile
         .start_new_session()
         .expect("actual strict ready attestation and native state through adapter");
-    println!("actual strict adapter ready/profile/session/tools verified");
+    println!(
+        "actual strict adapter ready/profile/session/tools verified; phase ms={}",
+        start_started.elapsed().as_millis()
+    );
 
     fn approval(
         session: &mut StrictSession,
@@ -1334,4 +1351,153 @@ fn typed_empty_output_notice_requires_real_terminal_settlement() {
     }
     assert_eq!(notices, 1);
     session.close().unwrap();
+}
+
+#[cfg(windows)]
+fn lease_test_pin(path: &Path) -> ReleasePin {
+    let mut f = scoped_file(path).unwrap();
+    let size = f.metadata().unwrap().len();
+    ReleasePin {
+        release: "synthetic-windows-lease-only",
+        source_commit: "1111111111111111111111111111111111111111",
+        file_name: "lease-test.exe",
+        asset_name: "test.exe",
+        release_url: "",
+        size,
+        sha256: hash_file(&mut f, size).unwrap(),
+        published_provenance_reviewed: false,
+        vault_lifecycle_reviewed: false,
+        protocol: VaultProtocol::DedicatedV2,
+    }
+}
+#[cfg(windows)]
+fn lease_test_paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let studio = root.join("synthetic-studio");
+    private_new(&studio).unwrap();
+    let base = studio.join(ROOT_NAME_V2);
+    private_new_for(&base, VaultProtocol::DedicatedV2).unwrap();
+    let dir = base.join("runtime");
+    private_new_for(&dir, VaultProtocol::DedicatedV2).unwrap();
+    (temp, base, dir.join("lease-test.exe"))
+}
+#[cfg(windows)]
+#[test]
+fn windows_immutable_lease_blocks_writes_renames_and_allows_verified_child() {
+    let (_tmp, base, path) = lease_test_paths();
+    fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+    let alias = base.join("runtime").join("test-hardlink.exe");
+    fs::hard_link(&path, &alias).unwrap();
+    let pin = lease_test_pin(&path);
+    let mut runtime = Runtime::verify(&base, pin).unwrap();
+    runtime.recheck().unwrap();
+    assert!(OpenOptions::new().write(true).open(&path).is_err());
+    assert!(OpenOptions::new().write(true).open(&alias).is_err());
+    assert!(fs::remove_file(&path).is_err());
+    assert!(fs::rename(&path, path.with_extension("moved")).is_err());
+    let dir = path.parent().unwrap();
+    assert!(fs::rename(dir, base.join("runtime-moved")).is_err());
+    assert!(fs::rename(&base, base.with_extension("moved")).is_err());
+    runtime.recheck().unwrap();
+    // Actual copied Studio test PE: --list lists libtest names, executes no
+    // tests, no model/vault/stock profile and no interactive shell.
+    let mut child = Command::new(child_path(&path).unwrap());
+    child
+        .arg("--list")
+        .env_clear()
+        .current_dir(&base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    os_paths(&mut child).unwrap();
+    assert!(child.status().unwrap().success());
+    runtime.recheck().unwrap();
+    drop(runtime);
+    fs::remove_file(&alias).unwrap();
+    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all(b"modified").unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    assert!(Runtime::verify(&base, pin).is_err());
+    println!(
+        "Windows actual verified test PE spawned while no-write/delete lease held; hardlink/write/rename/remove refused and changed bytes rejected after lease release"
+    );
+}
+#[cfg(windows)]
+#[test]
+fn windows_immutable_lease_rejects_existing_writable_mapping() {
+    use std::{os::windows::io::AsRawHandle, ptr::null};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        },
+    };
+    let (_temp, base, path) = lease_test_paths();
+    fs::write(&path, b"synthetic mapping data").unwrap();
+    let pin = lease_test_pin(&path);
+    let write = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(
+        Runtime::verify(&base, pin).is_err(),
+        "active writer must block lease"
+    );
+    let mapping =
+        unsafe { CreateFileMappingW(write.as_raw_handle(), null(), PAGE_READWRITE, 0, 0, null()) };
+    assert!(!mapping.is_null());
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) };
+    if view.Value.is_null() {
+        unsafe {
+            CloseHandle(mapping);
+        };
+        panic!("synthetic writable mapping failed");
+    }
+    drop(write);
+    let refused = Runtime::verify(&base, pin).is_err();
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+    }
+    assert!(
+        refused,
+        "write-access mapping survived original handle; lease must refuse"
+    );
+    assert!(Runtime::verify(&base, pin).is_ok());
+    println!("Windows actual existing writable handle and mapping both refused lease");
+}
+#[cfg(windows)]
+#[test]
+fn windows_immutable_lease_measured_vs_repeated_hash() {
+    let (_temp, base, path) = lease_test_paths();
+    let mut f = File::create(&path).unwrap();
+    let block = vec![0x53u8; 1024 * 1024];
+    for _ in 0..96 {
+        f.write_all(&block).unwrap();
+    }
+    f.sync_all().unwrap();
+    drop(f);
+    let pin = lease_test_pin(&path);
+    let mut runtime = Runtime::verify(&base, pin).unwrap();
+    let start = Instant::now();
+    for _ in 0..3 {
+        let mut current = scoped_file(&path).unwrap();
+        assert_eq!(hash_file(&mut current, pin.size).unwrap(), pin.sha256);
+        assert_eq!(hash_file(&mut runtime.lock, pin.size).unwrap(), pin.sha256);
+    }
+    let repeated = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..3 {
+        runtime.recheck().unwrap();
+    }
+    let lease = start.elapsed();
+    println!(
+        "Windows same 96MiB fixture 3 old double hashes: {} ms; 3 ACL+file/directory identity lease checks: {} ms",
+        repeated.as_millis(),
+        lease.as_millis()
+    );
+    assert!(lease < repeated, "no measured speedup");
 }
