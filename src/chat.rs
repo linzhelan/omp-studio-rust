@@ -2105,6 +2105,12 @@ impl Studio {
                             })),
                     )
                     .child(
+                        row().flex_wrap()
+                            .child(hint("保存本地 Markdown 记录"))
+                            .child(spacer())
+                            .child(session_export::entry_button(cx, i, session.id.clone(), false))
+                    )
+                    .child(
                         row()
                             .child(hint("延时发送"))
                             .child(div().w(px(100.)).child(self.input("minutes")))
@@ -3179,6 +3185,7 @@ impl Studio {
                                 .when_some(excerpt, |d, value| d.child(hint(value).truncate())),
                         ),
                     )
+                    .child(session_export::entry_button(cx, i, t.id.clone(), true))
                     .child(
                         click(cx, format!("favorite-history-{i}"), move |s, _, _| {
                             s.toggle_favorite(i)

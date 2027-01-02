@@ -1,0 +1,86 @@
+name: Real local Markdown export native probe
+on:
+  push:
+    branches: [phase18-session-markdown-export]
+    paths: ["src/session_export.rs", "src/session_export/**", "src/main.rs", "src/chat.rs", ".github/workflows/session-export-probe.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: session-export-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Linux build and native display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libclang-dev pkg-config cmake libssl-dev libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev xvfb xauth xdotool mesa-vulkan-drivers
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-studio-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-studio-v1-
+      - name: Format authored source
+        run: cargo +stable fmt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: formatted-export-source
+          path: |
+            src/main.rs
+            src/chat.rs
+            src/session_export.rs
+            src/session_export/engine.rs
+            src/session_export/native_probe.rs
+      - name: Check all targets
+        run: cargo +stable check --all-targets --locked
+      - name: Export engine unit tests
+        run: cargo +stable test --locked session_export::engine::tests
+      - name: Actual Windows export from history and chat
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("omp-export-gui-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:OMP_STUDIO_EXPORT_TEST_ROOT = $root
+          $env:OMP_STUDIO_HOME = Join-Path $root studio
+          $env:PI_CODING_AGENT_DIR = Join-Path $root agent
+          $env:OMP_CODING_AGENT_DIR = $env:PI_CODING_AGENT_DIR
+          cargo +stable test --locked native_studio_session_export_probe -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual isolated native export probe failed' }
+      - name: Actual Linux export from history and chat
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/omp-export-gui-XXXXXXXX")"
+          export OMP_STUDIO_EXPORT_TEST_ROOT="$root"
+          export OMP_STUDIO_HOME="$root/studio"
+          export PI_CODING_AGENT_DIR="$root/agent"
+          export OMP_CODING_AGENT_DIR="$root/agent"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export GALLIUM_DRIVER=llvmpipe
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          else
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          fi
+          test -f "$VK_ICD_FILENAMES"
+          export VK_DRIVER_FILES="$VK_ICD_FILENAMES"
+          xvfb-run -a -s '-screen 0 1440x1000x24' cargo +stable test --locked native_studio_session_export_probe -- --ignored --nocapture
