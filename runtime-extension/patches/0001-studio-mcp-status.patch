@@ -1,0 +1,1538 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index da55458..1bf4874 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -71,6 +71,9 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
+ import { agentMesh } from "../../irc/mesh";
+ import { disposeLocalMcpHost } from "../../mcp/host/local";
+ import type { MCPManager } from "../../mcp/manager";
++import { cfgMcpShared } from "../../mcp/settings";
++import { StudioMcpDisconnect } from "./studio-mcp-disconnect";
++import { studioMcpStatus } from "./studio-mcp-status";
+ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
+ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+@@ -1879,6 +1882,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 		() => settleWatcher,
+ 	);
+ 	const settleWatcher = new RpcSessionSettleWatcher(session, output, scheduledTurn);
++	const studioDisconnect = new StudioMcpDisconnect(options.mcpManager);
++	let studioDisconnectActive = false;
++	const studioDisconnectPermitted = () =>
++		options.mcpManager !== undefined &&
++		!cfgMcpShared.get(session.settings) &&
++		settleWatcher.isSettled() &&
++		!session.isStreaming &&
++		!session.isCompacting &&
++		session.queuedMessageCount === 0 &&
++		session.wakeSources === undefined;
++
+ 	const promptResults = new RpcPromptResults(session, output, scheduledTurn, {
+ 		costCapRefusal: () => session.costCapRefusal,
+ 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
+@@ -2921,12 +2935,64 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 			// State
+ 			// =================================================================
+ 
++			case "studio_mcp_disconnect_review": {
++				const review = studioDisconnect.review(
++					command.name,
++					command.sessionId,
++					session.sessionManager.getSessionId(),
++					studioDisconnectPermitted(),
++				);
++				return review
++					? success(id, "studio_mcp_disconnect_review", review)
++					: error(
++							id,
++							"studio_mcp_disconnect_review",
++							"Isolated connected MCP service and idle current session required",
++						);
++			}
++			case "studio_mcp_disconnect": {
++				const manager = options.mcpManager;
++				if (!manager || !studioDisconnectPermitted()) {
++					studioDisconnect.cancel();
++					return error(id, "studio_mcp_disconnect", "MCP disconnect review is stale or session is busy");
++				}
++				studioDisconnectActive = true;
++				let disconnected = false;
++				try {
++					await session.withQueueDrainPaused(async () => {
++						disconnected = await studioDisconnect.execute(
++							command.name,
++							command.reviewId,
++							command.sessionId,
++							session.sessionManager.getSessionId(),
++							studioDisconnectPermitted(),
++						);
++						if (disconnected) {
++							await session.refreshMCPTools(manager.getTools());
++							await emitAvailableCommandsUpdate();
++						}
++					});
++					return disconnected
++						? success(id, "studio_mcp_disconnect", { disconnected: true })
++						: error(id, "studio_mcp_disconnect", "MCP disconnect review is stale or session is busy");
++				} catch {
++					return error(
++						id,
++						"studio_mcp_disconnect",
++						"MCP disconnect outcome unknown; refresh status before taking any action",
++					);
++				} finally {
++					studioDisconnectActive = false;
++					studioDisconnect.cancel();
++				}
++			}
+ 			case "get_state": {
+ 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
+ 				await goalController.settled();
+ 				const queuedMessages = session.getQueuedMessages();
+ 				const advisorOverview = session.getAdvisorStatusOverview();
+ 				const state: RpcSessionState = {
++					studioMcp: studioMcpStatus(options.mcpManager, studioDisconnectPermitted()),
+ 					model: session.model,
+ 					thinkingLevel: session.thinkingLevel,
+ 					configuredThinkingLevel: session.configuredThinkingLevel(),
+@@ -3701,6 +3767,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 	};
+ 
+ 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
++		if (studioDisconnectActive) {
++			return error(command.id, command.type, "Studio MCP disconnect in progress; no new command admitted");
++		}
++		if (
++			![
++				"get_state",
++				"get_available_commands",
++				"get_session_stats",
++				"studio_mcp_disconnect_review",
++				"studio_mcp_disconnect",
++			].includes(command.type)
++		) {
++			studioDisconnect.cancel();
++		}
++
+ 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
+ 		return withSessionChange(() => handleCommandImpl(command));
+ 	};
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 7972726..b5ebe14 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -87,6 +87,8 @@ export type RpcCommand =
+ 
+ 	// State
+ 	| { id?: string; type: "get_state" }
++	| { id?: string; type: "studio_mcp_disconnect_review"; name: string; sessionId: string }
++	| { id?: string; type: "studio_mcp_disconnect"; name: string; sessionId: string; reviewId: string }
+ 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
+ 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+ 	| { id?: string; type: "set_paused"; paused: boolean }
+@@ -218,6 +220,8 @@ export type RpcCommand =
+ // ============================================================================
+ 
+ export interface RpcSessionState {
++	/** Optional Studio extension: the current manager’s read-only last observation. */
++	studioMcp?: import("./studio-mcp-status").StudioMcpStatus;
+ 	model?: Model;
+ 	thinkingLevel: ThinkingLevel | undefined;
+ 	/** The user's thinking selector: `auto` while auto mode picks the effort. */
+@@ -558,6 +562,14 @@ export type RpcResponse =
+ 
+ 	// State
+ 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
++	| {
++			id?: string;
++			type: "response";
++			command: "studio_mcp_disconnect_review";
++			success: true;
++			data: { name: string; sessionId: string; reviewId: string };
++	  }
++	| { id?: string; type: "response"; command: "studio_mcp_disconnect"; success: true; data: { disconnected: boolean } }
+ 	| {
+ 			id?: string;
+ 			type: "response";
+diff --git a/packages/coding-agent/src/modes/rpc/studio-mcp-disconnect.ts b/packages/coding-agent/src/modes/rpc/studio-mcp-disconnect.ts
+new file mode 100644
+index 0000000..080ea24
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/studio-mcp-disconnect.ts
+@@ -0,0 +1,109 @@
++/** Optional Studio-only manual session disconnect. No service is started,
++ * restarted, mounted, authenticated, or executed here. A native review is
++ * single-use and binds the actual connected manager entry and session. */
++import type { MCPManager } from "../../mcp/manager";
++
++type Manager = Pick<
++	MCPManager,
++	"getConnection" | "getServerConfig" | "getConnectionStatus" | "getServerRuntime" | "listServers" | "disconnectServer"
++>;
++type Connection = NonNullable<ReturnType<Manager["getConnection"]>>;
++type Config = NonNullable<ReturnType<Manager["getServerConfig"]>>;
++const VALID_LABEL = (name: unknown): name is string =>
++	typeof name === "string" && name.length > 0 && name.length <= 160 && !/[^A-Za-z0-9_.:-]/.test(name);
++
++interface Binding {
++	name: string;
++	session: string;
++	id: string;
++	deadline: number;
++	connection: Connection;
++	config: Config;
++	pid: number;
++}
++
++/** Does not change persisted configuration or act on PID. Refuses shared/
++ * uncertain manager state; the current process's native interface detaches
++ * the selected link, never kills another process using a PID. */
++export class StudioMcpDisconnect {
++	#review?: Binding;
++	constructor(
++		private readonly manager: Manager | undefined,
++		private readonly now = Date.now,
++	) {}
++
++	cancel(): void {
++		this.#review = undefined;
++	}
++
++	#target(name: string) {
++		if (!this.manager) return undefined;
++		const row = this.manager.listServers().find(server => server.name === name);
++		const connection = this.manager.getConnection(name);
++		const config = this.manager.getServerConfig(name);
++		const runtime = this.manager.getServerRuntime(name);
++		if (
++			row?.origin !== "config" ||
++			row.transport !== "stdio" ||
++			row.status !== "connected" ||
++			this.manager.getConnectionStatus(name) !== "connected" ||
++			!connection ||
++			!config ||
++			runtime?.state !== "running" ||
++			runtime.links !== 1 ||
++			!Number.isSafeInteger(runtime.pid) ||
++			!runtime.pid ||
++			runtime.pid <= 0
++		)
++			return undefined;
++		return { connection, config, pid: runtime.pid };
++	}
++
++	review(
++		name: unknown,
++		requestedSession: unknown,
++		session: string,
++		permitted: boolean,
++	): { reviewId: string; name: string; sessionId: string } | undefined {
++		this.cancel();
++		if (!permitted || !VALID_LABEL(name) || requestedSession !== session) return undefined;
++		const target = this.#target(name);
++		if (!target) return undefined;
++		const id = crypto.randomUUID();
++		this.#review = { ...target, id, name, session, deadline: this.now() + 30_000 };
++		return { reviewId: id, name, sessionId: session };
++	}
++
++	/** Consume first; no retry after unknown outcome, even if disconnect throws. */
++	async execute(
++		name: unknown,
++		reviewId: unknown,
++		requestedSession: unknown,
++		session: string,
++		permitted: boolean,
++	): Promise<boolean> {
++		const review = this.#review;
++		this.cancel();
++		if (
++			!this.manager ||
++			!review ||
++			!permitted ||
++			name !== review.name ||
++			reviewId !== review.id ||
++			requestedSession !== review.session ||
++			session !== review.session ||
++			this.now() >= review.deadline
++		)
++			return false;
++		const current = this.#target(review.name);
++		if (
++			!current ||
++			current.connection !== review.connection ||
++			current.config !== review.config ||
++			current.pid !== review.pid
++		)
++			return false;
++		await this.manager.disconnectServer(review.name);
++		return true;
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/studio-mcp-status.ts b/packages/coding-agent/src/modes/rpc/studio-mcp-status.ts
+new file mode 100644
+index 0000000..63a27d0
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/studio-mcp-status.ts
+@@ -0,0 +1,90 @@
++/** OMP Studio Rust optional, read-only RPC projection (schema 1).
++ * No service is launched, connected, reconnected, or pinged by inspection.
++ * Only the existing manager's cached link and host lifecycle states are used.
++ * Never expose config, URL, credentials, instructions, errors or stderr.
++ */
++import type { MCPManager, MCPServerSummary } from "../../mcp/manager";
++
++export interface StudioMcpStatusRow {
++	name: string;
++	origin: "config" | "mounted";
++	transport: "stdio" | "http" | "sse";
++	status: "connected" | "connecting" | "disconnected";
++	toolCount: number;
++	upstream?: { state: "idle" | "starting" | "running" | "failed"; links: number; pid?: number };
++}
++
++export interface StudioMcpStatus {
++	schema: 1;
++	available: boolean;
++	disconnectReview: boolean;
++	omitted: number;
++	servers: StudioMcpStatusRow[];
++}
++
++const MAX_ROWS = 200;
++const UNSAFE_NAME_BYTE = /[^A-Za-z0-9_.:-]/;
++const uint = (v: number): boolean => Number.isSafeInteger(v) && v >= 0 && v <= 0xffffffff;
++
++function safeRow(row: MCPServerSummary): boolean {
++	return (
++		row.name.length > 0 &&
++		row.name.length <= 160 &&
++		!UNSAFE_NAME_BYTE.test(row.name) &&
++		(row.origin === "config" || row.origin === "mounted") &&
++		(row.transport === "stdio" || row.transport === "http" || row.transport === "sse") &&
++		(row.status === "connected" || row.status === "connecting" || row.status === "disconnected") &&
++		uint(row.tools.length)
++	);
++}
++
++export function studioMcpStatus(
++	manager?: Pick<MCPManager, "listServers" | "getServerRuntime">,
++	disconnectReview = false,
++): StudioMcpStatus {
++	const result: StudioMcpStatus = {
++		schema: 1,
++		available: manager !== undefined,
++		disconnectReview: manager !== undefined && disconnectReview,
++		omitted: 0,
++		servers: [],
++	};
++	if (!manager) return result;
++	try {
++		const names = new Set<string>();
++		for (const row of manager.listServers()) {
++			if (!safeRow(row) || names.has(row.name) || result.servers.length >= MAX_ROWS) {
++				result.omitted++;
++				continue;
++			}
++			names.add(row.name);
++			const projected: StudioMcpStatusRow = {
++				name: row.name,
++				origin: row.origin,
++				transport: row.transport,
++				status: row.status,
++				toolCount: row.tools.length,
++			};
++			const upstream = manager.getServerRuntime(row.name);
++			if (
++				upstream &&
++				(upstream.state === "idle" ||
++					upstream.state === "starting" ||
++					upstream.state === "running" ||
++					upstream.state === "failed") &&
++				uint(upstream.links)
++			) {
++				projected.upstream = { state: upstream.state, links: upstream.links };
++				// PID is the host's last report, not a guarantee of current process identity.
++				if (upstream.state === "running" && upstream.pid !== undefined && uint(upstream.pid) && upstream.pid > 0) {
++					projected.upstream.pid = upstream.pid;
++				}
++			}
++			result.servers.push(projected);
++		}
++		return result;
++	} catch {
++		// A failed observation is unknown, never an empty successful manager.
++		return { schema: 1, available: false, disconnectReview: false, omitted: 0, servers: [] };
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/wire/commands.ts b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+index 5d4df70..4e57b95 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/commands.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+@@ -99,6 +99,18 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+ 	},
+ 
+ 	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
++	{
++		name: "studio_mcp_disconnect_review",
++		doc: "Review a connected configured MCP link in an isolated idle session; no mutation.",
++		params: { name: "string", sessionId: "string" },
++		result: { name: "string", sessionId: "string", reviewId: "string" },
++	},
++	{
++		name: "studio_mcp_disconnect",
++		doc: "Consume an exact one-use review to disconnect one configured link. Never starts a server.",
++		params: { name: "string", sessionId: "string", reviewId: "string" },
++		result: { disconnected: "boolean" },
++	},
+ 	{
+ 		name: "set_fast_mode",
+ 		doc: "Enable or disable fast mode for the session.",
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+index bcc12c1..ce48dc9 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+@@ -577,8 +577,33 @@ export interface ModelPresetsState {
+ 	active: string | null;
+ }
+ 
++export interface StudioMcpUpstream {
++	state: "idle" | "starting" | "running" | "failed";
++	links: number;
++	pid?: number;
++}
++
++export interface StudioMcpStatusRow {
++	name: string;
++	origin: "config" | "mounted";
++	transport: "stdio" | "http" | "sse";
++	status: "connected" | "connecting" | "disconnected";
++	toolCount: number;
++	upstream?: StudioMcpUpstream;
++}
++
++export interface StudioMcpStatus {
++	disconnectReview: boolean;
++	schema: number;
++	available: boolean;
++	omitted: number;
++	servers: StudioMcpStatusRow[];
++}
++
+ export interface SessionState {
+ 	sessionId: string;
++	/** Optional Studio extension: read-only cached manager and host status, never pings or starts a service. */
++	studioMcp?: StudioMcpStatus;
+ 	model?: ModelInfo;
+ 	thinkingLevel?: ThinkingLevel;
+ 	/** The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`. */
+@@ -1975,6 +2000,27 @@ export interface OpenSessionParams {
+ 	modelId?: string;
+ }
+ 
++export interface StudioMcpDisconnectReviewParams {
++	name: string;
++	sessionId: string;
++}
++
++export interface StudioMcpDisconnectReviewResult {
++	name: string;
++	sessionId: string;
++	reviewId: string;
++}
++
++export interface StudioMcpDisconnectParams {
++	name: string;
++	sessionId: string;
++	reviewId: string;
++}
++
++export interface StudioMcpDisconnectResult {
++	disconnected: boolean;
++}
++
+ export interface SetFastModeParams {
+ 	enabled: boolean;
+ }
+@@ -2373,6 +2419,8 @@ export interface RpcWireCommands {
+ 	clear_context: { params: undefined; result: ClearContextResult };
+ 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
+ 	get_state: { params: undefined; result: SessionState };
++	studio_mcp_disconnect_review: { params: StudioMcpDisconnectReviewParams; result: StudioMcpDisconnectReviewResult };
++	studio_mcp_disconnect: { params: StudioMcpDisconnectParams; result: StudioMcpDisconnectResult };
+ 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
+ 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
+ 	set_paused: { params: SetPausedParams; result: SetPausedResult };
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+index 5b68c3c..87a38d9 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+@@ -174,6 +174,28 @@
+ 				"completion": null,
+ 				"clientOmit": []
+ 			},
++			{
++				"name": "studio_mcp_disconnect_review",
++				"doc": "Review a connected configured MCP link in an isolated idle session; no mutation.",
++				"params": "StudioMcpDisconnectReviewParams",
++				"result": "StudioMcpDisconnectReviewResult",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
++			{
++				"name": "studio_mcp_disconnect",
++				"doc": "Consume an exact one-use review to disconnect one configured link. Never starts a server.",
++				"params": "StudioMcpDisconnectParams",
++				"result": "StudioMcpDisconnectResult",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
+ 			{
+ 				"name": "set_fast_mode",
+ 				"doc": "Enable or disable fast mode for the session.",
+@@ -3003,12 +3025,114 @@
+ 			],
+ 			"description": "Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."
+ 		},
++		"StudioMcpUpstream": {
++			"type": "object",
++			"properties": {
++				"state": {
++					"enum": [
++						"idle",
++						"starting",
++						"running",
++						"failed"
++					],
++					"type": "string"
++				},
++				"links": {
++					"type": "integer"
++				},
++				"pid": {
++					"type": "integer"
++				}
++			},
++			"required": [
++				"state",
++				"links"
++			]
++		},
++		"StudioMcpStatusRow": {
++			"type": "object",
++			"properties": {
++				"name": {
++					"type": "string"
++				},
++				"origin": {
++					"enum": [
++						"config",
++						"mounted"
++					],
++					"type": "string"
++				},
++				"transport": {
++					"enum": [
++						"stdio",
++						"http",
++						"sse"
++					],
++					"type": "string"
++				},
++				"status": {
++					"enum": [
++						"connected",
++						"connecting",
++						"disconnected"
++					],
++					"type": "string"
++				},
++				"toolCount": {
++					"type": "integer"
++				},
++				"upstream": {
++					"$ref": "#/$defs/StudioMcpUpstream"
++				}
++			},
++			"required": [
++				"name",
++				"origin",
++				"transport",
++				"status",
++				"toolCount"
++			]
++		},
++		"StudioMcpStatus": {
++			"type": "object",
++			"properties": {
++				"disconnectReview": {
++					"type": "boolean"
++				},
++				"schema": {
++					"type": "integer"
++				},
++				"available": {
++					"type": "boolean"
++				},
++				"omitted": {
++					"type": "integer"
++				},
++				"servers": {
++					"type": "array",
++					"items": {
++						"$ref": "#/$defs/StudioMcpStatusRow"
++					}
++				}
++			},
++			"required": [
++				"disconnectReview",
++				"schema",
++				"available",
++				"omitted",
++				"servers"
++			]
++		},
+ 		"SessionState": {
+ 			"type": "object",
+ 			"properties": {
+ 				"sessionId": {
+ 					"type": "string"
+ 				},
++				"studioMcp": {
++					"$ref": "#/$defs/StudioMcpStatus",
++					"description": "Optional Studio extension: read-only cached manager and host status, never pings or starts a service."
++				},
+ 				"model": {
+ 					"$ref": "#/$defs/ModelInfo"
+ 				},
+@@ -7502,6 +7626,70 @@
+ 				}
+ 			}
+ 		},
++		"StudioMcpDisconnectReviewParams": {
++			"type": "object",
++			"properties": {
++				"name": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"name",
++				"sessionId"
++			]
++		},
++		"StudioMcpDisconnectReviewResult": {
++			"type": "object",
++			"properties": {
++				"name": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				},
++				"reviewId": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"name",
++				"sessionId",
++				"reviewId"
++			]
++		},
++		"StudioMcpDisconnectParams": {
++			"type": "object",
++			"properties": {
++				"name": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				},
++				"reviewId": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"name",
++				"sessionId",
++				"reviewId"
++			]
++		},
++		"StudioMcpDisconnectResult": {
++			"type": "object",
++			"properties": {
++				"disconnected": {
++					"type": "boolean"
++				}
++			},
++			"required": [
++				"disconnected"
++			]
++		},
+ 		"SetFastModeParams": {
+ 			"type": "object",
+ 			"properties": {
+diff --git a/packages/coding-agent/src/modes/rpc/wire/state.ts b/packages/coding-agent/src/modes/rpc/wire/state.ts
+index 1273b37..58c9140 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/state.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/state.ts
+@@ -165,7 +165,31 @@ export const stateDefs = {
+ 		{ names: "string[]", active: "string | null" },
+ 		"Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.",
+ 	),
++	StudioMcpUpstream: {
++		state: "'idle' | 'starting' | 'running' | 'failed'",
++		links: "number.integer",
++		"pid?": "number.integer",
++	},
++	StudioMcpStatusRow: {
++		name: "string",
++		origin: "'config' | 'mounted'",
++		transport: "'stdio' | 'http' | 'sse'",
++		status: "'connected' | 'connecting' | 'disconnected'",
++		toolCount: "number.integer",
++		"upstream?": "StudioMcpUpstream",
++	},
++	StudioMcpStatus: {
++		disconnectReview: "boolean",
++		schema: "number.integer",
++		available: "boolean",
++		omitted: "number.integer",
++		servers: "StudioMcpStatusRow[]",
++	},
+ 	SessionState: {
++		"studioMcp?": doc(
++			"StudioMcpStatus",
++			"Optional Studio extension: read-only cached manager and host status, never pings or starts a service.",
++		),
+ 		"model?": "ModelInfo",
+ 		"thinkingLevel?": "ThinkingLevel",
+ 		"configuredThinkingLevel?": doc(
+diff --git a/packages/coding-agent/test/studio-mcp-disconnect.test.ts b/packages/coding-agent/test/studio-mcp-disconnect.test.ts
+new file mode 100644
+index 0000000..e28f011
+--- /dev/null
++++ b/packages/coding-agent/test/studio-mcp-disconnect.test.ts
+@@ -0,0 +1,74 @@
++import { expect, test } from "bun:test";
++import { StudioMcpDisconnect } from "../src/modes/rpc/studio-mcp-disconnect";
++
++function fixture() {
++	let now = 1;
++	let connection = {} as never;
++	let config = {} as never;
++	let links = 1;
++	const calls: string[] = [];
++	const manager = {
++		listServers: () => [
++			{
++				name: "fixture",
++				origin: "config" as const,
++				transport: "stdio" as const,
++				status: "connected" as const,
++				tools: [],
++			},
++		],
++		getConnection: () => connection,
++		getServerConfig: () => config,
++		getConnectionStatus: () => "connected" as const,
++		getServerRuntime: () => ({ era: "modern" as const, state: "running" as const, pid: 21, links }),
++		disconnectServer: async (name: string) => {
++			calls.push(name);
++		},
++	};
++	return {
++		controller: new StudioMcpDisconnect(manager, () => now),
++		calls,
++		change: () => {
++			connection = {} as never;
++			config = {} as never;
++		},
++		share: () => {
++			links = 2;
++		},
++		expire: () => {
++			now += 30_000;
++		},
++	};
++}
++
++test("explicit review executes exactly one configured session link disconnect", async () => {
++	const f = fixture();
++	const review = f.controller.review("fixture", "session", "session", true)!;
++	expect(f.calls).toEqual([]);
++	expect(await f.controller.execute("fixture", review.reviewId, "session", "session", true)).toBe(true);
++	expect(await f.controller.execute("fixture", review.reviewId, "session", "session", true)).toBe(false);
++	expect(f.calls).toEqual(["fixture"]);
++});
++
++test("reject shared, stale, expired, denied or wrong-session controls", async () => {
++	for (const what of ["share", "change", "expire", "denied", "session"] as const) {
++		const f = fixture();
++		const review = f.controller.review("fixture", "session", "session", true)!;
++		if (what === "share" || what === "change" || what === "expire") f[what]();
++		expect(
++			await f.controller.execute(
++				"fixture",
++				review.reviewId,
++				"session",
++				what === "session" ? "new" : "session",
++				what !== "denied",
++			),
++		).toBe(false);
++		expect(f.calls).toEqual([]);
++	}
++	const f = fixture();
++	expect(f.controller.review("bad\n", "session", "session", true)).toBeUndefined();
++	expect(f.controller.review("fixture", "other", "session", true)).toBeUndefined();
++	f.share();
++	expect(f.controller.review("fixture", "session", "session", true)).toBeUndefined();
++});
+diff --git a/packages/coding-agent/test/studio-mcp-status.test.ts b/packages/coding-agent/test/studio-mcp-status.test.ts
+new file mode 100644
+index 0000000..a98f179
+--- /dev/null
++++ b/packages/coding-agent/test/studio-mcp-status.test.ts
+@@ -0,0 +1,63 @@
++import { expect, test } from "bun:test";
++import { studioMcpStatus } from "../src/modes/rpc/studio-mcp-status";
++import type { MCPServerSummary } from "../src/mcp/manager";
++
++function row(name: string, status: MCPServerSummary["status"] = "disconnected"): MCPServerSummary {
++	return { name, origin: "config", transport: "stdio", status, tools: ["private-tool-label"], error: "secret text" };
++}
++
++test("no manager or observation failure is unknown, not a successful empty inventory", () => {
++	expect(studioMcpStatus()).toEqual({ schema: 1, available: false, disconnectReview: false, omitted: 0, servers: [] });
++	expect(
++		studioMcpStatus({
++			listServers: () => {
++				throw new Error("secret");
++			},
++			getServerRuntime: () => undefined,
++		}),
++	).toEqual(studioMcpStatus());
++	expect(studioMcpStatus({ listServers: () => [], getServerRuntime: () => undefined }).available).toBe(true);
++});
++
++test("projection reports only bounded native manager states, not server data", () => {
++	const result = studioMcpStatus({
++		listServers: () => [
++			row("fixture", "connected"),
++			row("pending", "connecting"),
++			row("bad\nlabel"),
++			row("bad\n"),
++			row("fixture"),
++		],
++		getServerRuntime: name =>
++			name === "fixture" ? { era: "test" as never, state: "running", pid: 23, links: 2 } : undefined,
++	});
++	expect(result).toEqual({
++		schema: 1,
++		available: true,
++		disconnectReview: false,
++		omitted: 3,
++		servers: [
++			{
++				name: "fixture",
++				origin: "config",
++				transport: "stdio",
++				status: "connected",
++				toolCount: 1,
++				upstream: { state: "running", pid: 23, links: 2 },
++			},
++			{ name: "pending", origin: "config", transport: "stdio", status: "connecting", toolCount: 1 },
++		],
++	});
++	expect(JSON.stringify(result)).not.toContain("secret");
++	expect(JSON.stringify(result)).not.toContain("private-tool-label");
++});
++
++test("bounded output and invalid or non-running process IDs are not retained", () => {
++	const result = studioMcpStatus({
++		listServers: () => Array.from({ length: 205 }, (_, index) => row("fixture-" + index)),
++		getServerRuntime: () => ({ era: "test" as never, state: "failed", pid: 23, links: 1 }),
++	});
++	expect(result.servers.length).toBe(200);
++	expect(result.omitted).toBe(5);
++	expect(result.servers[0]!.upstream).toEqual({ state: "failed", links: 1 });
++});
+diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
+index 6e605b3..90fb66c 100644
+--- a/sdk/go/omp-rpc/wire.go
++++ b/sdk/go/omp-rpc/wire.go
+@@ -2904,10 +2904,175 @@ func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type StudioMcpUpstream struct {
++	State StudioMcpUpstreamState `json:"state"`
++	Links int64                  `json:"links"`
++	Pid   *int64                 `json:"pid,omitempty"`
++}
++
++func (v *StudioMcpUpstream) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "StudioMcpUpstream", v.decodeFrom)
++}
++
++func (v *StudioMcpUpstream) decodeFrom(raw map[string]json.RawMessage) error {
++	var out StudioMcpUpstream
++	d := fieldDecoder{raw: raw, owner: "StudioMcpUpstream"}
++	d.required("state", &out.State)
++	d.required("links", &out.Links)
++	d.optional("pid", &out.Pid)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type StudioMcpUpstreamState string
++
++const (
++	StudioMcpUpstreamStateIdle     StudioMcpUpstreamState = "idle"
++	StudioMcpUpstreamStateStarting StudioMcpUpstreamState = "starting"
++	StudioMcpUpstreamStateRunning  StudioMcpUpstreamState = "running"
++	StudioMcpUpstreamStateFailed   StudioMcpUpstreamState = "failed"
++)
++
++func (v *StudioMcpUpstreamState) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "StudioMcpUpstreamState")
++	if err != nil {
++		return err
++	}
++	switch value := StudioMcpUpstreamState(s); value {
++	case StudioMcpUpstreamStateIdle, StudioMcpUpstreamStateStarting, StudioMcpUpstreamStateRunning, StudioMcpUpstreamStateFailed:
++		*v = value
++		return nil
++	}
++	return unknownValue("StudioMcpUpstreamState", s)
++}
++
++type StudioMcpStatusRow struct {
++	Name      string                      `json:"name"`
++	Origin    StudioMcpStatusRowOrigin    `json:"origin"`
++	Transport StudioMcpStatusRowTransport `json:"transport"`
++	Status    StudioMcpStatusRowStatus    `json:"status"`
++	ToolCount int64                       `json:"toolCount"`
++	Upstream  *StudioMcpUpstream          `json:"upstream,omitempty"`
++}
++
++func (v *StudioMcpStatusRow) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "StudioMcpStatusRow", v.decodeFrom)
++}
++
++func (v *StudioMcpStatusRow) decodeFrom(raw map[string]json.RawMessage) error {
++	var out StudioMcpStatusRow
++	d := fieldDecoder{raw: raw, owner: "StudioMcpStatusRow"}
++	d.required("name", &out.Name)
++	d.required("origin", &out.Origin)
++	d.required("transport", &out.Transport)
++	d.required("status", &out.Status)
++	d.required("toolCount", &out.ToolCount)
++	d.optional("upstream", &out.Upstream)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type StudioMcpStatusRowOrigin string
++
++const (
++	StudioMcpStatusRowOriginConfig  StudioMcpStatusRowOrigin = "config"
++	StudioMcpStatusRowOriginMounted StudioMcpStatusRowOrigin = "mounted"
++)
++
++func (v *StudioMcpStatusRowOrigin) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "StudioMcpStatusRowOrigin")
++	if err != nil {
++		return err
++	}
++	switch value := StudioMcpStatusRowOrigin(s); value {
++	case StudioMcpStatusRowOriginConfig, StudioMcpStatusRowOriginMounted:
++		*v = value
++		return nil
++	}
++	return unknownValue("StudioMcpStatusRowOrigin", s)
++}
++
++type StudioMcpStatusRowTransport string
++
++const (
++	StudioMcpStatusRowTransportStdio StudioMcpStatusRowTransport = "stdio"
++	StudioMcpStatusRowTransportHTTP  StudioMcpStatusRowTransport = "http"
++	StudioMcpStatusRowTransportSse   StudioMcpStatusRowTransport = "sse"
++)
++
++func (v *StudioMcpStatusRowTransport) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "StudioMcpStatusRowTransport")
++	if err != nil {
++		return err
++	}
++	switch value := StudioMcpStatusRowTransport(s); value {
++	case StudioMcpStatusRowTransportStdio, StudioMcpStatusRowTransportHTTP, StudioMcpStatusRowTransportSse:
++		*v = value
++		return nil
++	}
++	return unknownValue("StudioMcpStatusRowTransport", s)
++}
++
++type StudioMcpStatusRowStatus string
++
++const (
++	StudioMcpStatusRowStatusConnected    StudioMcpStatusRowStatus = "connected"
++	StudioMcpStatusRowStatusConnecting   StudioMcpStatusRowStatus = "connecting"
++	StudioMcpStatusRowStatusDisconnected StudioMcpStatusRowStatus = "disconnected"
++)
++
++func (v *StudioMcpStatusRowStatus) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "StudioMcpStatusRowStatus")
++	if err != nil {
++		return err
++	}
++	switch value := StudioMcpStatusRowStatus(s); value {
++	case StudioMcpStatusRowStatusConnected, StudioMcpStatusRowStatusConnecting, StudioMcpStatusRowStatusDisconnected:
++		*v = value
++		return nil
++	}
++	return unknownValue("StudioMcpStatusRowStatus", s)
++}
++
++type StudioMcpStatus struct {
++	DisconnectReview bool                 `json:"disconnectReview"`
++	Schema           int64                `json:"schema"`
++	Available        bool                 `json:"available"`
++	Omitted          int64                `json:"omitted"`
++	Servers          []StudioMcpStatusRow `json:"servers"`
++}
++
++func (v *StudioMcpStatus) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "StudioMcpStatus", v.decodeFrom)
++}
++
++func (v *StudioMcpStatus) decodeFrom(raw map[string]json.RawMessage) error {
++	var out StudioMcpStatus
++	d := fieldDecoder{raw: raw, owner: "StudioMcpStatus"}
++	d.required("disconnectReview", &out.DisconnectReview)
++	d.required("schema", &out.Schema)
++	d.required("available", &out.Available)
++	d.required("omitted", &out.Omitted)
++	d.required("servers", &out.Servers)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ type SessionState struct {
+-	SessionID     string         `json:"sessionId"`
+-	Model         *ModelInfo     `json:"model,omitempty"`
+-	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
++	SessionID string `json:"sessionId"`
++	// Optional Studio extension: read-only cached manager and host status, never pings or starts a service.
++	StudioMcp     *StudioMcpStatus `json:"studioMcp,omitempty"`
++	Model         *ModelInfo       `json:"model,omitempty"`
++	ThinkingLevel *ThinkingLevel   `json:"thinkingLevel,omitempty"`
+ 	// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
+ 	ConfiguredThinkingLevel *ConfiguredThinkingLevel `json:"configuredThinkingLevel,omitempty"`
+ 	// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
+@@ -2981,6 +3146,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
+ 	var out SessionState
+ 	d := fieldDecoder{raw: raw, owner: "SessionState"}
+ 	d.required("sessionId", &out.SessionID)
++	d.optional("studioMcp", &out.StudioMcp)
+ 	d.optional("model", &out.Model)
+ 	d.optional("thinkingLevel", &out.ThinkingLevel)
+ 	d.optional("configuredThinkingLevel", &out.ConfiguredThinkingLevel)
+@@ -8527,6 +8693,48 @@ func (v *ClearContextResult) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type StudioMcpDisconnectReviewResult struct {
++	Name      string `json:"name"`
++	SessionID string `json:"sessionId"`
++	ReviewID  string `json:"reviewId"`
++}
++
++func (v *StudioMcpDisconnectReviewResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "StudioMcpDisconnectReviewResult", v.decodeFrom)
++}
++
++func (v *StudioMcpDisconnectReviewResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out StudioMcpDisconnectReviewResult
++	d := fieldDecoder{raw: raw, owner: "StudioMcpDisconnectReviewResult"}
++	d.required("name", &out.Name)
++	d.required("sessionId", &out.SessionID)
++	d.required("reviewId", &out.ReviewID)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type StudioMcpDisconnectResult struct {
++	Disconnected bool `json:"disconnected"`
++}
++
++func (v *StudioMcpDisconnectResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "StudioMcpDisconnectResult", v.decodeFrom)
++}
++
++func (v *StudioMcpDisconnectResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out StudioMcpDisconnectResult
++	d := fieldDecoder{raw: raw, owner: "StudioMcpDisconnectResult"}
++	d.required("disconnected", &out.Disconnected)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ type SetSlowModeResult struct {
+ 	Enabled bool `json:"enabled"`
+ }
+@@ -9337,6 +9545,33 @@ func (c Commands) GetState(ctx context.Context) (SessionState, error) {
+ 	return out, err
+ }
+ 
++// StudioMcpDisconnectReviewCommand holds the parameters of "studio_mcp_disconnect_review".
++type StudioMcpDisconnectReviewCommand struct {
++	Name      string `json:"name"`
++	SessionID string `json:"sessionId"`
++}
++
++// StudioMcpDisconnectReview sends "studio_mcp_disconnect_review": Review a connected configured MCP link in an isolated idle session; no mutation.
++func (c Commands) StudioMcpDisconnectReview(ctx context.Context, p StudioMcpDisconnectReviewCommand) (StudioMcpDisconnectReviewResult, error) {
++	var out StudioMcpDisconnectReviewResult
++	err := c.call(ctx, "studio_mcp_disconnect_review", p, 0, &out)
++	return out, err
++}
++
++// StudioMcpDisconnectCommand holds the parameters of "studio_mcp_disconnect".
++type StudioMcpDisconnectCommand struct {
++	Name      string `json:"name"`
++	SessionID string `json:"sessionId"`
++	ReviewID  string `json:"reviewId"`
++}
++
++// StudioMcpDisconnect sends "studio_mcp_disconnect": Consume an exact one-use review to disconnect one configured link. Never starts a server.
++func (c Commands) StudioMcpDisconnect(ctx context.Context, p StudioMcpDisconnectCommand) (StudioMcpDisconnectResult, error) {
++	var out StudioMcpDisconnectResult
++	err := c.call(ctx, "studio_mcp_disconnect", p, 0, &out)
++	return out, err
++}
++
+ // SetFastModeCommand holds the parameters of "set_fast_mode".
+ type SetFastModeCommand struct {
+ 	Enabled bool `json:"enabled"`
+diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+index c88b886..e5b9905 100644
+--- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
++++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+@@ -771,9 +771,37 @@ class ModelPresetsState:
+     active: str | None
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class StudioMcpUpstream:
++    state: Literal["idle", "starting", "running", "failed"]
++    links: int
++    pid: int | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class StudioMcpStatusRow:
++    name: str
++    origin: Literal["config", "mounted"]
++    transport: Literal["stdio", "http", "sse"]
++    status: Literal["connected", "connecting", "disconnected"]
++    tool_count: int
++    upstream: StudioMcpUpstream | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class StudioMcpStatus:
++    disconnect_review: bool
++    schema: int
++    available: bool
++    omitted: int
++    servers: tuple[StudioMcpStatusRow, ...]
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class SessionState:
+     session_id: str
++    studio_mcp: StudioMcpStatus | None = None
++    """Optional Studio extension: read-only cached manager and host status, never pings or starts a service."""
+     model: ModelInfo | None = None
+     thinking_level: ThinkingLevel | None = None
+     configured_thinking_level: ConfiguredThinkingLevel | None = None
+@@ -2113,6 +2141,18 @@ class ClearContextResult:
+     dropped_count: float
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class StudioMcpDisconnectReviewResult:
++    name: str
++    session_id: str
++    review_id: str
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class StudioMcpDisconnectResult:
++    disconnected: bool
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class LiveConnectResult:
+     sdp_answer: str
+@@ -2543,10 +2583,43 @@ def parse_model_presets_state(value: object, path: str = "ModelPresetsState") ->
+     )
+ 
+ 
++def parse_studio_mcp_upstream(value: object, path: str = "StudioMcpUpstream") -> StudioMcpUpstream:
++    payload = expect_object(value, path)
++    return StudioMcpUpstream(
++        state=required(payload, "state", cast('Decoder[Literal["idle", "starting", "running", "failed"]]', literal(frozenset({"idle", "starting", "running", "failed"}))), path),
++        links=required(payload, "links", decode_int, path),
++        pid=optional(payload, "pid", decode_int, path),
++    )
++
++
++def parse_studio_mcp_status_row(value: object, path: str = "StudioMcpStatusRow") -> StudioMcpStatusRow:
++    payload = expect_object(value, path)
++    return StudioMcpStatusRow(
++        name=required(payload, "name", decode_str, path),
++        origin=required(payload, "origin", cast('Decoder[Literal["config", "mounted"]]', literal(frozenset({"config", "mounted"}))), path),
++        transport=required(payload, "transport", cast('Decoder[Literal["stdio", "http", "sse"]]', literal(frozenset({"stdio", "http", "sse"}))), path),
++        status=required(payload, "status", cast('Decoder[Literal["connected", "connecting", "disconnected"]]', literal(frozenset({"connected", "connecting", "disconnected"}))), path),
++        tool_count=required(payload, "toolCount", decode_int, path),
++        upstream=optional(payload, "upstream", parse_studio_mcp_upstream, path),
++    )
++
++
++def parse_studio_mcp_status(value: object, path: str = "StudioMcpStatus") -> StudioMcpStatus:
++    payload = expect_object(value, path)
++    return StudioMcpStatus(
++        disconnect_review=required(payload, "disconnectReview", decode_bool, path),
++        schema=required(payload, "schema", decode_int, path),
++        available=required(payload, "available", decode_bool, path),
++        omitted=required(payload, "omitted", decode_int, path),
++        servers=required(payload, "servers", array(parse_studio_mcp_status_row), path),
++    )
++
++
+ def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
+     payload = expect_object(value, path)
+     return SessionState(
+         session_id=required(payload, "sessionId", decode_str, path),
++        studio_mcp=optional(payload, "studioMcp", parse_studio_mcp_status, path),
+         model=optional(payload, "model", parse_model_info, path),
+         thinking_level=optional(payload, "thinkingLevel", _decode_thinking_level, path),
+         configured_thinking_level=optional(payload, "configuredThinkingLevel", _decode_configured_thinking_level, path),
+@@ -3961,6 +4034,22 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult")
+     )
+ 
+ 
++def parse_studio_mcp_disconnect_review_result(value: object, path: str = "StudioMcpDisconnectReviewResult") -> StudioMcpDisconnectReviewResult:
++    payload = expect_object(value, path)
++    return StudioMcpDisconnectReviewResult(
++        name=required(payload, "name", decode_str, path),
++        session_id=required(payload, "sessionId", decode_str, path),
++        review_id=required(payload, "reviewId", decode_str, path),
++    )
++
++
++def parse_studio_mcp_disconnect_result(value: object, path: str = "StudioMcpDisconnectResult") -> StudioMcpDisconnectResult:
++    payload = expect_object(value, path)
++    return StudioMcpDisconnectResult(
++        disconnected=required(payload, "disconnected", decode_bool, path),
++    )
++
++
+ def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
+     payload = expect_object(value, path)
+     return LiveConnectResult(
+@@ -4217,6 +4306,21 @@ class WireClient:
+         params: dict[str, object] = {}
+         return parse_session_state(self._command("get_state", params), "get_state")
+ 
++    def studio_mcp_disconnect_review(self, name: str, session_id: str) -> StudioMcpDisconnectReviewResult:
++        """Review a connected configured MCP link in an isolated idle session; no mutation."""
++        params: dict[str, object] = {}
++        params["name"] = name
++        params["sessionId"] = session_id
++        return parse_studio_mcp_disconnect_review_result(self._command("studio_mcp_disconnect_review", params), "studio_mcp_disconnect_review")
++
++    def studio_mcp_disconnect(self, name: str, session_id: str, review_id: str) -> StudioMcpDisconnectResult:
++        """Consume an exact one-use review to disconnect one configured link. Never starts a server."""
++        params: dict[str, object] = {}
++        params["name"] = name
++        params["sessionId"] = session_id
++        params["reviewId"] = review_id
++        return parse_studio_mcp_disconnect_result(self._command("studio_mcp_disconnect", params), "studio_mcp_disconnect")
++
+     def set_fast_mode(self, enabled: bool) -> FastModeResult:
+         """Enable or disable fast mode for the session."""
+         params: dict[str, object] = {}
+@@ -5111,6 +5215,11 @@ __all__ = [
+     "SlowModeScope",
+     "StopReason",
+     "StreamingBehavior",
++    "StudioMcpDisconnectResult",
++    "StudioMcpDisconnectReviewResult",
++    "StudioMcpStatus",
++    "StudioMcpStatusRow",
++    "StudioMcpUpstream",
+     "SubagentEvent",
+     "SubagentEventPayload",
+     "SubagentLifecycleEvent",
+@@ -5320,6 +5429,11 @@ __all__ = [
+     "parse_shell_fork_outcome",
+     "parse_slash_command_input",
+     "parse_slash_subcommand",
++    "parse_studio_mcp_disconnect_result",
++    "parse_studio_mcp_disconnect_review_result",
++    "parse_studio_mcp_status",
++    "parse_studio_mcp_status_row",
++    "parse_studio_mcp_upstream",
+     "parse_subagent_event",
+     "parse_subagent_event_payload",
+     "parse_subagent_lifecycle_event",
+diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
+index 3e463e8..8437761 100644
+--- a/sdk/rust/omp-rpc/src/wire.rs
++++ b/sdk/rust/omp-rpc/src/wire.rs
+@@ -3387,10 +3387,43 @@ pub struct ModelPresetsState {
+ 	pub active: Option<String>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpUpstream {
++	pub state: StudioMcpUpstreamState,
++	pub links: i64,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub pid: Option<i64>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpStatusRow {
++	pub name: String,
++	pub origin: StudioMcpStatusRowOrigin,
++	pub transport: StudioMcpStatusRowTransport,
++	pub status: StudioMcpStatusRowStatus,
++	#[serde(rename = "toolCount")]
++	pub tool_count: i64,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub upstream: Option<StudioMcpUpstream>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpStatus {
++	#[serde(rename = "disconnectReview")]
++	pub disconnect_review: bool,
++	pub schema: i64,
++	pub available: bool,
++	pub omitted: i64,
++	pub servers: Vec<StudioMcpStatusRow>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SessionState {
+ 	#[serde(rename = "sessionId")]
+ 	pub session_id: String,
++	/// Optional Studio extension: read-only cached manager and host status, never pings or starts a service.
++	#[serde(rename = "studioMcp", default, skip_serializing_if = "Option::is_none")]
++	pub studio_mcp: Option<StudioMcpStatus>,
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub model: Option<ModelInfo>,
+ 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+@@ -6121,6 +6154,36 @@ pub struct OpenSessionParams {
+ 	pub model_id: Option<String>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectReviewParams {
++	pub name: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectReviewResult {
++	pub name: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	#[serde(rename = "reviewId")]
++	pub review_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectParams {
++	pub name: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	#[serde(rename = "reviewId")]
++	pub review_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectResult {
++	pub disconnected: bool,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeParams {
+ 	pub enabled: bool,
+@@ -6917,6 +6980,90 @@ impl LoopStateState {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum StudioMcpUpstreamState {
++	#[serde(rename = "idle")]
++	Idle,
++	#[serde(rename = "starting")]
++	Starting,
++	#[serde(rename = "running")]
++	Running,
++	#[serde(rename = "failed")]
++	Failed,
++}
++
++impl StudioMcpUpstreamState {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Idle => "idle",
++			Self::Starting => "starting",
++			Self::Running => "running",
++			Self::Failed => "failed",
++		}
++	}
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum StudioMcpStatusRowOrigin {
++	#[serde(rename = "config")]
++	Config,
++	#[serde(rename = "mounted")]
++	Mounted,
++}
++
++impl StudioMcpStatusRowOrigin {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Config => "config",
++			Self::Mounted => "mounted",
++		}
++	}
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum StudioMcpStatusRowTransport {
++	#[serde(rename = "stdio")]
++	Stdio,
++	#[serde(rename = "http")]
++	Http,
++	#[serde(rename = "sse")]
++	Sse,
++}
++
++impl StudioMcpStatusRowTransport {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Stdio => "stdio",
++			Self::Http => "http",
++			Self::Sse => "sse",
++		}
++	}
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum StudioMcpStatusRowStatus {
++	#[serde(rename = "connected")]
++	Connected,
++	#[serde(rename = "connecting")]
++	Connecting,
++	#[serde(rename = "disconnected")]
++	Disconnected,
++}
++
++impl StudioMcpStatusRowStatus {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Connected => "connected",
++			Self::Connecting => "connecting",
++			Self::Disconnected => "disconnected",
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum LogoutAccountType {
+ 	#[serde(rename = "api_key")]
+@@ -7446,6 +7593,44 @@ impl Command for GetStateCommand {
+ 	}
+ }
+ 
++/// Review a connected configured MCP link in an isolated idle session; no mutation.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectReviewCommand {
++	pub name: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++}
++
++impl Command for StudioMcpDisconnectReviewCommand {
++	const NAME: &'static str = "studio_mcp_disconnect_review";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = StudioMcpDisconnectReviewResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<StudioMcpDisconnectReviewResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Consume an exact one-use review to disconnect one configured link. Never starts a server.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct StudioMcpDisconnectCommand {
++	pub name: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	#[serde(rename = "reviewId")]
++	pub review_id: String,
++}
++
++impl Command for StudioMcpDisconnectCommand {
++	const NAME: &'static str = "studio_mcp_disconnect";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = StudioMcpDisconnectResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<StudioMcpDisconnectResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
+ /// Enable or disable fast mode for the session.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeCommand {

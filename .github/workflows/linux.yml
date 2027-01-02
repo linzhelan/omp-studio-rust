@@ -140,3 +140,44 @@ jobs:
           retention-days: 7
       - name: Build release
         run: cargo +stable build --release --locked
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.5.0
+      - name: Build separate pinned Studio Runtime extension
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build-studio-runtime-extension.py --workspace "$RUNNER_TEMP/studio-runtime-ext"
+      - name: Actual read-only extended MCP observation (loopback-only)
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext="$RUNNER_TEMP/studio-runtime-ext"
+          runtime="$ext/omp-studio-runtime-19.9.2-studio.1-linux-x64"
+          sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$ext/STUDIO-RUNTIME-MANIFEST.json")"
+          sudo /usr/bin/unshare --net --pid --fork --mount-proc --kill-child=SIGKILL -- /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+              /usr/bin/python3 "$3/scripts/studio-mcp-status-smoke.py" \
+                --runtime "$4" --sha256 "$5" --studio-test-binary "$6" --exercise-disconnect
+          ' _ "$(id -u)" "$(id -g)" "$PWD" "$runtime" "$sha" "$STUDIO_STOCK_TEST_BINARY" \
+            | tee studio-runtime-status-proof.log
+          grep -F 'ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED' studio-runtime-status-proof.log
+          grep -F 'STUDIO_MCP_STATUS_READ_ONLY_VERIFIED' studio-runtime-status-proof.log
+          grep -F 'ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED' studio-runtime-status-proof.log
+      - name: Preserve exact separately tested Runtime files
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext="$RUNNER_TEMP/studio-runtime-ext"
+          mkdir runtime-extension-release
+          cp "$ext/omp-studio-runtime-19.9.2-studio.1-linux-x64" "$ext/STUDIO-RUNTIME-MANIFEST.json"             "$ext/UPSTREAM-LICENSE.txt" "$ext/CODING-AGENT-THIRD-PARTY-NOTICES.txt" "$ext/NATIVE-THIRD-PARTY-NOTICES.txt"             studio-runtime-status-proof.log runtime-extension-release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OMP-Studio-Optional-Runtime-Linux-x64
+          path: runtime-extension-release/
+          if-no-files-found: error

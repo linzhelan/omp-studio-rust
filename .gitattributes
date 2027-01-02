@@ -1,0 +1,2 @@
+# Unified patch context lines intentionally retain upstream whitespace.
+runtime-extension/patches/*.patch -whitespace

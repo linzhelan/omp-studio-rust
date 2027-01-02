@@ -3804,7 +3804,7 @@ impl Studio {
     fn mcp_session_card(&self, cx: &C) -> Div {
         let state = &self.settings_panel;
         let mut d=card().child(section_title("当前会话 MCP 能力","仅显示已运行的 RPC 会话提供的实际能力证据，不自动启动 Runtime 或连接 MCP 服务。"))
-            .child(hint("OMP 19.9.2 RPC 的 /mcp list 仅列配置；/mcp reload 仅刷新命令元数据；/mcp reconnect 只支持官方 TUI。RPC 没有可靠的逐服务在线状态、进程 PID、日志或启停接口。"));
+            .child(hint("官方 OMP 19.9.2 标准 RPC 不返回逐服务运行状态。可选 Studio 扩展仅报告当前管理器实际观察；不将工具清单或配置误当在线状态。"));
         if let Some(task) = &state.mcp_restart {
             d=d.child(card().child(text(format!("正在等待会话 {} 正常退出…",task.id)))
                 .child(hint(&state.mcp_restart_status))
@@ -3875,6 +3875,116 @@ impl Studio {
                     ))
                 }),
         );
+        if !session.readonly {
+            if !agent.state.mcp_disconnect_notice.is_empty() {
+                d = d.child(hint(&agent.state.mcp_disconnect_notice));
+            }
+            match agent.state.mcp_runtime.as_ref() {
+                Some(observation) if observation.available => {
+                    d = d.child(text(format!("Runtime 单服务状态 · {} 项", observation.servers.len())))
+                        .child(hint(format!("最近读取于 {} 秒前；管理器连接状态与上次 Host 上报不同，不主动探测、启动或刷新服务。", observation.received.elapsed().as_secs())));
+                    for server in &observation.servers {
+                        let status = match server.status {
+                            "connected" => "连接已就绪",
+                            "connecting" => "连接中",
+                            _ => "未连接",
+                        };
+                        let origin = if server.origin == "mounted" {
+                            "动态挂载"
+                        } else {
+                            "配置"
+                        };
+                        let mut row = card().child(text(format!(
+                            "{} · {} · {} · {} · {} 个工具",
+                            server.name, origin, server.transport, status, server.tool_count
+                        )));
+                        if let Some(upstream) = &server.upstream {
+                            let pid = upstream
+                                .pid
+                                .map(|pid| format!(" · 上次 PID {pid}"))
+                                .unwrap_or_default();
+                            row = row.child(hint(format!(
+                                "Host 上次报告：{} · {} 个会话连接{pid}（非实时验证）",
+                                upstream.state, upstream.links
+                            )));
+                        }
+                        if state.mcp_restart.is_none() && state.mcp_restart_pending.is_none() {
+                            if let Some(review_id) =
+                                agent.state.mcp_disconnect_review_id(&server.name)
+                            {
+                                let name = server.name.clone();
+                                let session_id = session.id.clone();
+                                let cancel_name = name.clone();
+                                let cancel_session = session_id.clone();
+                                row = row.child(hint("仅断开本次会话中的这一个独占 stdio 连接；不删除配置、不杀死 PID、不启动或重连。下次重开会话时配置仍可能生效。审核很快过期。"))
+                                    .child(settings_row()
+                                        .child(action(cx, format!("mcp-disconnect-confirm-{}", server.name), "确认断开此连接", move |s, _, _| {
+                                            ensure!(s.session == Some(i) && s.settings_panel.mcp_restart.is_none() &&
+                                                s.settings_panel.mcp_restart_pending.is_none(), "会话或重开状态已改变");
+                                            let current = s.store.sessions.get(i).context("会话已不存在")?;
+                                            ensure!(current.id == session_id && !current.readonly && !current.deleted && !current.archived, "会话已改变");
+                                            s.agents.get_mut(&i).context("会话未启动")?.confirm_mcp_disconnect(current, &name, review_id)
+                                        }))
+                                        .child(action(cx, format!("mcp-disconnect-cancel-{}", server.name), "取消审核", move |s, _, _| {
+                                            ensure!(s.session == Some(i) && s.store.sessions.get(i).is_some_and(|v| v.id == cancel_session), "会话已改变");
+                                            let a = s.agents.get_mut(&i).context("会话未启动")?;
+                                            ensure!(a.state.mcp_disconnect_review_id(&cancel_name) == Some(review_id), "审核已改变或过期");
+                                            a.state.cancel_mcp_disconnect_review();
+                                            a.state.mcp_disconnect_notice = "审核已取消；未发送断开请求".into();
+                                            Ok(())
+                                        })));
+                            } else if observation.may_review(&server.name)
+                                && agent.can_graceful_restart()
+                            {
+                                let name = server.name.clone();
+                                let session_id = session.id.clone();
+                                row = row.child(action(
+                                    cx,
+                                    format!("mcp-disconnect-review-{}", server.name),
+                                    "审核断开此连接",
+                                    move |s, _, _| {
+                                        ensure!(
+                                            s.session == Some(i)
+                                                && s.settings_panel.mcp_restart.is_none()
+                                                && s.settings_panel.mcp_restart_pending.is_none(),
+                                            "会话或重开状态已改变"
+                                        );
+                                        let current =
+                                            s.store.sessions.get(i).context("会话已不存在")?;
+                                        ensure!(
+                                            current.id == session_id
+                                                && !current.readonly
+                                                && !current.deleted
+                                                && !current.archived,
+                                            "会话已改变"
+                                        );
+                                        s.agents
+                                            .get_mut(&i)
+                                            .context("会话未启动")?
+                                            .request_mcp_disconnect_review(current, &name)
+                                    },
+                                ));
+                            }
+                        }
+                        d = d.child(row);
+                    }
+                    if observation.omitted > 0 {
+                        d = d.child(hint(format!(
+                            "另有 {} 项未显示（数量或标签安全限制）；不是完整服务清单。",
+                            observation.omitted
+                        )));
+                    }
+                }
+                Some(_) => {
+                    d = d.child(hint("Studio 扩展未能观察到可用 MCP 管理器，运行状态未知。"))
+                }
+                None => {
+                    d = d.child(hint(
+                        "未收到受支持的 Studio MCP 状态扩展。官方运行时仍使用下面的只读能力证据。",
+                    ))
+                }
+            }
+        }
         if agent.state.mcp_tools_observed {
             d=d.child(text(format!("顶层 MCP 工具名 · {}",agent.state.mcp_top_level_tools.len())))
                 .child(hint("只列 get_state.dumpTools 中符合 OMP MCP 命名的顶层工具。默认挂载到 bash/eval 的 MCP 工具不在此字段，空列表不代表未连接。"));

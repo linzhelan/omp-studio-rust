@@ -11,6 +11,8 @@ mod recovery;
 #[path = "rpc/strict_runtime.rs"]
 pub(crate) mod strict_runtime;
 pub use native_entries::{EntryPage, EntrySelection};
+#[path = "rpc/mcp_runtime.rs"]
+pub(crate) mod mcp_runtime;
 #[path = "rpc/native_fork.rs"]
 mod native_fork;
 #[path = "rpc/workers.rs"]
@@ -274,6 +276,9 @@ pub struct Live {
     pub mcp_tools_observed: bool,
     pub mcp_top_level_tools: Vec<String>,
     pub mcp_commands_observed: bool,
+    pub(crate) mcp_runtime: Option<mcp_runtime::Observation>,
+    mcp_disconnect_review: Option<McpDisconnectReview>,
+    pub(crate) mcp_disconnect_notice: String,
     pub worker_messages: HashMap<String, Vec<V>>,
     pub active_tools: Vec<V>,
     pub settled_count: u64,
@@ -288,6 +293,15 @@ pub struct Live {
     stretch_candidate: bool,
     stretch_success: bool,
     ended_ids: VecDeque<String>,
+}
+
+// The native review ID is never retained in persisted state or diagnostic text.
+struct McpDisconnectReview {
+    name: String,
+    session: String,
+    native_id: uuid::Uuid,
+    ui_id: uuid::Uuid,
+    sent: Instant,
 }
 
 #[derive(Clone)]
@@ -584,6 +598,15 @@ impl Agent {
             "OMP 已断开"
         );
         let kind = string(&value["type"]).to_owned();
+        ensure!(
+            !kind.starts_with("studio_"),
+            "Studio 私有 RPC 必须经过专用审核界面"
+        );
+        ensure!(
+            !self.state.mcp_disconnect_pending(),
+            "请先等待 MCP 断开确认结果"
+        );
+        self.state.cancel_mcp_disconnect_review();
         // Do not add a new user task if a previously verified journal has
         // disappeared while the connection was alive. Keep abort/cancellation
         // and non-prompt controls available to stop or inspect current work.
@@ -902,6 +925,8 @@ impl Agent {
         }
         self.state.turn_failed = true;
         self.state.ready = false;
+        self.state.cancel_mcp_disconnect_review();
+        self.state.mcp_runtime = None;
         self.state.busy = false;
         self.state.requests.clear();
         self.state.request_arrivals.clear();
@@ -938,10 +963,83 @@ impl Agent {
                 && !self.stopping.load(Ordering::Acquire),
             "当前 OMP 会话尚未就绪"
         );
+        ensure!(
+            !self.state.mcp_disconnect_pending(),
+            "请先等待 MCP 断开确认结果"
+        );
+        self.state.cancel_mcp_disconnect_review();
+        self.state.mcp_runtime = None;
         self.refresh("get_state")?;
         self.refresh("get_available_commands")?;
         Ok(())
     }
+    pub(crate) fn request_mcp_disconnect_review(&mut self, s: &Session, name: &str) -> Result<()> {
+        ensure!(
+            !s.readonly
+                && !s.deleted
+                && !s.archived
+                && self.session_id == s.id
+                && self.state.session_id == s.id
+                && self.can_graceful_restart()
+                && self
+                    .state
+                    .mcp_runtime
+                    .as_ref()
+                    .is_some_and(|o| o.may_review(name)),
+            "需要当前已核验、空闲且独占的 MCP stdio 连接；请刷新状态"
+        );
+        self.state.cancel_mcp_disconnect_review();
+        self.state.mcp_disconnect_notice = "正在请求原生断开审核（不改变连接）…".into();
+        if let Err(e) = self
+            .control(json!({"type":"studio_mcp_disconnect_review","name":name,"sessionId":s.id}))
+        {
+            self.state.mcp_disconnect_notice = "审核请求未送达；请重新读取状态".into();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_mcp_disconnect(
+        &mut self,
+        s: &Session,
+        name: &str,
+        ui_id: uuid::Uuid,
+    ) -> Result<()> {
+        let review = self
+            .state
+            .mcp_disconnect_review
+            .take()
+            .context("审核已取消或过期")?;
+        ensure!(
+            !s.readonly
+                && !s.deleted
+                && !s.archived
+                && self.session_id == s.id
+                && self.state.session_id == s.id
+                && review.session == s.id
+                && review.name == name
+                && review.ui_id == ui_id
+                && review.sent.elapsed().as_secs() < 25
+                && self.can_graceful_restart()
+                && self
+                    .state
+                    .mcp_runtime
+                    .as_ref()
+                    .is_some_and(|o| o.may_review(name)),
+            "审核与当前连接不一致或已过期；请重新审核"
+        );
+        self.state.mcp_runtime = None;
+        self.state.mcp_disconnect_notice = "已请求断开所选连接；等待原生结果，不自动重试".into();
+        if let Err(e) = self.control(
+            json!({"type":"studio_mcp_disconnect","name":name,"sessionId":s.id,
+            "reviewId":review.native_id.to_string()}),
+        ) {
+            self.state.mcp_disconnect_notice = "未获得断开确认，请刷新状态；不会重试".into();
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn mcp_inventory_pending(&self) -> bool {
         self.state
             .pending
@@ -979,6 +1077,8 @@ impl Agent {
             "OMP 未明确处于空闲稳定状态，或仍有待处理请求"
         );
         self.stopping.store(true, Ordering::Release);
+        self.state.cancel_mcp_disconnect_review();
+        self.state.mcp_runtime = None;
         self.output.take();
         self.graceful_fault = false;
         self.state.ready = false;
@@ -1522,6 +1622,31 @@ fn mcp_top_level_names(tools: &V) -> Vec<String> {
     names
 }
 impl Live {
+    pub(crate) fn mcp_disconnect_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| p.command == "studio_mcp_disconnect")
+    }
+    pub(crate) fn mcp_disconnect_review_id(&self, name: &str) -> Option<uuid::Uuid> {
+        let review = self.mcp_disconnect_review.as_ref()?;
+        (review.name == name
+            && review.session == self.session_id
+            && review.sent.elapsed().as_secs() < 25
+            && self
+                .mcp_runtime
+                .as_ref()
+                .is_some_and(|o| o.may_review(name)))
+        .then_some(review.ui_id)
+    }
+    pub(crate) fn cancel_mcp_disconnect_review(&mut self) {
+        self.mcp_disconnect_review = None;
+        // A late correlated review must not become a new approval UI.
+        for pending in self.pending.values_mut() {
+            if pending.command == "studio_mcp_disconnect_review" {
+                pending.reference.clear();
+            }
+        }
+    }
     pub fn mcp_prompt_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self
             .commands
@@ -1617,11 +1742,18 @@ impl Live {
             id.to_owned(),
             Pending {
                 command: command.into(),
-                reference: v["subagentId"]
-                    .as_str()
-                    .or_else(|| v["providerId"].as_str())
-                    .unwrap_or_default()
-                    .into(),
+                reference: if matches!(
+                    command,
+                    "studio_mcp_disconnect_review" | "studio_mcp_disconnect"
+                ) {
+                    string(&v["name"]).to_owned()
+                } else {
+                    v["subagentId"]
+                        .as_str()
+                        .or_else(|| v["providerId"].as_str())
+                        .unwrap_or_default()
+                        .into()
+                },
                 from_byte: v["fromByte"].as_u64().unwrap_or_default(),
                 worker_revision,
                 worker_owner,
@@ -1700,10 +1832,25 @@ impl Live {
         self.worker_parent_state(d);
         self.mcp_tools_observed = d["dumpTools"].is_array();
         self.mcp_top_level_tools = mcp_top_level_names(&d["dumpTools"]);
+        self.mcp_runtime = if !s.readonly && d["sessionId"].as_str() == Some(s.id.as_str()) {
+            mcp_runtime::Observation::parse(&d["studioMcp"])
+        } else {
+            None
+        };
+        if self.mcp_disconnect_review.as_ref().is_some_and(|r| {
+            r.session != s.id
+                || !self
+                    .mcp_runtime
+                    .as_ref()
+                    .is_some_and(|o| o.may_review(&r.name))
+        }) {
+            self.cancel_mcp_disconnect_review();
+        }
         self.state_data = d.clone();
         if let Some(o) = self.state_data.as_object_mut() {
             o.remove("systemPrompt");
             o.remove("dumpTools");
+            o.remove("studioMcp");
         }
         // Old runtimes may not implement correlated prompt_result. A verified idle
         // state can recover UI liveness, but is never successful snapshot evidence.
@@ -1783,7 +1930,56 @@ impl Live {
                     if !self.structured_ask {
                         self.log("OMP 使用兼容的 select/editor 交互模式".into());
                     }
+                } else if matches!(
+                    cmd,
+                    "studio_mcp_disconnect_review" | "studio_mcp_disconnect"
+                ) {
+                    self.mcp_disconnect_review = None;
+                    if cmd == "studio_mcp_disconnect_review" {
+                        if let Some(p) = pending
+                            .as_ref()
+                            .filter(|p| !p.reference.is_empty() && p.sent.elapsed().as_secs() < 25)
+                            && v["success"] == true
+                            && !s.readonly
+                            && self.session_id == s.id
+                            && d["sessionId"].as_str() == Some(s.id.as_str())
+                            && d["name"].as_str() == Some(p.reference.as_str())
+                            && self
+                                .mcp_runtime
+                                .as_ref()
+                                .is_some_and(|o| o.may_review(&p.reference))
+                            && let Some(native_id) = d["reviewId"]
+                                .as_str()
+                                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                        {
+                            self.mcp_disconnect_review = Some(McpDisconnectReview {
+                                name: p.reference.clone(),
+                                session: s.id.clone(),
+                                native_id,
+                                ui_id: uuid::Uuid::new_v4(),
+                                sent: p.sent,
+                            });
+                            self.mcp_disconnect_notice =
+                                "已获得原生一次性审核，请明确确认或取消".into();
+                        } else {
+                            self.mcp_disconnect_notice =
+                                "未获得有效原生审核；不会断开，请刷新状态".into();
+                        }
+                    } else {
+                        self.mcp_runtime = None;
+                        self.mcp_disconnect_notice =
+                            if v["success"] == true && d["disconnected"] == true {
+                                "已获原生断开确认（仅当前连接，配置不变）".into()
+                            } else {
+                                "未获断开确认；请检查当前连接，不会自动重试".into()
+                            };
+                        refresh = Some(json!({"type":"get_state"}));
+                    }
                 } else if v["success"] != true {
+                    if cmd == "get_state" {
+                        self.mcp_runtime = None;
+                        self.cancel_mcp_disconnect_review();
+                    }
                     if matches!(cmd, "prompt" | "abort_and_prompt") {
                         self.prompts.remove(id);
                         self.turn_failed = true;
@@ -2399,6 +2595,27 @@ mod tests {
         assert!(!l.mcp_tools_observed && l.mcp_top_level_tools.is_empty());
     }
     #[test]
+    fn studio_mcp_status_binds_to_correlated_state_and_drops_raw_metadata() {
+        let mut l = Live::default();
+        let mut s = session();
+        let state = json!({"sessionId":s.id,"studioMcp":{"schema":1,"available":true,"omitted":0,"servers":[
+            {"name":"fixture","origin":"config","transport":"stdio","status":"connected","toolCount":1,
+             "unexpected":"sensitive-data"}
+        ]}});
+        l.apply(&mut s, json!({"type":"response","id":"stale","command":"get_state","success":true,"data":state}));
+        assert!(l.mcp_runtime.is_none());
+        l.record_command("read", &json!({"type":"get_state"}), false);
+        l.apply(&mut s, json!({"type":"response","id":"read","command":"get_state","success":true,"data":state}));
+        assert_eq!(l.mcp_runtime.as_ref().unwrap().servers[0].name, "fixture");
+        assert!(l.state_data.get("studioMcp").is_none());
+        l.record_command("read2", &json!({"type":"get_state"}), false);
+        l.apply(&mut s, json!({"type":"response","id":"read2","command":"get_state","success":false,"error":"unavailable"}));
+        assert!(l.mcp_runtime.is_none());
+        s.readonly = true;
+        l.apply_state(&mut s, &state);
+        assert!(l.mcp_runtime.is_none());
+    }
+    #[test]
     fn native_image_events_are_inline_and_final_message_is_authoritative() {
         let mut l = Live::default();
         let mut s = session();
@@ -2684,6 +2901,48 @@ mod tests {
         panic!("No response: {}", session.export())
     }
     #[test]
+    fn native_mcp_review_is_correlated_and_cancelable() {
+        let mut live = Live::default();
+        let mut s = Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        live.ready = true;
+        live.session_id = s.id.clone();
+        live.mcp_runtime = mcp_runtime::Observation::parse(
+            &json!({"schema":1,"available":true,"disconnectReview":true,"omitted":0,"servers":[
+                {"name":"fixture","origin":"config","transport":"stdio","status":"connected","toolCount":1,
+                 "upstream":{"state":"running","links":1,"pid":21}}
+            ]}),
+        );
+        let req = json!({"type":"studio_mcp_disconnect_review","name":"fixture","sessionId":s.id});
+        let result = |id: &str, session: &str| {
+            json!({"type":"response","id":id,"command":"studio_mcp_disconnect_review",
+            "success":true,"data":{"name":"fixture","sessionId":session,"reviewId":uuid::Uuid::new_v4().to_string()}})
+        };
+        let mut budget = Budget::default();
+        let sid = s.id.clone();
+        live.apply_with_budget(&mut s, result("unknown", &sid), &mut budget);
+        assert!(live.mcp_disconnect_review_id("fixture").is_none());
+        live.record_command("cancelled", &req, false);
+        live.cancel_mcp_disconnect_review();
+        live.apply_with_budget(&mut s, result("cancelled", &sid), &mut budget);
+        assert!(live.mcp_disconnect_review_id("fixture").is_none());
+        live.record_command("wrong", &req, false);
+        live.apply_with_budget(&mut s, result("wrong", "other"), &mut budget);
+        assert!(live.mcp_disconnect_review_id("fixture").is_none());
+        live.record_command("good", &req, false);
+        live.apply_with_budget(&mut s, result("good", &sid), &mut budget);
+        let first = live.mcp_disconnect_review_id("fixture").unwrap();
+        live.record_command("second", &req, false);
+        live.apply_with_budget(&mut s, result("second", &sid), &mut budget);
+        assert_ne!(first, live.mcp_disconnect_review_id("fixture").unwrap());
+        assert!(live.mcp_disconnect_review_id("other").is_none());
+        live.cancel_mcp_disconnect_review();
+        assert!(live.mcp_disconnect_review_id("fixture").is_none());
+    }
+
+    #[test]
     #[ignore = "requires verified local OMP v19.9.2, isolated fixture profile/project and loopback keyless model"]
     fn local_omp_mcp_inventory_and_graceful_restart() {
         let runtime = std::env::var("OMP_STUDIO_MCP_TEST_RUNTIME").expect("verified runtime path");
@@ -2699,6 +2958,8 @@ mod tests {
         };
         let mut budget = Budget::default();
         let mut agent = Agent::start(&runtime, &session).unwrap();
+        let expect_extension =
+            std::env::var("OMP_STUDIO_MCP_EXPECT_EXTENSION").as_deref() == Ok("1");
         let mut found = false;
         for tick in 0..400 {
             agent.poll_with_budget(&mut session, &mut budget).unwrap();
@@ -2708,6 +2969,16 @@ mod tests {
             if agent.can_graceful_restart()
                 && agent.state.mcp_tools_observed
                 && agent.state.mcp_commands_observed
+                && (!expect_extension
+                    || agent.state.mcp_runtime.as_ref().is_some_and(|observation| {
+                        observation.available
+                            && observation.omitted == 0
+                            && observation.servers.iter().any(|row| {
+                                row.name == "fixture"
+                                    && row.status == "connected"
+                                    && row.tool_count == 1
+                            })
+                    }))
                 && agent
                     .state
                     .mcp_top_level_tools
@@ -2730,6 +3001,72 @@ mod tests {
             agent.state.mcp_top_level_tools,
             agent.state.mcp_prompt_names()
         );
+        if expect_extension {
+            println!("ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED");
+            if std::env::var("OMP_STUDIO_MCP_EXPECT_DISCONNECT").as_deref() == Ok("1") {
+                let marker =
+                    std::env::var_os("OMP_STUDIO_MCP_TEST_MARKER").expect("fixture start marker");
+                let before = std::fs::read(&marker).expect("fixture start recorded");
+                agent
+                    .request_mcp_disconnect_review(&session, "fixture")
+                    .unwrap();
+                let review_id = (0..200)
+                    .find_map(|_| {
+                        agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                        let id = agent.state.mcp_disconnect_review_id("fixture");
+                        if id.is_none() {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        id
+                    })
+                    .expect("native exact disconnect review received");
+                assert_eq!(
+                    std::fs::read(&marker).unwrap(),
+                    before,
+                    "review must not launch a service"
+                );
+                agent
+                    .confirm_mcp_disconnect(&session, "fixture", review_id)
+                    .unwrap();
+                let confirmed = (0..200).any(|_| {
+                    agent.poll_with_budget(&mut session, &mut budget).unwrap();
+                    if agent.can_graceful_restart()
+                        && agent.state.mcp_runtime.as_ref().is_some_and(|o| {
+                            o.servers
+                                .iter()
+                                .all(|row| row.name != "fixture" || row.status == "disconnected")
+                        })
+                    {
+                        return true;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    false
+                });
+                assert!(confirmed, "disconnect not observed");
+                assert!(
+                    agent
+                        .state
+                        .mcp_disconnect_notice
+                        .contains("已获原生断开确认")
+                );
+                assert!(
+                    agent
+                        .confirm_mcp_disconnect(&session, "fixture", review_id)
+                        .is_err()
+                );
+                assert_eq!(
+                    std::fs::read(&marker).unwrap(),
+                    before,
+                    "disconnect must not launch a service"
+                );
+                println!("ACTUAL STUDIO NATIVE MCP REVIEWED DISCONNECT ADAPTER VERIFIED");
+            }
+        } else {
+            assert!(
+                agent.state.mcp_runtime.is_none(),
+                "stock Runtime must not claim the optional extension"
+            );
+        }
         let native_id = agent.state.session_id.clone();
         agent.begin_graceful_restart().unwrap();
         let mut exited = false;

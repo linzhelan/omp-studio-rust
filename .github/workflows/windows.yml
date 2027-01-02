@@ -280,6 +280,55 @@ jobs:
           name: OMP-Studio-Windows-x64
           path: release/
           if-no-files-found: error
+      - name: Build separate pinned Studio Runtime extension
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/build-studio-runtime-extension.py --workspace (Join-Path $env:RUNNER_TEMP 'studio-runtime-ext')
+          if ($LASTEXITCODE -ne 0) { throw 'Optional Runtime build failed' }
+      - name: Actual isolated extended MCP observation
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ext = Join-Path $env:RUNNER_TEMP 'studio-runtime-ext'
+          $runtime = (Resolve-Path (Join-Path $ext 'omp-studio-runtime-19.9.2-studio.1-win32-x64.exe')).Path
+          $receipt = Get-Content (Join-Path $ext 'STUDIO-RUNTIME-MANIFEST.json') -Raw | ConvertFrom-Json
+          $sha = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne $receipt.sha256 -or (Get-Item $runtime).Length -ne $receipt.size) { throw 'Optional Runtime hash mismatch' }
+          $stock = (Resolve-Path dist/omp.exe).Path
+          $stockSha = (Get-FileHash -LiteralPath $stock -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($stockSha -ne '0fa3f975f36b6a82bdf4d5b5bb0dd9250e88934a2f599f7c180481d374735e04') { throw 'Stock Runtime hash mismatch' }
+          $rule = 'Studio-Optional-Runtime-Fixture-' + [Guid]::NewGuid().ToString('N')
+          $stockRule = $rule + '-stock'
+          try {
+            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Program $runtime -Profile Any -Enabled True | Out-Null
+            New-NetFirewallRule -Name $stockRule -DisplayName $stockRule -Direction Outbound -Action Block -Program $stock -Profile Any -Enabled True | Out-Null
+            if ((Get-NetFirewallRule -Name $rule).Enabled -ne 'True' -or (Get-NetFirewallRule -Name $stockRule).Enabled -ne 'True') { throw 'Fixture outbound fence unavailable' }
+            python scripts/studio-mcp-status-smoke.py --runtime $stock --sha256 $stockSha --stock --studio-test-binary $env:STUDIO_TEST_BINARY 2>&1 | Tee-Object -FilePath studio-runtime-stock-proof.log
+            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-stock-proof.log -SimpleMatch 'STOCK_RUNTIME_EXTENSION_ABSENT')) { throw 'Stock Runtime fallback failed' }
+            python scripts/studio-mcp-status-smoke.py --runtime $runtime --sha256 $sha --studio-test-binary $env:STUDIO_TEST_BINARY --exercise-disconnect 2>&1 | Tee-Object -FilePath studio-runtime-status-proof.log
+            if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL STUDIO NATIVE MCP MANAGER OBSERVATION VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'STUDIO_MCP_STATUS_READ_ONLY_VERIFIED') -or -not (Select-String -Path studio-runtime-status-proof.log -SimpleMatch 'ACTUAL NATIVE ISOLATED MCP DISCONNECT EXACT REVIEW VERIFIED')) { throw 'Extended Runtime actual read-only fixture failed' }
+          } finally {
+            Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
+            Remove-NetFirewallRule -Name $stockRule -ErrorAction SilentlyContinue
+          }
+      - name: Preserve exact separately tested Runtime files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ext = Join-Path $env:RUNNER_TEMP 'studio-runtime-ext'
+          New-Item -ItemType Directory -Path runtime-extension-release | Out-Null
+          foreach ($file in @('omp-studio-runtime-19.9.2-studio.1-win32-x64.exe', 'STUDIO-RUNTIME-MANIFEST.json', 'UPSTREAM-LICENSE.txt', 'CODING-AGENT-THIRD-PARTY-NOTICES.txt', 'NATIVE-THIRD-PARTY-NOTICES.txt')) {
+            Copy-Item -LiteralPath (Join-Path $ext $file) -Destination runtime-extension-release
+          }
+          Copy-Item -LiteralPath studio-runtime-status-proof.log,studio-runtime-stock-proof.log -Destination runtime-extension-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OMP-Studio-Optional-Runtime-Windows-x64
+          path: runtime-extension-release/
+          if-no-files-found: error
   publish-preview:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_preview
     needs: desktop
