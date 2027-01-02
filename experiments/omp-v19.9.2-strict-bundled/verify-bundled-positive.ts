@@ -29,11 +29,31 @@ const master=randomBytes(32).toString("base64"),fake="synthetic-bundled-api-"+ra
 const file=path.join(agent,"agent.db");
 let attempted=false,client:Client|undefined;
 const reqs:string[]=[];
+const discoveryProbes=new Set<string>();
+const unexpectedProbes:string[]=[];
+const rpcEvents=new Set<string>();
+let blockedProxyRequests=0;
 const safe=(s:string)=>s.split(master).join("[synthetic redacted]").split(fake).join("[synthetic redacted]");
 const secretFree=(s:string)=>!s.includes(master)&&!s.includes(fake);
 const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-	if(new URL(req.url).pathname.endsWith("/models"))return Response.json({object:"list",data:[{id:"test",object:"model",owned_by:"studio"}]});
-	const body=await req.json() as Record<string,any>;
+	const pathname=new URL(req.url).pathname;
+	if(req.method==="GET"||req.method==="HEAD"){
+		// Exact pinned upstream endpoint-type GET probes, never generation.
+		if(pathname==="/v1/models"){
+			discoveryProbes.add(req.method+" "+pathname);
+			return req.method==="HEAD"?new Response(null):Response.json({object:"list",data:[{id:"test",object:"model",owned_by:"studio"}]});
+		}
+		if(["/","/.well-known/serviceinfo","/live","/version","/v1/system/info","/v1/cluster/auth"].includes(pathname)){
+			discoveryProbes.add(req.method+" "+pathname);
+			return new Response(null,{status:404});
+		}
+	}
+	if(req.method!=="POST"||pathname!=="/v1/chat/completions"){
+		unexpectedProbes.push(req.method+" "+(secretFree(pathname)?pathname:"[redacted]"));
+		return new Response(null,{status:404});
+	}
+	let body:Record<string,any>;
+	try{body=await req.json() as Record<string,any>;}catch{reqs.push("malformed-chat-post");return new Response(null,{status:400});}
 	const msgs=body.messages??[],last=msgs.at(-1),bodyText=JSON.stringify(body);
 	const tools=(body.tools??[]).map((t:any)=>t.function?.name).sort().join(",");
 	if(!new URL(req.url).pathname.endsWith("/chat/completions")||body.model!=="test"||req.headers.get("authorization")!=="Bearer "+fake||!secretFree(bodyText)||!body.stream||
@@ -59,7 +79,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
 	const payload=chunks.map(x=>"data: "+JSON.stringify(x)+"\n\n").join("")+"data: [DONE]\n\n";
 	return new Response(payload,{headers:{"content-type":"text/event-stream","content-length":String(Buffer.byteLength(payload)),"connection":"close"}});
 }});
-const proxy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response("Non-loopback proxy refused",{status:403})});
+const proxy=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>{blockedProxyRequests++;return new Response("Non-loopback proxy refused",{status:403});}});
 function sterile(profile:string,marked:boolean):Record<string,string|undefined>{
 	const e={PATH:env.PATH,SystemRoot:env.SystemRoot,WINDIR:env.WINDIR,ComSpec:env.ComSpec,PATHEXT:env.PATHEXT,
 	HOME:home,USERPROFILE:home,APPDATA:path.join(root,"config"),LOCALAPPDATA:path.join(root,"data"),XDG_CONFIG_HOME:path.join(root,"config"),
@@ -98,7 +118,7 @@ class Client {
 				if(pending.length>16*1024*1024)throw new Error("RPC frame exceeded bound");
 				for(;;){const i=pending.indexOf("\n");if(i<0)break;const line=pending.slice(0,i).trim();pending=pending.slice(i+1);
 					if(!line)continue;if(!secretFree(line))this.leaked=true;
-					try{const f=JSON.parse(line);if(f.type==="tool_execution_start"&&(!fileTools||!["read","write"].includes(f.toolName)))throw new Error("Unexpected tool");this.frames.push(f);}
+					try{const f=JSON.parse(line);if(typeof f.type==="string")rpcEvents.add(f.type);if(f.type==="tool_execution_start"&&(!fileTools||!["read","write"].includes(f.toolName)))throw new Error("Unexpected tool");this.frames.push(f);}
 					catch{this.parseError=true;}
 				}
 			}
@@ -191,7 +211,11 @@ try{
 	const unavailable=JSON.parse(await run(["auth","studio-strict-status","--require-encryption"],agent,true,"",1));
 	check(unavailable.status==="unavailable_vault"&&unavailable.profileId===id,"Missing vault status not refused");
 	check(fs.readFileSync(file).equals(before),"Missing vault readiness altered DB");
-	check(reqs.includes("text")&&reqs.includes("read")&&reqs.includes("write")&&!reqs.includes("rejected"),"Expected authentic requests not observed");
+	check(JSON.stringify(reqs)===JSON.stringify(["text","read","result","write","result","write"]),"Unexpected chat POST sequence: "+JSON.stringify(reqs));
+	check(unexpectedProbes.length===0,"Unexpected non-chat request: "+JSON.stringify(unexpectedProbes));
+	check(blockedProxyRequests===0,"Unexpected attempt at external HTTP proxy");
+	console.log("Observed strict native event types (names only): "+JSON.stringify([...rpcEvents].sort()));
+	console.log("Expected discovery GET/HEAD local probes: "+JSON.stringify([...discoveryProbes].sort()));
 	scanFixture();
 	console.log("PASS: exact bundled native executable, stock-provisioned disposable OS vault, no-secret readiness/ready attestation, real readonly SSE, approved file read/write SSE, history restart, key-loss fail-closed, no plaintext key or denied file.");
 }finally{
