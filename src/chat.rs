@@ -824,6 +824,11 @@ impl Studio {
         Ok(())
     }
     pub fn submit(&mut self, w: &mut Window, cx: &mut C) -> Result<()> {
+        // Every entry point (keyboard, secondary Enter event, send button)
+        // reaches this boundary. Never read or clear temporary IME text.
+        if composer_is_composing(&self.fields["prompt"], w, cx) {
+            return Ok(());
+        }
         ensure!(self.save_enabled, "历史记录目前只读，不能发送");
         let i = self.session.context("请选择会话")?;
         ensure!(
@@ -2718,7 +2723,13 @@ impl Studio {
                             cx.notify();
                         }
                     }))
+                    .on_action(cx.listener(|s, _: &ComposerNewline, w, cx| {
+                        composer_keys::newline(&s.fields["prompt"], w, cx);
+                    }))
                     .on_action(cx.listener(|s, _: &CompleteComposer, w, cx| {
+                        if composer_is_composing(&s.fields["prompt"], w, cx) {
+                            return;
+                        }
                         match s.complete_composer_first(w, cx) {
                             Ok(true) => cx.notify(),
                             Ok(false) => cx.propagate(),
