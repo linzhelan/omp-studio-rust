@@ -104,6 +104,28 @@ jobs:
           name: OMP-Studio-Windows-UI-smoke
           path: windows-ui-smoke/
           if-no-files-found: ignore
+      - name: Verify actual packaged strict-mode entry without side effects
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ("omp-strict-entry-package-" + [Guid]::NewGuid().ToString("N"))
+          try {
+            Expand-Archive -LiteralPath (Resolve-Path release/OMP-Studio-Windows-x64.zip).Path -DestinationPath $root
+            foreach ($name in @('omp-studio.exe', 'omp.exe')) {
+              if ((Get-FileHash (Join-Path $root $name) -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path dist $name) -Algorithm SHA256).Hash) { throw "Extracted package mismatch: $name" }
+            }
+            pwsh -NoProfile -File ./scripts/windows-strict-entry-smoke.ps1 -Executable (Join-Path $root 'omp-studio.exe') -OutputDir (Join-Path $PWD 'windows-strict-entry-smoke') -ExpectedGate Enabled
+            if ($LASTEXITCODE -ne 0) { throw 'Actual packaged strict-mode entry smoke failed' }
+          } finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OMP-Studio-Windows-Strict-Entry-smoke
+          path: windows-strict-entry-smoke/
+          if-no-files-found: ignore
       - name: Verify real upgrade from pinned previous preview
         timeout-minutes: 8
         if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')))

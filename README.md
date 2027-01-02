@@ -6,11 +6,11 @@
 
 ## Windows 预览下载与安全提示
 
-OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。第二版 [windows-preview-5908d27c](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 已修复：默认设置 inventory 纯本地、无 OMP 子进程、无自动模型/插件查询，主动模型目录查询需二次明确确认。请使用第十版 0.1.8 取代首版，修复已保留；第十版 Windows/Linux 五项构建检查、hosted Windows 实际安装、原生窗口、正常关闭、卸载、旧版升级、独立官方 Runtime 安装诊断均成功。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
+OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查询。首个预览（windows-preview-d5c23e10）的模型设置页使用该命令；建议先使用无真实密钥的测试配置，不配置真实账号或密钥。第二版 [windows-preview-5908d27c](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-5908d27c) 已修复：默认设置 inventory 纯本地、无 OMP 子进程、无自动模型/插件查询，主动模型目录查询需二次明确确认。请使用已经过验收的新版本取代首版，修复已保留。0.1.8 Windows/Linux 五项构建检查、hosted Windows 实际安装、原生窗口、正常关闭、卸载、旧版升级、独立官方 Runtime 安装诊断均成功。真正启动 OMP 会话仍可能触发其原生目录/凭据逻辑，勿将不可信项目、服务或凭据配置交给工具权限会话。
 
 ## Windows 快速开始
 
-1. 优先查看 [Windows 预览版发布](https://github.com/linzhelan/omp-studio-rust/releases)。第十版 0.1.8：[免安装 ZIP](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-a2922aa5/OMP-Studio-Windows-x64.zip)、[MSI 安装程序](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-a2922aa5/OMP-Studio-Windows-x64.msi)、[SHA256SUMS](https://github.com/linzhelan/omp-studio-rust/releases/download/windows-preview-a2922aa5/SHA256SUMS.txt)。可将 ZIP 解压至新目录试用；安装前结束旧程序中的任务并保存文件。0.1.8 已在 Windows hosted runner 实际完成干净安装/启动/关闭/卸载，并从经 SHA256 校验的 0.1.7 MSI 实际升级，保留合成本地配置。已分别完整下载两份发行文件并核验发布清单摘要。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 中打开最近一次成功的任务，登录 GitHub 后，在页面底部下载 **OMP-Studio-Windows-x64**。
+1. 在 [Windows 发布列表](https://github.com/linzhelan/omp-studio-rust/releases) 下载对应版本的 OMP-Studio-Windows-x64.msi（安装版）或 OMP-Studio-Windows-x64.zip（免安装版），核对同版 SHA256SUMS.txt。0.1.9 预览构建需通过完整发行流水线后才会提供下载。本包不依赖 Rust、Node.js 或 Bun；安装前保存文件、结束旧程序任务。上一个已验证版本 [0.1.8 下载](https://github.com/linzhelan/omp-studio-rust/releases/tag/windows-preview-a2922aa5) 保留作为历史记录。也可在 [Windows 构建](https://github.com/linzhelan/omp-studio-rust/actions/workflows/windows.yml) 查看验收结果。
 2. 下载便携 ZIP 后解压到一个文件夹，或运行发布的 MSI 安装程序，双击 **omp-studio.exe**。请将同目录的 omp.exe 保留在原处。压缩包内含 OMP 19.9.2，未包含模型账号、付费额度或 Git。
 3. 点击「打开文件夹」，选择一个你信任的项目。浏览文件和使用终端无需 AI 账号。Git 功能需要安装 [Git](https://git-scm.com/downloads/win)。
 4. 已配置 OMP 的用户可以从「新建对话」开始。首次使用时，点击「设置 → 模型与服务商 → 登录内置服务商 / 管理账号」。在 Runtime / 账号页主动读取官方服务商，选择具体提供商并确认后，Studio 交由独立控制台或系统终端处理官方登录，不捕获登录输入输出；平台不支持时可复制官方命令手动运行。完成后明确刷新官方账号清单，随后新建对话。官方存储仍可能回退明文。
@@ -19,9 +19,9 @@ OMP 19.9.2 的模型目录命令在缓存不存在时可能自动向提供商查
 
 启用工具的会话默认使用 OMP 原生「每次询问」审批；可显式选择遵循已有 OMP 权限设置。工具可能执行命令、修改项目并连接外部服务。只想聊天时，在「设置」中选「仅对话」再新建会话。 仅对话不等同于秘密隔离，主动调用原生 shell/MCP 等指令仍可能启动子进程；环境变量凭据可能被继承，只使用完全可信的配置。发送附件和提示会将内容交给所选模型。请勿附带密钥。
 
-## 独立安全凭据配置（0.1.9 候选）
+## 独立安全凭据配置（0.1.9 实验预览）
 
-Windows x64 的新版候选新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，最终正式程序及下载链接等待发布。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md)。
+Windows x64 的 0.1.9 新增可选的[独立安全密钥模式](docs/STRICT-QUICKSTART.md)，从程序内下载固定专用引擎、另行确认安装，使用专用系统凭据库与逐次批准的受限对话；不自动迁移普通 OMP 的配置，也不是操作系统级沙箱。实际 Windows 新用户完整流程已通过隔离合成验收，正式发行仍要求生产程序和安装升级验收。见 [实机验收截图](docs/STRICT-GUI-V2-WINDOWS.md)。
 
 ## 已实现的工作流程
 
