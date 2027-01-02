@@ -1,0 +1,99 @@
+name: Experimental Phase16 exact package verification (no binary upload)
+on:
+  push:
+    branches: [phase16-experimental-package]
+    paths:
+      - 'experiments/phase16-experimental-package/**'
+      - '.github/workflows/experimental-phase16-package.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: experimental-phase16-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-existing-artifacts-and-package:
+    if: github.ref == 'refs/heads/phase16-experimental-package' && github.repository == 'linzhelan/omp-studio-rust'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Fetch exact originally tested runtime source (not packaging head)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: linzhelan/omp-studio-rust
+          ref: 02dba12f3f2f0b68cd6117656a1aaf54a62c3f14
+          path: tested-source
+          persist-credentials: false
+      - name: Fetch pinned upstream OMP source for license, lock and patch check
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: can1357/oh-my-pi
+          ref: 7b1cdd452dae9650787ed1a42058ea1ee646d643
+          path: upstream-source
+          persist-credentials: false
+      - name: Read original run, job and artifact metadata; pinned Bun license
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/phase16-package-input"
+          mkdir -m 700 -p "$input"/{windows,linux}
+          gh api repos/linzhelan/omp-studio-rust/actions/runs/53268130507 > "$input/run.json"
+          gh api 'repos/linzhelan/omp-studio-rust/actions/runs/53268130507/jobs?per_page=100' > "$input/jobs.json"
+          gh api 'repos/linzhelan/omp-studio-rust/actions/runs/53268130507/artifacts?per_page=100' > "$input/artifacts.json"
+          curl --fail --silent --show-error --location \
+            'https://raw.githubusercontent.com/oven-sh/bun/9749a871ac9f4fec0bc51eea60116890314e5e37/LICENSE.md' \
+            -o "$input/bun-LICENSE.md"
+      - name: Download exact original Windows raw ZIP by ID (no decompression)
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: '18453721486'
+          github-token: ${{ github.token }}
+          repository: linzhelan/omp-studio-rust
+          run-id: '53268130507'
+          path: ${{ runner.temp }}/phase16-package-input/windows
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact original Linux raw ZIP by ID (no decompression)
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: '18453511700'
+          github-token: ${{ github.token }}
+          repository: linzhelan/omp-studio-rust
+          run-id: '53268130507'
+          path: ${{ runner.temp }}/phase16-package-input/linux
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify full raw archives, exact executable bytes, source/notices and deterministic candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/phase16-package-input"
+          out="$RUNNER_TEMP/phase16-package-output"
+          python3 experiments/phase16-experimental-package/verify-package.py \
+            --input "$input" --tested-source "$GITHUB_WORKSPACE/tested-source" \
+            --upstream-source "$GITHUB_WORKSPACE/upstream-source" \
+            --bun-license "$input/bun-LICENSE.md" --output "$out"
+          cat "$out/audit/candidate-tar-fingerprint.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Delete all binary-containing inputs and outputs before audit retention
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/phase16-package-input"
+          out="$RUNNER_TEMP/phase16-package-output"
+          rm -rf -- "$input" "$out/candidate" "$out/candidate.tar" "$out/notice-tree"
+          test ! -e "$out/candidate" && test ! -e "$out/candidate.tar"
+      - name: Retain only proof and source/notices (NO EXE, ELF, package archive)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: experimental-phase16-package-audit-no-binaries
+          path: ${{ runner.temp }}/phase16-package-output/audit/
+          retention-days: 7
+          if-no-files-found: error
