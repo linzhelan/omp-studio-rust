@@ -573,9 +573,189 @@ impl Studio {
         }
         side
     }
+    fn first_run_guide(&self, width: f32, project_ready: bool, cx: &C) -> Div {
+        use onboarding::{Model, Runtime};
+        let runtime = Runtime::observed(
+            self.version == "检测中",
+            !self.runtime_path.is_empty(),
+            !self.runtime_error.is_empty(),
+        );
+        let model = Model::observed(
+            &self.store.model,
+            self.settings_panel.model_probe_observation(
+                &self.store.model,
+                &self.project,
+                &self.store.runtime,
+            ),
+        );
+        let (runtime_status, runtime_detail, runtime_ready) = match runtime {
+            Runtime::Detecting => (
+                "正在本地检测",
+                "检查随包或已安装的 OMP，无需联网。".into(),
+                false,
+            ),
+            Runtime::Unavailable => (
+                "尚未找到",
+                "Windows 请使用含 OMP 的完整 ZIP / MSI，或在 Runtime 设置选择本机已安装的 OMP。"
+                    .into(),
+                false,
+            ),
+            Runtime::Detected => (
+                "已通过本地检测",
+                format!("{} · 已找到 OMP 程序；模型服务仍须另行验证。", self.version),
+                true,
+            ),
+        };
+        let (model_status, model_detail, model_tested) = match model {
+            Model::NoStudioDefault => (
+                "尚未选择工作台默认模型",
+                "可登录已有账号，或配置自定义服务商。OMP 可能已有自身默认值。".into(),
+                false,
+            ),
+            Model::SelectedNotTested => (
+                "已选择 · 当前无实测结果",
+                format!("{} · 目录可见或已选择不代表连接成功。", self.store.model),
+                false,
+            ),
+            Model::TestNotSuccessful => (
+                "已选择 · 本次测试未成功",
+                format!("{} · 请前往模型设置查看或重新测试。", self.store.model),
+                false,
+            ),
+            Model::TestedThisRun => (
+                "本次测试曾成功",
+                format!(
+                    "{} · 实际短消息返回成功；配置或服务变化后应重新验证。",
+                    self.store.model
+                ),
+                true,
+            ),
+        };
+        let compact = width < 540.;
+        let step = |number: &'static str,
+                    label: &'static str,
+                    status: &'static str,
+                    detail: String,
+                    done: bool,
+                    action: Stateful<Div>| {
+            let summary = row()
+                .when(!compact, |d| d.flex_1())
+                .min_w_0()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .rounded(px(8.))
+                        .bg(rgb(if done { 0xE8F7ED } else { TINT }))
+                        .text_color(rgb(if done { GREEN } else { BLUE }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if done {
+                            icon(I::Check).into_any_element()
+                        } else {
+                            text(number)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(text(label).font_weight(FontWeight::SEMIBOLD))
+                                .child(text(status).text_size(px(12.)).text_color(rgb(if done {
+                                    GREEN
+                                } else {
+                                    DIM
+                                }))),
+                        )
+                        .child(hint(detail).whitespace_normal()),
+                );
+            if compact {
+                col().gap_2().child(summary).child(action)
+            } else {
+                row().gap_3().child(summary).child(action)
+            }
+        };
+        card()
+            .gap_3()
+            .child(
+                row()
+                    .child(title("开始使用 · 三步准备"))
+                    .child(spacer())
+                    .when(self.save_enabled, |d| {
+                        d.child(
+                            click(cx, "onboarding-dismiss", |s, _, _| {
+                                ensure!(s.save_enabled, "设置为只读，无法保存");
+                                s.store.onboarding_dismissed = true;
+                                s.dirty = true;
+                                s.save();
+                                Ok(())
+                            })
+                            .px_2()
+                            .py_1()
+                            .text_color(rgb(DIM))
+                            .text_size(px(12.))
+                            .child("不再提示"),
+                        )
+                    }),
+            )
+            .child(hint("完整 Windows 安装包已含 OMP 运行引擎。按需完成这些步骤；新手提示不会自动登录或发送 AI 请求。"))
+            .child(step(
+                "1",
+                "运行引擎",
+                runtime_status,
+                runtime_detail,
+                runtime_ready,
+                btn(cx, "运行引擎设置", I::Settings, |s, w, cx| {
+                    s.settings_panel.select_runtime();
+                    s.go(Settings, w, cx)
+                }),
+            ))
+            .child(div().h(px(1.)).bg(rgb(LINE)))
+            .child(step(
+                "2",
+                "打开项目",
+                if project_ready { "已选文件夹" } else { "尚未选择" },
+                if project_ready {
+                    name(&self.project)
+                } else {
+                    "选择要让 AI 帮你读取或修改的本地代码目录。".into()
+                },
+                project_ready,
+                btn(cx, "选择项目", I::FolderOpen, |s, w, cx| {
+                    s.choose(w, cx);
+                    Ok(())
+                }),
+            ))
+            .child(div().h(px(1.)).bg(rgb(LINE)))
+            .child(step(
+                "3",
+                "配置 AI 模型",
+                model_status,
+                model_detail,
+                model_tested,
+                btn(cx, "配置与测试", I::Bot, |s, w, cx| {
+                    s.settings_panel.select_models();
+                    s.go(Settings, w, cx)
+                }),
+            ))
+            .child(hint("连接测试由你主动确认，可能产生少量 Token 用量和计费。准备好后，可点击「新建编程对话」。"))
+    }
+
     fn dashboard(&self, width: f32, usage: &data::UsageSummary, cx: &C) -> Stateful<Div> {
         let open = self.project.is_dir();
         let wide = width >= 740.;
+        let show_guide =
+            onboarding::show(self.store.onboarding_dismissed, self.store.sessions.len());
         let hero = row()
             .flex_shrink_0()
             .border_1()
@@ -613,13 +793,13 @@ impl Studio {
                         .text_size(px(13.))
                         .truncate(),
                     )
-                    .when(!self.runtime_error.is_empty(),|d|d.child(
+                    .when(!show_guide&&!self.runtime_error.is_empty(),|d|d.child(
                         col().gap_1()
                             .child(text("尚未找到可用的本地 OMP Runtime").text_color(rgb(RED)))
                             .child(hint("Windows 用户请使用完整的官方 ZIP / MSI（含 omp.exe），或选择已安装的 OMP；Studio 不会自动下载运行时。"))
                             .child(btn(cx,"设置本地 Runtime",I::Settings,|s,w,cx|{s.settings_panel.select_runtime();s.go(Settings,w,cx)}))
                     ))
-                    .when(self.runtime_path.is_empty()&&self.runtime_error.is_empty(),|d|d.child(hint("正在本地检测随包或已安装的 OMP Runtime，不联网。")))
+                    .when(!show_guide&&self.runtime_path.is_empty()&&self.runtime_error.is_empty(),|d|d.child(hint("正在本地检测随包或已安装的 OMP Runtime，不联网。")))
                     .child(
                         row()
                             .mt_2()
@@ -634,12 +814,14 @@ impl Studio {
                                     Ok(())
                                 })
                             })
-                            .child(jump(
-                                cx,
-                                if open { "切换项目" } else { "配置模型" },
-                                if open { I::Folder } else { I::Settings },
-                                if open { Connect } else { Settings },
-                            )),
+                            .child(if open {
+                                jump(cx, "切换项目", I::Folder, Connect)
+                            } else {
+                                btn(cx, "模型设置", I::Settings, |s, w, cx| {
+                                    s.settings_panel.select_models();
+                                    s.go(Settings, w, cx)
+                                })
+                            }),
                     ),
             )
             .when(wide, |d| d.child(badge(I::SquareTerminal).size(px(58.))));
@@ -772,6 +954,7 @@ impl Studio {
         scroll_list("dashboard")
             .gap_4()
             .child(hero)
+            .when(show_guide, |d| d.child(self.first_run_guide(width, open, cx)))
             .child(metrics)
             .child(self.task_overview(cx))
             .child(pair)

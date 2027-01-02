@@ -246,6 +246,34 @@ impl Panel {
     pub fn select_runtime(&mut self) {
         self.section = Section::Runtime;
     }
+    pub fn select_models(&mut self) {
+        self.section = Section::Models;
+    }
+
+    /// Read only the existing in-memory user-confirmed probe observation.
+    /// Discovery, saved model IDs, and prior probe results for another
+    /// project/runtime/model are not model connection proof.
+    pub(crate) fn model_probe_observation(
+        &self,
+        key: &str,
+        project: &Path,
+        runtime: &str,
+    ) -> Option<bool> {
+        let (tested_key, _, success) = self.probe_result.as_ref()?;
+        if key.is_empty()
+            || tested_key != key
+            || self.busy
+            || self.active_probe.is_some()
+            || !self.inventory.as_ref().is_some_and(|inv| {
+                inv.project == project
+                    && inv.runtime == runtime
+                    && inv.models.iter().any(|model| model.key() == key)
+            })
+        {
+            return None;
+        }
+        Some(*success)
+    }
     pub fn poll_update_progress(&mut self) -> bool {
         self.updates.progress_changed()
     }
@@ -930,7 +958,17 @@ impl Studio {
                         "重新启动后自动选中上次打开的、未归档的会话。",
                         self.store.restore_session_on_startup,
                         |s, on| s.store.restore_session_on_startup = on,
-                    )),
+                    ))
+                    .when(self.store.sessions.is_empty(), |d| {
+                        d.child(preference_switch(
+                            cx,
+                            "startup-onboarding",
+                            "首页新手提示",
+                            "仅无历史会话时显示。可随时关闭，不会改动 Runtime、项目或模型配置。",
+                            !self.store.onboarding_dismissed,
+                            |s, on| s.store.onboarding_dismissed = !on,
+                        ))
+                    }),
             )
             .child(
                 card()
@@ -1386,6 +1424,7 @@ impl Studio {
             .clone()
             .context("无法核验模型配置版本，请刷新本地配置")?;
         let project = self.project.clone();
+        let expected_project = project.clone();
         let expected_runtime = self.store.runtime.clone();
         let binary = rpc::resolve_binary(&expected_runtime)?;
         let runtime = binary.to_str().context("Runtime 路径无法读取")?.to_owned();
@@ -1432,7 +1471,8 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|p| p.cancel.load(Ordering::Acquire));
                 s.settings_panel.active_probe = None;
-                if s.store.runtime != expected_runtime
+                if s.project != expected_project
+                    || s.store.runtime != expected_runtime
                     || rpc::resolve_binary(&s.store.runtime).ok().as_ref() != Some(&binary)
                 {
                     return;

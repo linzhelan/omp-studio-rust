@@ -100,6 +100,8 @@ fn bounded(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub struct Store {
     pub checkpoints: bool,
     pub restore_session_on_startup: bool,
+    /// Hide the optional first-run guidance on Home without affecting setup.
+    pub onboarding_dismissed: bool,
     pub update_watch: crate::update_watch::Preferences,
     pub projects: Vec<PathBuf>,
     pub sessions: Vec<Session>,
@@ -126,6 +128,7 @@ impl Default for Store {
         Self {
             checkpoints: true,
             restore_session_on_startup: true,
+            onboarding_dismissed: false,
             update_watch: crate::update_watch::Preferences::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
@@ -844,6 +847,23 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_onboarding_preference_migrates_and_round_trips() {
+        let old: Store = serde_json::from_str("{}").unwrap();
+        assert!(!old.onboarding_dismissed);
+        assert!(crate::onboarding::show(
+            old.onboarding_dismissed,
+            old.sessions.len()
+        ));
+        let mut store = old;
+        store.onboarding_dismissed = true;
+        let restored: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(restored.onboarding_dismissed);
+        assert!(!crate::onboarding::show(
+            restored.onboarding_dismissed,
+            restored.sessions.len()
+        ));
+    }
     #[test]
     fn guarded_handoff_save_verifies_current_serialized_draft_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();

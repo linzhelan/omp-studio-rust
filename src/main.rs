@@ -13,6 +13,7 @@ mod file_tree;
 mod git_ai;
 mod media;
 mod native_fork;
+mod onboarding;
 mod popout;
 mod rpc;
 mod settings;
