@@ -560,6 +560,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         .parse::<u16>()
         .unwrap();
     assert!(port != 0 && proxy_port != 0 && port != proxy_port);
+    let install_started = Instant::now();
     let pin = if dedicated_v2 {
         let source_commit =
             std::env::var("OMP_STRICT_FIXTURE_COMMIT").expect("exact v2 fixture source identity");
@@ -619,6 +620,10 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         println!("actual reviewed Windows release verified installed without stock replacement");
         pin
     };
+    println!(
+        "hosted fixture verified install phase ms={}",
+        install_started.elapsed().as_millis()
+    );
     // Only localhost test fixture signals; no master or model key travels
     // through these control requests. They report ownership/absence booleans.
     fn signal(port: u16, path: &str, payload: &str) {
@@ -637,6 +642,7 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
     }
+    let bootstrap_started = Instant::now();
     let review = Manager::at(&studio, pin)
         .expect("fixture byte pin")
         .plan_fresh(
@@ -662,7 +668,11 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
         signal(port, "/fixture/verify-master", "");
         println!("actual v2 dedicated master created natively without stock provisioning");
     }
-    println!("actual strict adapter bootstrap/status verified");
+    println!(
+        "actual strict adapter bootstrap/status verified; phase ms={}",
+        bootstrap_started.elapsed().as_millis()
+    );
+    let import_started = Instant::now();
     let mut entry = profile
         .review_import()
         .expect("exact preflight before review")
@@ -671,14 +681,21 @@ fn run_actual_bundled_windows_adapter(dedicated_v2: bool) {
     let mut profile = entry
         .submit()
         .expect("actual strict stdin encrypted import");
-    println!("actual strict adapter import verified");
+    println!(
+        "actual strict adapter import verified; phase ms={}",
+        import_started.elapsed().as_millis()
+    );
+    let start_started = Instant::now();
     profile
         .install_bundled_fixture_proxy(port, proxy_port)
         .expect("hosted-only closed-loopback proxy");
     let mut session = profile
         .start_new_session()
         .expect("actual strict ready attestation and native state through adapter");
-    println!("actual strict adapter ready/profile/session/tools verified");
+    println!(
+        "actual strict adapter ready/profile/session/tools verified; phase ms={}",
+        start_started.elapsed().as_millis()
+    );
 
     fn approval(
         session: &mut StrictSession,

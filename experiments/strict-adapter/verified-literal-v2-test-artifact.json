@@ -1,0 +1,17 @@
+{
+  "sha": "8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f",
+  "size": 394700800,
+  "workflow": "53236226078",
+  "commit": "11a7a7ea65c56281d63f6ec72007992420fcb251",
+  "sourceTree": "74ca46f0848ee40924eb4ddb9767467d43abebd9",
+  "patch": "12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370",
+  "upstream": "7b1cdd452dae9650787ed1a42058ea1ee646d643",
+  "positiveJob": "164861678276",
+  "linuxPositiveJob": "164861186954",
+  "artifactId": "18440353844",
+  "artifactDigest": "sha256:303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d",
+  "artifactName": "experimental-strict-literal-rpc-v2-omp-windows-x64-no-release",
+  "branch": "phase14-strict-literal-rpc-v2",
+  "capabilityVersion": 2,
+  "patchMarkers": 23
+}
