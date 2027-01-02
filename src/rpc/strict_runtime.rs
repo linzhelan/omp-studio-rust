@@ -172,7 +172,11 @@ const V3_WINDOWS_FIXTURE_PIN: ReleasePin = ReleasePin {
     asset_name: "omp-windows-x64.exe",
     release_url: "",
     size: 394760704,
-    sha256: [0xf0, 0xbe, 0x8d, 0x51, 0x5d, 0x55, 0x92, 0xe4, 0x2d, 0xaf, 0x08, 0xdc, 0xcb, 0x9a, 0xf0, 0x56, 0x31, 0xab, 0x81, 0x10, 0xea, 0xd3, 0x36, 0x0c, 0xa3, 0x87, 0x5e, 0xbd, 0x38, 0x64, 0xcc, 0x36],
+    sha256: [
+        0xf0, 0xbe, 0x8d, 0x51, 0x5d, 0x55, 0x92, 0xe4, 0x2d, 0xaf, 0x08, 0xdc, 0xcb, 0x9a, 0xf0,
+        0x56, 0x31, 0xab, 0x81, 0x10, 0xea, 0xd3, 0x36, 0x0c, 0xa3, 0x87, 0x5e, 0xbd, 0x38, 0x64,
+        0xcc, 0x36,
+    ],
     published_provenance_reviewed: false,
     vault_lifecycle_reviewed: false,
     protocol: VaultProtocol::DedicatedV2,
@@ -2109,8 +2113,14 @@ impl WindowsGuiFixture {
     }
     pub(crate) fn new_for_edit_session() -> Self {
         let fixture = Self::new_inner(true, true);
-        assert_eq!(install_with_pin(&fixture.studio, &fixture.selected, fixture.pin).unwrap(), RuntimeInstallOutcome::Installed);
-        assert_eq!(installed_with_pin(&fixture.studio, fixture.pin), RuntimeInstallState::Verified);
+        assert_eq!(
+            install_with_pin(&fixture.studio, &fixture.selected, fixture.pin).unwrap(),
+            RuntimeInstallOutcome::Installed
+        );
+        assert_eq!(
+            installed_with_pin(&fixture.studio, fixture.pin),
+            RuntimeInstallState::Verified
+        );
         fixture
     }
     fn new_inner(session_flow: bool, edit_flow: bool) -> Self {
@@ -2359,7 +2369,11 @@ impl WindowsGuiFixture {
                 .session_verified
                 .load(std::sync::atomic::Ordering::Acquire)
             && installed_with_pin(&self.studio, self.pin) == RuntimeInstallState::Verified
-            && (!self.edit_flow || fs::read_to_string(self.project.join("edit.txt")).ok().as_deref() == Some("\u{feff}phase16 new\r\nsecond\r\n"))
+            && (!self.edit_flow
+                || fs::read_to_string(self.project.join("edit.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some("\u{feff}phase16 new\r\nsecond\r\n"))
             && fs::read(self.studio.join("omp.exe")).ok().as_deref()
                 == Some(b"synthetic ordinary runtime untouched")
             && !self.project.join("lost.txt").exists()

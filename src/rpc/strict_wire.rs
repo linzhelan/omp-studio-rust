@@ -23,8 +23,8 @@ const MAX_TEXT: usize = 65536;
 const MAX_FILE: usize = 1024 * 1024;
 #[path = "strict_edit_contract.rs"]
 mod exact_edit;
-use exact_edit::{EditArgs, ReadReceipt};
 pub(crate) use exact_edit::EditPreview;
+use exact_edit::{EditArgs, ReadReceipt};
 
 // Mode is explicitly selected before launch; v3 never follows from v2's
 // vault/manifest version. The v3 constructor is test-fixture only.
@@ -157,7 +157,9 @@ fn state(frame: &V, profile: &mut Profile, session: &str, mode: SessionMode) -> 
         || d["hasPendingAsyncWork"] != false
         || d["queuedMessageCount"] != 0
         || !names.as_ref().is_some_and(|n| tools_match(n, mode))
-        || d["dumpTools"].as_array().is_none_or(|a| a.len() != mode.names().len())
+        || d["dumpTools"]
+            .as_array()
+            .is_none_or(|a| a.len() != mode.names().len())
     {
         return Err(Failure::Protocol);
     }
@@ -325,7 +327,8 @@ impl FileCall {
                 json!([tool, edit])
             } else {
                 json!([tool, path, content])
-            }).map_err(|_| Failure::Protocol)?,
+            })
+            .map_err(|_| Failure::Protocol)?,
         )
         .into();
         Ok(Self {
@@ -737,7 +740,8 @@ impl StrictSession {
                 Err(Failure::Protocol)
             }
             Some("tool_execution_start") => {
-                if self.busy.is_none() || self.calls.len() >= MAX_CALLS
+                if self.busy.is_none()
+                    || self.calls.len() >= MAX_CALLS
                     || (self.mode == SessionMode::ExactEditV3 && !self.calls.is_empty())
                 {
                     return Err(Failure::Protocol);
@@ -786,7 +790,8 @@ impl StrictSession {
                             return Ok(Some(Event::EditFinished(preview)));
                         }
                         if call.tool == "read" && authorized && v["isError"] == false {
-                            self.read_receipt = Some(ReadReceipt::from_result(&call.path, &v["result"])?);
+                            self.read_receipt =
+                                Some(ReadReceipt::from_result(&call.path, &v["result"])?);
                         }
                     }
                 }
@@ -814,7 +819,11 @@ impl StrictSession {
                     edit.validate_title(&v["title"])?;
                     // One attempt consumes the prior read receipt. A stale or
                     // unverifiable prediction is displayed deny-only.
-                    call.preview = self.read_receipt.take().as_ref().and_then(|r| edit.preview(r));
+                    call.preview = self
+                        .read_receipt
+                        .take()
+                        .as_ref()
+                        .and_then(|r| edit.preview(r));
                 }
                 let call = call.clone();
                 let choices = v["options"].as_array().ok_or(Failure::Protocol)?;
@@ -980,20 +989,33 @@ mod edit_mode_tests {
         let legacy = SessionMode::ReadWrite;
         let edit = SessionMode::ExactEditV3;
         let rw = vec!["read".to_owned(), "write".to_owned()];
-        let v3 = vec!["read".to_owned(), "write".to_owned(), "strict_edit".to_owned()];
+        let v3 = vec![
+            "read".to_owned(),
+            "write".to_owned(),
+            "strict_edit".to_owned(),
+        ];
         assert_eq!(legacy.capability(VaultProtocol::DedicatedV2), 2);
         assert_eq!(edit.capability(VaultProtocol::DedicatedV2), 3);
         assert!(tools_match(&rw, legacy));
         assert!(!tools_match(&rw, edit));
         assert!(!tools_match(&v3, legacy));
         assert!(tools_match(&v3, edit));
-        assert!(!tools_match(&["read".into(), "read".into(), "strict_edit".into()], edit));
-        let call=json!({"toolName":"strict_edit","args":{"path":"src/a.rs","expected_sha256":"a".repeat(64),"old_text":"a","new_text":"b"}});
+        assert!(!tools_match(
+            &["read".into(), "read".into(), "strict_edit".into()],
+            edit
+        ));
+        let call = json!({"toolName":"strict_edit","args":{"path":"src/a.rs","expected_sha256":"a".repeat(64),"old_text":"a","new_text":"b"}});
         assert!(FileCall::decode(&call, legacy).is_err());
         assert!(FileCall::decode(&call, edit).is_ok());
-        let mut invalid=call;
-        invalid["args"]["path"]=json!("../outside");
+        let mut invalid = call;
+        invalid["args"]["path"] = json!("../outside");
         assert!(FileCall::decode(&invalid, edit).is_err());
-        assert!(FileCall::decode(&json!({"toolName":"shell","args":{"path":"src/a.rs"}}),edit).is_err());
+        assert!(
+            FileCall::decode(
+                &json!({"toolName":"shell","args":{"path":"src/a.rs"}}),
+                edit
+            )
+            .is_err()
+        );
     }
 }

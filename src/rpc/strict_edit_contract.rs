@@ -17,12 +17,15 @@ fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
 fn valid_sha(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn native_escape(json: &str) -> String {
     let mut out = String::new();
     for c in json.chars() {
-        if matches!(c, '\u{7f}'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') {
+        if matches!(c, '\u{7f}'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        {
             out.push_str(&format!("\\u{:04x}", c as u32));
         } else {
             out.push(c);
@@ -95,9 +98,12 @@ impl EditArgs {
             return None;
         }
         let old = self.old_text.as_bytes();
-        let mut at = receipt.text.as_bytes().windows(old.len()).enumerate().filter_map(
-            |(i, w)| (w == old).then_some(i),
-        );
+        let mut at = receipt
+            .text
+            .as_bytes()
+            .windows(old.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == old).then_some(i));
         let first = at.next()?;
         if at.next().is_some() {
             return None;
@@ -257,7 +263,8 @@ mod tests {
         assert!(display.contains("\\u0020"));
         assert!(serde_json::from_str::<EditArgs>(&display).ok().as_ref() == Some(&a));
         let expected = json!({"format":"studio-strict-literal-edit-v1","path":p.path,"beforeSha256":p.before_sha256,"afterSha256":p.after_sha256,"beforeBytes":p.before_bytes,"afterBytes":p.after_bytes});
-        let mut end = json!({"content":[{"type":"text","text":expected.to_string()}],"details":expected});
+        let mut end =
+            json!({"content":[{"type":"text","text":expected.to_string()}],"details":expected});
         assert!(p.validate_result(&end).is_ok());
         end["details"]["afterBytes"] = json!(0);
         assert!(p.validate_result(&end).is_err());
@@ -272,7 +279,13 @@ mod tests {
         assert!(a.preview(&receipt("\u{feff}x")).is_none());
         let a = args("hello", "hello", "world");
         assert!(a.preview(&receipt("stale")).is_none());
-        assert!(ReadReceipt::from_result("source.txt", &json!({"content":[{"type":"text","text":"unverified"}]})).is_err());
+        assert!(
+            ReadReceipt::from_result(
+                "source.txt",
+                &json!({"content":[{"type":"text","text":"unverified"}]})
+            )
+            .is_err()
+        );
         assert!(EditArgs::decode(&json!({"path":"source.txt","expected_sha256":hash("x"),"old_text":"x","new_text":"y","extra":true})).is_err());
     }
 }

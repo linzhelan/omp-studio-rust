@@ -275,7 +275,9 @@ fn view_of(serial: u64, approval: &Approval) -> ReviewView {
     let edit_expected_sha = approval.edit_expected_sha().map(str::to_owned);
     let edit_preview = approval.edit_preview().cloned();
     if approval.tool() == "strict_edit" {
-        content = approval.edit_review().filter(|s| s.len() <= MAX_REVIEW_DISPLAY);
+        content = approval
+            .edit_review()
+            .filter(|s| s.len() <= MAX_REVIEW_DISPLAY);
         bytes = content.as_ref().map_or(0, String::len);
         allow = content.is_some() && edit_expected_sha.is_some() && edit_preview.is_some();
     }
@@ -688,10 +690,9 @@ impl Dialog {
     }
     fn acknowledge(&mut self, serial: u64, cx: &mut Context<Self>) {
         if self.phase == Phase::Busy
-            && self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.serial == serial && r.allow && matches!(r.tool.as_str(), "write" | "strict_edit"))
+            && self.review.as_ref().is_some_and(|r| {
+                r.serial == serial && r.allow && matches!(r.tool.as_str(), "write" | "strict_edit")
+            })
             && self.answered_serial != Some(serial)
         {
             self.reviewed_serial = if self.reviewed_serial == Some(serial) {
@@ -709,7 +710,11 @@ impl Dialog {
         let Some(r) = self.review.as_ref().filter(|r| r.serial == serial) else {
             return;
         };
-        if approve && (!r.allow || (matches!(r.tool.as_str(), "write" | "strict_edit") && self.reviewed_serial != Some(serial))) {
+        if approve
+            && (!r.allow
+                || (matches!(r.tool.as_str(), "write" | "strict_edit")
+                    && self.reviewed_serial != Some(serial)))
+        {
             return;
         }
         if self.command(Command::Answer { serial, approve }) {
@@ -830,10 +835,23 @@ impl Dialog {
                     self.add("工具", "一次性决定已递交；尚未确认写入结果。".into());
                 }
                 UiEvent::EditFinished(p) => {
-                    self.add("精确编辑 · 已核验运行时结果", format!("{}\n修改前 SHA-256：{}（{} 字节）\n修改后 SHA-256：{}（{} 字节）", escape_text(&p.path, true), p.before_sha256, p.before_bytes, p.after_sha256, p.after_bytes));
+                    self.add(
+                        "精确编辑 · 已核验运行时结果",
+                        format!(
+                            "{}\n修改前 SHA-256：{}（{} 字节）\n修改后 SHA-256：{}（{} 字节）",
+                            escape_text(&p.path, true),
+                            p.before_sha256,
+                            p.before_bytes,
+                            p.after_sha256,
+                            p.after_bytes
+                        ),
+                    );
                 }
                 UiEvent::EditRefused => {
-                    self.add("精确编辑 · 未确认修改", "运行时拒绝或未执行此次精确编辑；不会重试。".into());
+                    self.add(
+                        "精确编辑 · 未确认修改",
+                        "运行时拒绝或未执行此次精确编辑；不会重试。".into(),
+                    );
                 }
                 UiEvent::ToolFinished => {
                     self.add(
@@ -962,7 +980,8 @@ impl Dialog {
         let write = r.tool == "write";
         let edit = r.tool == "strict_edit";
         let enabled = self.phase == Phase::Busy && !pending;
-        let allow = r.allow && (!(write || edit) || self.reviewed_serial == Some(serial)) && enabled;
+        let allow =
+            r.allow && (!(write || edit) || self.reviewed_serial == Some(serial)) && enabled;
         let mut panel = card()
             .border_color(rgb(0xf59e0b))
             .child(
@@ -990,9 +1009,14 @@ impl Dialog {
                 panel = panel.child(hint(format!("修改前 SHA-256：{sha}")));
             }
             if let Some(p) = &r.edit_preview {
-                panel = panel.child(hint(format!("预测修改后 SHA-256：{}（{} → {} 字节）", p.after_sha256, p.before_bytes, p.after_bytes)));
+                panel = panel.child(hint(format!(
+                    "预测修改后 SHA-256：{}（{} → {} 字节）",
+                    p.after_sha256, p.before_bytes, p.after_bytes
+                )));
             } else {
-                panel = panel.child(hint("没有匹配的最新已审批读取凭据，或文本非唯一/格式不符；只可拒绝。"));
+                panel = panel.child(hint(
+                    "没有匹配的最新已审批读取凭据，或文本非唯一/格式不符；只可拒绝。",
+                ));
             }
             if let Some(body) = &r.content {
                 panel = panel.child(hint("完整不可变 JSON：old_text 与 new_text；Unicode、不可见字符和空格以 JSON 转义显示。滚动查看全部，不会截断后批准。"))
@@ -1456,7 +1480,7 @@ mod native_fixture_tests {
                     let scenario=studio.join("strict-managed-v1").join("profiles").join(&id).join("agent").join("fixture-scenario");
                     std::fs::write(&scenario,"missing-ack")?;
                     let p=project.clone();let pid=id.clone();let selected=selection.clone();let lease=fixture.clone();
-                    let route=Route{studio:studio.clone(),project:project.clone(),profile:id.clone(),selection:selection.clone()};
+                    let route=Route{studio:studio.clone(),project:project.clone(),profile:id.clone(),selection:selection.clone(),exact_edit:false};
                     let (second,second_dialog)=cx.update(|cx|open_inner(route,true,Box::new(move||lease.manager()?.open_existing(&pid,&p,&selected)?.start_new_session()),cx))??;
                     handle.update(cx,|_,w,_|w.remove_window())?;
                     Timer::after(Duration::from_millis(350)).await;
@@ -1475,7 +1499,7 @@ mod native_fixture_tests {
                     std::fs::remove_file(&scenario)?;
                     std::fs::remove_file(project.join("out.txt"))?;
                     let p=project.clone();let pid=id.clone();let selected=selection.clone();let lease=fixture.clone();
-                    let route=Route{studio,project:project.clone(),profile:id.clone(),selection:selection.clone()};
+                    let route=Route{studio,project:project.clone(),profile:id.clone(),selection:selection.clone(),exact_edit:false};
                     let (third,third_dialog)=cx.update(|cx|open_inner(route,true,Box::new(move||lease.manager()?.open_existing(&pid,&p,&selected)?.start_new_session()),cx))??;
                     second.update(cx,|_,w,_|w.remove_window())?;
                     Timer::after(Duration::from_millis(350)).await;
@@ -1863,35 +1887,60 @@ pub(crate) async fn verify_hosted_session_window(
             ("ADAPTER_EDIT_APPROVE", true, true),
         ] {
             prompt(handle, &dialog, cx, "ADAPTER_EDIT_READ").await?;
-            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Busy && d.review.is_some()).await?;
+            wait_for(handle, &dialog, cx, |d| {
+                d.phase == Phase::Busy && d.review.is_some()
+            })
+            .await?;
             handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
-                let d=dialog.read(cx);
-                let r=d.review.as_ref().context("missing approved v3 read")?;
-                ensure!(r.tool=="read" && r.path=="edit.txt" && r.allow);
+                let d = dialog.read(cx);
+                let r = d.review.as_ref().context("missing approved v3 read")?;
+                ensure!(r.tool == "read" && r.path == "edit.txt" && r.allow);
                 Ok(())
             })??;
             native_click("strict-approval-jump").await?;
             native_click("strict-approve").await?;
-            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Ready && d.review.is_none()).await?;
+            wait_for(handle, &dialog, cx, |d| {
+                d.phase == Phase::Ready && d.review.is_none()
+            })
+            .await?;
             prompt(handle, &dialog, cx, task).await?;
-            wait_for(handle, &dialog, cx, |d| d.phase == Phase::Busy && d.review.is_some()).await?;
+            wait_for(handle, &dialog, cx, |d| {
+                d.phase == Phase::Busy && d.review.is_some()
+            })
+            .await?;
             handle.update(cx, |_, _, cx| {
                 dialog.update(cx, |d, cx| -> anyhow::Result<()> {
-                    let r=d.review.as_ref().context("missing exact edit review")?;
-                    ensure!(r.tool=="strict_edit" && r.path=="edit.txt" && r.allow==permit);
-                    let raw=r.content.as_ref().context("missing full immutable edit JSON")?;
-                    let body: Value=serde_json::from_str(raw)?;
-                    ensure!(body["old_text"]=="phase16 old" && body["new_text"]=="phase16 new");
-                    ensure!(body["expected_sha256"]==r.edit_expected_sha.as_deref().unwrap_or(""));
+                    let r = d.review.as_ref().context("missing exact edit review")?;
+                    ensure!(r.tool == "strict_edit" && r.path == "edit.txt" && r.allow == permit);
+                    let raw = r
+                        .content
+                        .as_ref()
+                        .context("missing full immutable edit JSON")?;
+                    let body: Value = serde_json::from_str(raw)?;
+                    ensure!(body["old_text"] == "phase16 old" && body["new_text"] == "phase16 new");
+                    ensure!(
+                        body["expected_sha256"] == r.edit_expected_sha.as_deref().unwrap_or("")
+                    );
                     if permit {
-                        let p=r.edit_preview.as_ref().context("missing exact before/after SHA")?;
-                        ensure!(p.before_sha256==before_sha && p.after_sha256==after_sha && p.before_bytes==BEFORE.len() && p.after_bytes==AFTER.len());
+                        let p = r
+                            .edit_preview
+                            .as_ref()
+                            .context("missing exact before/after SHA")?;
+                        ensure!(
+                            p.before_sha256 == before_sha
+                                && p.after_sha256 == after_sha
+                                && p.before_bytes == BEFORE.len()
+                                && p.after_bytes == AFTER.len()
+                        );
                     } else {
                         ensure!(r.edit_preview.is_none(), "stale SHA enabled preview");
                     }
-                    let serial=r.serial;
+                    let serial = r.serial;
                     d.answer(serial, true, cx);
-                    ensure!(d.answered_serial.is_none(), "unreviewed edit approval accepted");
+                    ensure!(
+                        d.answered_serial.is_none(),
+                        "unreviewed edit approval accepted"
+                    );
                     Ok(())
                 })
             })??;
@@ -1900,27 +1949,45 @@ pub(crate) async fn verify_hosted_session_window(
                 strict::record_windows_gui_session_phase("capture_v3_edit_review", None);
                 Timer::after(Duration::from_secs(2)).await;
                 native_click("strict-reviewed").await?;
-                wait_for(handle, &dialog, cx, |d| d.review.is_some() && d.reviewed_serial==d.review.as_ref().map(|r|r.serial)).await?;
+                wait_for(handle, &dialog, cx, |d| {
+                    d.review.is_some() && d.reviewed_serial == d.review.as_ref().map(|r| r.serial)
+                })
+                .await?;
                 native_click("strict-approval-jump").await?;
                 native_click("strict-approve").await?;
             } else {
                 native_click("strict-deny").await?;
             }
-            wait_for(handle, &dialog, cx, |d| d.phase==Phase::Ready && d.review.is_none()).await?;
+            wait_for(handle, &dialog, cx, |d| {
+                d.phase == Phase::Ready && d.review.is_none()
+            })
+            .await?;
             if approve {
                 ensure!(std::fs::read(project.join("edit.txt"))? == AFTER.as_bytes());
                 handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
-                    let d=dialog.read(cx);
-                    ensure!(d.rows.iter().any(|r| r.title=="精确编辑 · 已核验运行时结果" && r.text.contains(&before_sha) && r.text.contains(&after_sha)), "verified exact-result SHA absent");
+                    let d = dialog.read(cx);
+                    ensure!(
+                        d.rows
+                            .iter()
+                            .any(|r| r.title == "精确编辑 · 已核验运行时结果"
+                                && r.text.contains(&before_sha)
+                                && r.text.contains(&after_sha)),
+                        "verified exact-result SHA absent"
+                    );
                     Ok(())
                 })??;
                 strict::record_windows_gui_session_phase("capture_v3_edit_result", None);
                 Timer::after(Duration::from_secs(2)).await;
             } else {
-                ensure!(std::fs::read(project.join("edit.txt"))? == BEFORE.as_bytes(), "denied/stale edit changed bytes");
+                ensure!(
+                    std::fs::read(project.join("edit.txt"))? == BEFORE.as_bytes(),
+                    "denied/stale edit changed bytes"
+                );
             }
         }
-        println!("actual hosted v3 full escaped JSON, exact approved before/after SHA, deny/stale/no replay and native edit result verified");
+        println!(
+            "actual hosted v3 full escaped JSON, exact approved before/after SHA, deny/stale/no replay and native edit result verified"
+        );
     }
     prompt(handle, &dialog, cx, "ADAPTER_LOSS").await?;
     wait_for(handle, &dialog, cx, |d| {

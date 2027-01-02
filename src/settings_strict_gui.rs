@@ -153,7 +153,9 @@ impl Backend {
         match self {
             Self::Production { studio, .. } if release_available() => Some(studio.clone()),
             #[cfg(all(test, windows))]
-            Self::WindowsFixture(fixture) if fixture.uses_dedicated_vault() && !fixture.edit_flow() => {
+            Self::WindowsFixture(fixture)
+                if fixture.uses_dedicated_vault() && !fixture.edit_flow() =>
+            {
                 Some(fixture.studio().to_path_buf())
             }
             _ => None,
@@ -1333,11 +1335,17 @@ mod tests {
             Theme::change(ThemeMode::Light, None, cx);
             super::open_windows_fixture(fixture, cx).unwrap();
             cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() { cx.quit(); }
-            }).detach();
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             cx.activate(true);
         });
-        assert!(verify.import_and_session_verified(), "actual v3 edit fixture proof missing");
+        assert!(
+            verify.import_and_session_verified(),
+            "actual v3 edit fixture proof missing"
+        );
     }
     #[test]
     fn release_gate_and_strict_profile_id() {
