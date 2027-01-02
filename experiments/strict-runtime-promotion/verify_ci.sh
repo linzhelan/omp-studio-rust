@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=linzhelan/omp-studio-rust
+run=53236226078
+head=11a7a7ea65c56281d63f6ec72007992420fcb251
+# Future exact reviewed actual bundled v2 Windows Rust adapter E2E pins.
+# Fail-closed until the new independent host test is green and root reviews.
+adapter_run=UNAPPROVED
+adapter_job=UNAPPROVED
+adapter_head=UNAPPROVED
+adapter_job_name=UNAPPROVED
+adapter_proof=UNAPPROVED
+adapter_proof_digest=UNAPPROVED
+adapter_proof_bytes=UNAPPROVED
+# Separate exact fingerprint-compatible vendor fixture; reviewed pins later.
+vendor_run=UNAPPROVED
+vendor_head=UNAPPROVED
+vendor_linux_job=UNAPPROVED
+vendor_windows_job=UNAPPROVED
+if [[ ! "$vendor_run" =~ ^[0-9]+$ || ! "$vendor_head" =~ ^[a-f0-9]{40}$ || ! "$vendor_linux_job" =~ ^[0-9]+$ || ! "$vendor_windows_job" =~ ^[0-9]+$ ]]; then
+  echo "Promotion disabled: independently reviewed exact vendor fixture proof not pinned." >&2; exit 1
+fi
+if [[ ! "$adapter_run" =~ ^[0-9]+$ || ! "$adapter_job" =~ ^[0-9]+$ || ! "$adapter_head" =~ ^[a-f0-9]{40}$ || "$adapter_job_name" == UNAPPROVED || ! "$adapter_proof" =~ ^[0-9]+$ || ! "$adapter_proof_digest" =~ ^[a-f0-9]{64}$ || ! "$adapter_proof_bytes" =~ ^[0-9]+$ ]]; then
+  echo "Promotion disabled: independently verified adapter E2E evidence not pinned." >&2; exit 1
+fi
+tree=74ca46f0848ee40924eb4ddb9767467d43abebd9
+source="$(gh api "repos/$repo/git/commits/$head")"
+jq -e --arg head "$head" --arg tree "$tree" '.sha==$head and .tree.sha==$tree' <<<"$source" >/dev/null
+meta="$(gh api "repos/$repo/actions/runs/$run")"
+jq -e --arg head "$head" '.head_sha==$head and .head_branch=="phase14-strict-literal-rpc-v2" and .event=="push" and .conclusion=="success" and .status=="completed" and .run_attempt==1' <<<"$meta" >/dev/null
+jobs="$(gh api "repos/$repo/actions/runs/$run/jobs?per_page=100")"
+jq -e '
+ .total_count==5 and ([.jobs[] | {id,name,conclusion,status}] | sort_by(.id))==
+ ([{id:164860745209,name:"cross-build"},{id:164860745571,name:"linux-build"},{id:164861199505,name:"windows-native"},{id:164861186954,name:"linux-positive"},{id:164861678276,name:"windows-positive"}] | map(.+{status:"completed",conclusion:"success"}) |sort_by(.id))' <<<"$jobs" >/dev/null
+vendor="$(gh api "repos/$repo/actions/runs/$vendor_run")"
+jq -e --arg head "$vendor_head" '.head_sha==$head and .conclusion=="success" and .status=="completed"' <<<"$vendor" >/dev/null
+vendorJobs="$(gh api "repos/$repo/actions/runs/$vendor_run/jobs?per_page=100")"
+jq -e --argjson linux "$vendor_linux_job" --argjson win "$vendor_windows_job" '[.jobs[]|select((.id==$linux or .id==$win) and .status=="completed" and .conclusion=="success")]|length==2' <<<"$vendorJobs" >/dev/null
+adapter="$(gh api "repos/$repo/actions/runs/$adapter_run")"
+jq -e --arg head "$adapter_head" '.head_sha==$head and .head_branch=="phase14-strict-adapter-e2e" and .conclusion=="success" and .status=="completed" and (.event=="push" or .event=="workflow_dispatch")' <<<"$adapter" >/dev/null
+aj="$(gh api "repos/$repo/actions/jobs/$adapter_job")"
+jq -e --arg name "$adapter_job_name" --argjson run "$adapter_run" --argjson id "$adapter_job" '.id==$id and .run_id==$run and .name==$name and .status=="completed" and .conclusion=="success"' <<<"$aj" >/dev/null
+# Check the adapter's committed test pin, not merely a green job.
+pin="$(gh api "repos/$repo/contents/experiments/strict-adapter/verified-test-artifact.json?ref=$adapter_head" --jq .content | base64 -d)"
+jq -e --arg head "$head" --arg run "$run" '
+ .sha=="8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f" and
+ .size==394700800 and .workflow==$run and .commit==$head and
+ .patch=="12c5043d1702313c0e874cc4d0657fb156f0d5ee30e9e675c17a7a3c71295370" and
+ .upstream=="7b1cdd452dae9650787ed1a42058ea1ee646d643" and
+ .positiveJob=="164861678276" and .linuxPositiveJob=="164861186954" and
+ .artifactId=="18440353844" and .artifactDigest=="sha256:303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d" and
+ .artifactName=="experimental-strict-literal-rpc-v2-omp-windows-x64-no-release" and .branch=="phase14-strict-literal-rpc-v2"' <<<"$pin" >/dev/null
+proof="$(gh api "repos/$repo/actions/artifacts/$adapter_proof")"
+jq -e --arg digest "sha256:$adapter_proof_digest" --arg head "$adapter_head" --argjson run "$adapter_run" --argjson id "$adapter_proof" --argjson size "$adapter_proof_bytes" '
+ .id==$id and .name=="bundled-adapter-test-logs" and .digest==$digest and .size_in_bytes==$size and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$head' <<<"$proof" >/dev/null
+proofZip="$(mktemp)"
+trap 'rm -f -- "$proofZip"' EXIT
+gh api "repos/$repo/actions/artifacts/$adapter_proof/zip" > "$proofZip"
+test "$(wc -c < "$proofZip")" = "$adapter_proof_bytes"
+echo "$adapter_proof_digest  $proofZip" | sha256sum -c -
+# Never extract or disclose logs; verify exact archived proof and concrete
+# positive test marker from the small known ZIP, not runner stdout guesses.
+python3 - "$proofZip" <<'CHECK'
+import sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    names=sorted(z.namelist())
+    assert names==["bundled-adapter-build.jsonl","bundled-adapter-gates.log","bundled-adapter-positive.log"]
+    info=z.getinfo("bundled-adapter-positive.log")
+    assert 0<info.file_size<1024*1024
+    data=z.read(info)
+    # PowerShell transcript may use UTF-8 or UTF-16LE; marker is nonsecret.
+    text=data.decode("utf-16" if data.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig")
+    assert "BUNDLED ADAPTER E2E VERIFIED" in text
+    assert "actual_bundled_windows_adapter_read_write_and_vault_loss ... ok" in text
+    assert "1 passed; 0 failed" in text
+CHECK
+printf 'Verified immutable build run %s and reviewed adapter run %s job %s.\n' "$run" "$adapter_run" "$adapter_job"
+
+if [[ -n "${PROMOTION_EVIDENCE_OUT:-}" ]]; then
+  jq -n --arg tree "$tree" --argjson adapterProof "$adapter_proof" --argjson adapterProofBytes "$adapter_proof_bytes" --arg adapterProofDigest "$adapter_proof_digest" --arg head "$head" --arg adapterHead "$adapter_head" --arg adapterName "$adapter_job_name" --argjson run "$run" --argjson vendorRun "$vendor_run" --arg vendorHead "$vendor_head" --argjson vendorLinux "$vendor_linux_job" --argjson vendorWindows "$vendor_windows_job" --argjson adapterRun "$adapter_run" --argjson adapterJob "$adapter_job" --argjson jobs "$(jq '[.jobs[]|{id,name,status,conclusion}]' <<<"$jobs")"    '{verifiedBuild:{runId:$run,headSha:$head,sourceTreeSha:$tree,jobs:$jobs,artifacts:[{id:18440353844,archiveSha256:"303a3483d12d5b894f611498407bb6b4965459a4e160e7a5fdb1f699f3baa19d"},{id:18439299031,archiveSha256:"e7b9e6fd88878b67267426606150058a4f85e3fc31877ed121f20d5ef3162a2c"}]},reviewedAdapter:{runId:$adapterRun,jobId:$adapterJob,name:$adapterName,headSha:$adapterHead,proofArtifactId:$adapterProof,proofArchiveBytes:$adapterProofBytes,proofArchiveSha256:$adapterProofDigest,testedExecutableSha256:"8c37b4c3886e4028fd36d5273634584b4e98912448009428db0702554ea8174f"},reviewedVendorFixture:{runId:$vendorRun,headSha:$vendorHead,linuxJobId:$vendorLinux,windowsJobId:$vendorWindows},signed:false,attested:false}' > "$PROMOTION_EVIDENCE_OUT"
+fi

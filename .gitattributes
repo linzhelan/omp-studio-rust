@@ -25,3 +25,6 @@ experiments/omp-v19.9.2-strict-route-hardened-v2/** text eol=lf
 
 experiments/omp-v19.9.2-strict-literal-rpc-v2/** text eol=lf
 .github/workflows/experimental-strict-literal-rpc-v2.yml text eol=lf
+
+experiments/strict-runtime-promotion/** text eol=lf
+.github/workflows/promote-experimental-strict-runtime.yml text eol=lf
